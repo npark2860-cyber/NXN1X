@@ -11,8 +11,11 @@
 !/docs/
 !/design/
 !/tools/
-!/RUN_DRAWDIFF_NVN.cmd
-!/RUN_DRAWDIFF_EMU.cmd
+
+# internal: Astra's requests and reviews (local paths, unpublished work) stay local
+/docs/ASTRA_*
+/docs/images/ASTRA_*
+/design/ASTRA_*
 
 # dependency caches and build trees
 /tools/cpm/
