@@ -43,6 +43,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nvn/oot_foliage.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -64,10 +65,6 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #if NXN1X_DIAGNOSTICS
 #include "video_core/renderer_vulkan/shader_record.h"
-#endif
-
-#ifdef __ANDROID__
-#include "../../android/app/src/main/jni/android_settings.h"
 #endif
 
 namespace Vulkan {
@@ -115,7 +112,23 @@ using VideoCommon::FileEnvironment;
 using VideoCommon::GenericEnvironment;
 using VideoCommon::GraphicsEnvironment;
 
-constexpr u32 CACHE_VERSION = 20; // hybrid1: StorageBufferDescriptor::is_atomic (19: NVN2 draw-parameter replacements must be recorded in rebuilt recipes)
+constexpr u32 CACHE_VERSION = 24; // csbase: compute storage buffer tables at c0+0x310 again (23: nxn1x_gem shader translator: noperspective scaling, mesh zero-init/limits, gmem ssbo, barycentric); 22: coopmat, not 21: nxn1x_gem writes v21 files of its own (20: hybrid1 StorageBufferDescriptor::is_atomic; 19: NVN2 draw-parameter replacements must be recorded in rebuilt recipes)
+// coopmat (11-27, from nxn1x_gem): NDSR's HMMA runs on cooperative matrices (Tensor Cores) where the device has VK_KHR_cooperative_matrix;
+// the shader profile never asked for them before, so every HMMA took the warp-shuffle emulation. NXN1X_COOPMAT=0: the emulation, as before
+bool CoopmatOn(const Device& device) {
+    static const bool off = [] {
+        const char* const e = std::getenv("NXN1X_COOPMAT");
+        return e && e[0] == '0';
+    }();
+    const bool on = !off && device.IsCooperativeMatrixSupported();
+    static bool told = false;
+    if (!told) {
+        told = true;
+        LOG_INFO(Render_Vulkan, "coopmat: HMMA {} (VK_KHR_cooperative_matrix {}, NXN1X_COOPMAT)", on ? "on Tensor Cores" : "emulated with warp shuffles",
+                 device.IsCooperativeMatrixSupported() ? "present" : "absent");
+    }
+    return on;
+}
 constexpr std::array<char, 8> VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
 // Recipes in vulkan.bin hold guest shaders and pipeline keys, not driver output, and keys the
@@ -159,6 +172,33 @@ void SeedRecipeCacheFromSiblings(const std::filesystem::path& base_dir,
         LOG_WARNING(Render_Vulkan, "Failed to seed recipe cache from {}: {}",
                     Common::FS::PathToUTF8String(best), ec.message());
     }
+}
+
+// cachever (NPARK 11-27: a build of another cache version deleted this one's caches at boot, and the whole game was compiled again in play, stalls of 1-58 s): the
+// recipe and driver caches are one file per cache version (vulkan.v20.bin, vulkan_pipelines.v20.bin), so builds of different versions sharing the folder keep each
+// other's. A missing versioned file is started from the old shared name when that one is of this version (copied, the old file stays for the build that wrote
+// it). NXN1X_CACHE_FILES=shared: the old names, as before
+std::filesystem::path VersionedCacheFile(const std::filesystem::path& base_dir, const char* stem) {
+    const char* const mode = std::getenv("NXN1X_CACHE_FILES");
+    const auto shared = base_dir / fmt::format("{}.bin", stem);
+    if (mode && std::strcmp(mode, "shared") == 0) {
+        return shared;
+    }
+    const auto own = base_dir / fmt::format("{}.v{}.bin", stem, CACHE_VERSION);
+    std::error_code ec;
+    if (!std::filesystem::exists(own, ec) && std::filesystem::exists(shared, ec)) {
+        std::ifstream file{shared, std::ios::binary};
+        std::array<char, 8> magic{};
+        u32 version{};
+        file.read(magic.data(), magic.size()).read(reinterpret_cast<char*>(&version), sizeof(version));
+        file.close();
+        if (version == CACHE_VERSION && std::filesystem::copy_file(shared, own, ec)) {
+            LOG_INFO(Render_Vulkan, "cachever: {} started from {} (cache version {})", Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared), version);
+        } else {
+            LOG_INFO(Render_Vulkan, "cachever: {} is new; {} is cache version {}, left for the build that wrote it", Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared), version);
+        }
+    }
+    return own;
 }
 
 template <typename Container>
@@ -272,6 +312,9 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     }
     const Shader::Stage stage{program.stage};
     const bool has_geometry{key.unique_hashes[4] != 0 && !programs[4].is_geometry_passthrough};
+    const bool direct_vs_fs{key.unique_hashes[2] == 0 && key.unique_hashes[3] == 0 &&
+                            key.unique_hashes[4] == 0 && key.unique_hashes[5] != 0 &&
+                            !key.state.xfb_enabled && !programs[5].info.loads_indexed_attributes};
     const bool gl_ndc{key.state.ndc_minus_one_to_one != 0};
     const float point_size{std::bit_cast<float>(key.state.point_size)};
     switch (stage) {
@@ -291,6 +334,14 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
                 }
             }
             info.convert_depth_mode = gl_ndc;
+        }
+        if (direct_vs_fs) {
+            for (size_t i = 0; i < programs[5].info.interpolation.size(); ++i) {
+                if (programs[5].info.interpolation[i] == Shader::Interpolation::NoPerspective &&
+                    !programs[5].info.per_vertex_generics.test(i)) {
+                    info.noperspective_outputs.set(i);
+                }
+            }
         }
         if (key.state.dynamic_vertex_input) {
             for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
@@ -360,6 +411,15 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
         info.alpha_test_reference = std::bit_cast<float>(key.state.alpha_test_ref);
 
         info.dual_source_blend = key.state.attachment0_dual_source_blend != 0;
+        if (direct_vs_fs && previous_program && previous_program->stage == Shader::Stage::VertexB) {
+            for (size_t i = 0; i < program.info.interpolation.size(); ++i) {
+                if (program.info.interpolation[i] == Shader::Interpolation::NoPerspective &&
+                    !program.info.per_vertex_generics.test(i)) {
+                    info.scaled_noperspective_inputs = true;
+                    break;
+                }
+            }
+        }
 
         {   // pkm4: every device, not only MoltenVK (Vulkan: an output's numeric type must match its attachment; Pokemon Sword/Shield G-buffer colour 1 is RGBA16Uint)
             for (size_t i = 0; i < 8; ++i) {
@@ -449,7 +509,7 @@ std::optional<std::array<Shader::VaryingPackEntry, 32>> MakeVaryingPack(
     const Shader::Info& vs{programs[1].info};
     const Shader::Info& fs{programs[5].info};
     if (vs.stores_indexed_attributes || fs.loads_indexed_attributes || vs.stores.Legacy() ||
-        fs.loads.Legacy()) {
+        fs.loads.Legacy() || fs.per_vertex_generics.any()) {
         return std::nullopt;
     }
     struct Item {
@@ -519,17 +579,7 @@ std::optional<std::array<Shader::VaryingPackEntry, 32>> MakeVaryingPack(
 size_t GetTotalPipelineWorkers() {
     const size_t max_core_threads =
         std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
-#ifdef __ANDROID__
-    const int configured = AndroidSettings::values.pipeline_worker_count.GetValue();
-    const int clamped = std::clamp(configured, 2, 8);
-    const size_t desired = static_cast<size_t>(clamped);
-    if (desired == 0) {
-        return 1ULL;
-    }
-    return std::min(max_core_threads, desired);
-#else
     return max_core_threads;
-#endif
 }
 
 } // Anonymous namespace
@@ -692,10 +742,14 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         // extract corrupts whole screen tiles. EDEN_QCOM_SUBGROUP_EXTRACT_FIX=0 disables it.
         .has_broken_spirv_subgroup_mask_vector_extract_dynamic =
             device.GetOutputPolicy().NeedsSubgroupMaskExtractWorkaround(),
+        .support_cooperative_hmma = CoopmatOn(device),   // coopmat: NDSR HMMA on Tensor Cores
+        .support_cooperative_hmma_16x16x16 = !device.IsNvidia() && CoopmatOn(device),
         .has_broken_robust =
             device.IsNvidia() && device.GetNvidiaArch() <= NvidiaArchitecture::Arch_Pascal,
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
-        .max_user_clip_distances = device.GetMaxUserClipDistances()
+        .max_user_clip_distances = device.GetMaxUserClipDistances(),
+        .support_fragment_shader_barycentric = device.IsFragmentShaderBarycentricSupported(),
+        .support_nv_fragment_shader_barycentric = device.IsNvFragmentShaderBarycentricOnly(),
     };
 
     host_info = Shader::HostTranslateInfo{
@@ -721,6 +775,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                 driver_id == VK_DRIVER_ID_SAMSUNG_PROPRIETARY,
         .support_snorm_render_buffer = true,
         .support_viewport_index_layer = device.IsExtShaderViewportIndexLayerSupported(),
+        .support_viewport_mask = device.IsNvViewportArray2Supported(),
         .support_geometry_shader_passthrough = device.IsNvGeometryShaderPassthroughSupported(),
         .support_conditional_barrier = device.SupportsConditionalBarriers(),
     };
@@ -941,7 +996,11 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         const char* const gmem_env = std::getenv("DM_NVN2_GMEM");
         const bool env_off = gmem_env && gmem_env[0] == '0';
         const bool env_on = gmem_env && gmem_env[0] == '1';
-        const bool title_on = title_id == 0x040074A01BF12000ULL;   // Donkey Kong Bananza
+        const bool title_on = title_id == 0x040074A01BF12000ULL ||   // Donkey Kong Bananza
+                              title_id == 0x04003F40232DE000ULL ||   // Donkey Kong Bananza (KR/JP)
+                              title_id == 0x0400486024DEC000ULL ||   // Zelda: Ocarina of Time (Switch 2)
+                              title_id == 0x0400D4201C6EA000ULL ||   // Mario Tennis Fever
+                              title_id == 0x0400569027BF4000ULL;     // Resident Evil 4 Gold Edition
         host_info.nvn2_gmem_map = host_device && bda && int64 && !env_off && (title_on || env_on);
         LOG_INFO(Render_Vulkan, "NVN2: global memory traced to no storage buffer {} (title {:016X}: {}; NVN host device {}, bridge attached {}, buffer device address {}, "
                  "shaderInt64 {} / profile int64 {}, DM_NVN2_GMEM {}; DM_NVN2_GMEM=1 turns it on for any Switch 2 title, 0 off)",
@@ -967,7 +1026,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         LOG_ERROR(Common_Filesystem, "Failed to create pipeline cache directories");
         return;
     }
-    pipeline_cache_filename = base_dir / "vulkan.bin";
+    pipeline_cache_filename = VersionedCacheFile(base_dir, "vulkan");
     if (policy.GetEffectiveMode() == Settings::VulkanBackendMode::Adreno) {
         SeedRecipeCacheFromSiblings(base_dir, pipeline_cache_filename);
     }
@@ -975,7 +1034,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
              Common::FS::PathToUTF8String(pipeline_cache_filename), policy.GetDigest());
 
     if (use_vulkan_pipeline_cache) {
-        vulkan_pipeline_cache_filename = base_dir / "vulkan_pipelines.bin";
+        vulkan_pipeline_cache_filename = VersionedCacheFile(base_dir, "vulkan_pipelines");
         vulkan_pipeline_cache =
             LoadVulkanPipelineCache(vulkan_pipeline_cache_filename, CACHE_VERSION);
     }
@@ -1086,6 +1145,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         });
         ++state.total;
     }};
+    const auto prebuild_start = std::chrono::steady_clock::now();   // cachever: the build before the title, timed
     VideoCommon::LoadPipelines(stop_loading, pipeline_cache_filename, CACHE_VERSION, load_compute,
                                load_graphics);
 
@@ -1103,6 +1163,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
 
     workers.WaitForRequests(stop_loading);
     ReportCacheUsage(stop_loading.stop_requested() ? "load_cancelled" : "loaded");
+    LOG_INFO(Render_Vulkan, "cachever: {} of {} cached pipelines built before the title in {} ms ({} graphics, {} compute recipes queued)", state.built, state.total,
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - prebuild_start).count(), queued_graphics.size(), queued_compute.size());
     if (host_info.nvn2_gmem_map) {
         u64 no_binding{};
         const u64 with_table{Shader::Optimization::Nvn2GmemMapShaders(&no_binding)};
@@ -1254,6 +1316,14 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             runtime_info.varying_pack = *varying_pack;
         }
         ConvertLegacyToGeneric(program, runtime_info);
+        if (program.stage == Shader::Stage::Fragment && device.IsNvnHostDevice() &&
+            VideoCommon::Nvn::BindOotTurfShadowCoords(Settings::GetCurrentProgramID(),
+                                                      key.unique_hashes[index], previous_stage, program)) {
+            static std::atomic<bool> noted{};
+            if (!noted.exchange(true, std::memory_order_relaxed)) {
+                LOG_INFO(Render_Vulkan, "OoT turf shadow: point coordinates bound to the alpha mask");
+            }
+        }
         if (program.stage == Shader::Stage::Fragment) {   // nanguard (NPARK 11-21, OoT's whole-picture white flash; Longshot GuardFragmentOutputs): DM_VK_NAN_GUARD=0 off
             static const bool guard = [] { const char* e = std::getenv("DM_VK_NAN_GUARD"); return !e || std::atoi(e) != 0; }();
             if (guard) {
@@ -1781,7 +1851,14 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     }
 
     const auto s67c_t1 = S67Clock::now();   // pcache1: control flow
-    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
+    const auto storage = device.IsNvnHostDevice()
+        ? VideoCommon::Nvn::OotFoliageStorage(Settings::GetCurrentProgramID(), key.unique_hash)
+        : Shader::Maxwell::ComputeStorageBufferLayout{};
+    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info, storage)};
+    if (storage.count) {
+        LOG_INFO(Render_Vulkan, "OoT foliage compute {:016x}: {} storage buffers at c0+{:#x}",
+                 key.unique_hash, storage.count, storage.base);
+    }
     const auto s67c_t2 = S67Clock::now();   // pcache1: translated
     std::vector<NvnFirstStore> first_stores;   // bak86
     if (FsOn() && FsWanted(key.unique_hash)) {

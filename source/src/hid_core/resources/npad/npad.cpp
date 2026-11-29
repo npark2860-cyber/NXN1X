@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -1156,17 +1158,7 @@ const NPad::NpadControllerData& NPad::GetControllerFromHandle(
 
 NPad::NpadControllerData& NPad::GetControllerFromNpadIdType(u64 aruid,
                                                             Core::HID::NpadIdType npad_id) {
-    if (!IsNpadIdValid(npad_id)) {
-        LOG_ERROR(Service_HID, "Invalid NpadIdType npad_id:{}", npad_id);
-        npad_id = Core::HID::NpadIdType::Player1;
-    }
-    const auto npad_index = NpadIdTypeToIndex(npad_id);
-    auto aruid_index = applet_resource_holder.applet_resource->GetIndexFromAruid(aruid);
-    if (aruid_index >= AruidIndexMax) {
-        LOG_ERROR(Service_HID, "Invalid aruid:{:016X}", aruid);
-        aruid_index = 0;
-    }
-    return controller_data[aruid_index][npad_index];
+    return const_cast<NpadControllerData&>(std::as_const(*this).GetControllerFromNpadIdType(aruid, npad_id));
 }
 
 const NPad::NpadControllerData& NPad::GetControllerFromNpadIdType(
@@ -1186,25 +1178,7 @@ const NPad::NpadControllerData& NPad::GetControllerFromNpadIdType(
 
 Core::HID::SixAxisSensorProperties& NPad::GetSixaxisProperties(
     u64 aruid, const Core::HID::SixAxisSensorHandle& sixaxis_handle) {
-    auto& controller = GetControllerFromHandle(aruid, sixaxis_handle);
-    switch (sixaxis_handle.npad_type) {
-    case Core::HID::NpadStyleIndex::Fullkey:
-    case Core::HID::NpadStyleIndex::Pokeball:
-        return controller.shared_memory->sixaxis_fullkey_properties;
-    case Core::HID::NpadStyleIndex::Handheld:
-        return controller.shared_memory->sixaxis_handheld_properties;
-    case Core::HID::NpadStyleIndex::JoyconDual:
-        if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Left) {
-            return controller.shared_memory->sixaxis_dual_left_properties;
-        }
-        return controller.shared_memory->sixaxis_dual_right_properties;
-    case Core::HID::NpadStyleIndex::JoyconLeft:
-        return controller.shared_memory->sixaxis_left_properties;
-    case Core::HID::NpadStyleIndex::JoyconRight:
-        return controller.shared_memory->sixaxis_right_properties;
-    default:
-        return controller.shared_memory->sixaxis_fullkey_properties;
-    }
+    return const_cast<Core::HID::SixAxisSensorProperties&>(std::as_const(*this).GetSixaxisProperties(aruid, sixaxis_handle));
 }
 
 const Core::HID::SixAxisSensorProperties& NPad::GetSixaxisProperties(

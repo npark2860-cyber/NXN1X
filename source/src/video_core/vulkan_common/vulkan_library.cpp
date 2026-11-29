@@ -113,10 +113,6 @@ void SelectDriver() {
 std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Core::Frontend::GraphicsContext* context) {
     LOG_DEBUG(Render_Vulkan, "Looking for a Vulkan library");
-#if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)
-    // Android manages its Vulkan driver from the frontend.
-    return context->GetDriverLibrary();
-#else
     auto library = std::make_shared<Common::DynamicLibrary>();
 #ifdef __APPLE__
     const auto libvulkan_filename =
@@ -145,7 +141,6 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     }
 #endif
     return library;
-#endif
 }
 
 } // namespace Vulkan

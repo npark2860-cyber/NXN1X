@@ -67,6 +67,12 @@ void CollectInterpolationInfo(Environment& env, IR::Program& program) {
                 continue;
             }
             if (imap && imap != value) {
+                if (program.info.per_vertex_generics.test(index)) {
+                    if (value != PixelImap::Constant) {
+                        imap = value;
+                    }
+                    continue;
+                }
                 throw NotImplementedException("Per component interpolation");
             }
             imap = value;
@@ -95,7 +101,7 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
     }
     const u32 driver_cbuf{0};
     const u32 descriptor_size{0x10};
-    const u32 num_buffers{16};
+    const u32 num_buffers{(std::min<u32>)(program.info.nvn_buffer_count, 16u)};
     const u32 base = program.info.nvn_buffer_base;
     auto& descs{program.info.storage_buffers_descriptors};
     for (u32 index = 0; index < num_buffers; ++index) {
@@ -115,9 +121,7 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
             continue;
         }
         if (descs.size() >= Optimization::StorageBufferLimit(host_info)) {
-            throw NotImplementedException("Binding {} storage buffers to a stage that binds {}",
-                                          descs.size() + 1,
-                                          Optimization::StorageBufferLimit(host_info));
+            break;
         }
         descs.push_back({
             .cbuf_index = driver_cbuf,
@@ -125,6 +129,8 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
             .count = 1,
             .is_written = program.info.stores_global_memory,
         });
+        u32& used{program.info.constant_buffer_used_sizes[driver_cbuf]};
+        used = (std::max<u32>)(used, offset + descriptor_size);
     }
 }
 
@@ -347,6 +353,12 @@ void TightenOutputVertices(IR::Program& program) {
 
 IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
                              Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
+    return TranslateProgram(inst_pool, block_pool, env, cfg, host_info, {});
+}
+
+IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                             Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info,
+                             ComputeStorageBufferLayout storage) {
     HostTranslateInfo normalized_host_info{host_info};
     normalized_host_info.ApplyDescriptorLimitPolicy();
 
@@ -397,6 +409,11 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     case Stage::Compute:
         program.workgroup_size = env.WorkgroupSize();
         program.shared_memory_size = env.SharedMemorySize();
+        if (!storage.base) {
+            storage = {env.NvnComputeStorageBufferBase(), env.NvnComputeStorageBufferCount()};
+        }
+        program.info.nvn_buffer_base = storage.base;
+        program.info.nvn_buffer_count = storage.count;
         break;
     case Stage::Task:
     case Stage::Mesh: {

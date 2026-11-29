@@ -262,6 +262,10 @@ void SysmixOutput::Close() {
 Result SysmixOutput::SetEngaged(bool engaged) {
     auto& p = *impl;
     std::scoped_lock lock{p.mutex};
+    // RE4 Gold detaches a stream it already closed and panics (2153-0002) on the failure; nothing to stop
+    if (!engaged && !p.engaged && !p.open && !p.faulted) {
+        R_SUCCEED();
+    }
     R_UNLESS(p.open && !p.faulted && p.host && p.host->IsReady(), ResultOperationFailed);
     if (p.engaged == engaged) {
         R_SUCCEED();
@@ -305,10 +309,32 @@ Result SysmixOutput::Purge(u32 frames, u32& purged) {
     auto& p = *impl;
     std::scoped_lock lock{p.mutex};
     purged = 0;
-    R_UNLESS(p.input_stream && p.open && !p.faulted, ResultOperationFailed);
+    R_UNLESS(p.open && !p.faulted, ResultOperationFailed);
     auto& memory = p.process->GetMemory();
     u32 read{}, write{}, filled{};
-    // The guest owns the read cursor and may advance it while this call is in flight.
+    if (!p.input_stream) {
+        // An output stream (RE4 Gold purges its own): the host owns the read cursor, so the queued
+        // frames are dropped by moving it forward
+        R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
+        const auto count = frames == 0 ? filled : std::min(frames, filled);
+        const u32 next = (read + count) % p.slots;
+        if (count != 0) {
+            u32 checked{};
+            if (!memory.Read32Acquire(p.buffer + ReadOffset, checked) || checked != read ||
+                !memory.WriteExclusive32(p.buffer + ReadOffset, next, read) ||
+                !memory.Read32Acquire(p.buffer + ReadOffset, checked) || checked != next) {
+                R_RETURN(p.Fault());
+            }
+            p.consumer = next;
+        }
+        purged = count;
+        R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
+        p.Notify(filled);
+        LOG_INFO(Service_Audio, "sysmix output stream {} purged {} frames (requested {}, remaining {})",
+                 p.id, purged, frames, filled);
+        R_SUCCEED();
+    }
+    // The guest owns the read cursor of an input stream and may advance it while this call is in flight.
     for (u32 attempt = 0; attempt < 8; ++attempt) {
         R_UNLESS(p.ReadOccupancy(read, write, filled), p.Fault());
         const auto count = frames == 0 ? filled : std::min(frames, filled);

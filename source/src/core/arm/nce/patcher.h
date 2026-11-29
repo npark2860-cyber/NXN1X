@@ -4,48 +4,26 @@
 #pragma once
 
 #include <span>
-#include <ankerl/unordered_dense.h>
+#include <utility>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 #include <oaknut/code_block.hpp>
 #include <oaknut/oaknut.hpp>
 
-#include "common/logging.h"
 #include "common/common_types.h"
-#include "common/settings.h"
+#include "common/logging.h"
+#include "core/arm/nce/windows_patch_recovery_metadata.h"
 #include "core/hle/kernel/code_set.h"
 #include "core/hle/kernel/k_typed_address.h"
-#include <utility>
-#if defined(_WIN32)
-#include "core/arm/nce/windows_patch_recovery_metadata.h"
-#endif
-using ModuleID = std::array<u8, 32>;  // NSO build ID
-struct PatchCacheKey {
-    ModuleID module_id;
-    uintptr_t offset;
-    bool operator==(const PatchCacheKey&) const = default;
-};
-
-template <>
-struct std::hash<PatchCacheKey> {
-    size_t operator()(const PatchCacheKey& key) const {
-        // Simple XOR hash of first few bytes
-        size_t hash_ = 0;
-        for (size_t i = 0; i < key.module_id.size(); ++i) {
-            hash_ ^= static_cast<size_t>(key.module_id[i]) << ((i % sizeof(size_t)) * 8);
-        }
-        return hash_ ^ std::hash<uintptr_t>{}(key.offset);
-    }
-};
 
 namespace Core::NCE {
 
 enum class PatchMode : u32 {
     None,
-    PreText,  ///< Patch section is inserted before .text
     PostData, ///< Patch section is inserted after .data
     Split,    ///< Patch sections are inserted before .text and after .data
 };
-
 
 using ModuleTextAddress = u64;
 using PatchTextAddress = u64;
@@ -63,18 +41,13 @@ struct EntryHook {
 
 class Patcher {
 public:
-    void SetModuleID(const ModuleID& id) {
-        module_id = id;
-    }
     explicit Patcher();
     ~Patcher();
     bool PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code,
                    std::span<const EntryHook> hooks = {});
-    bool RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code, std::vector<u8>& program_image, EntryTrampolines* out_trampolines
-#if defined(_WIN32)
-                         , WindowsPatchRecoveryTable* out_recovery = nullptr
-#endif
-                         );
+    bool RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code,
+                         std::vector<u8>& program_image, EntryTrampolines* out_trampolines,
+                         WindowsPatchRecoveryTable* out_recovery = nullptr);
     size_t GetSectionSize() const noexcept;
     /// Guest instructions given a branch into a patch section so far (self-test use)
     size_t PatchedSiteCount() const noexcept {
@@ -92,32 +65,22 @@ public:
 
 private:
     using ModuleDestLabel = uintptr_t;
-    ModuleID module_id{};
     struct Trampoline {
         ptrdiff_t patch_offset;
         uintptr_t module_offset;
     };
 
-    // Core implementations with explicit code generator
-    void WriteLoadContext(oaknut::VectorCodeGenerator& code);
     void WriteSaveContext(oaknut::VectorCodeGenerator& code);
     void LockContext(oaknut::VectorCodeGenerator& code);
-    void UnlockContext(oaknut::VectorCodeGenerator& code);
-#if defined(_WIN32)
     void UnlockContextFromGuestContext(oaknut::VectorCodeGenerator& code);
-#endif
-    void WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id, oaknut::VectorCodeGenerator& code, oaknut::Label& save_ctx, oaknut::Label& load_ctx);
+    void WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
+                            oaknut::VectorCodeGenerator& code, oaknut::Label& save_ctx);
     void WriteMrsHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::SystemReg src_reg, oaknut::VectorCodeGenerator& code);
     void WriteMsrHandler(ModuleDestLabel module_dest, oaknut::XReg src_reg, oaknut::VectorCodeGenerator& code);
     void WriteCtrEl0Handler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& code);
     void WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& code);
     void WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& code);
 
-    // Convenience wrappers using default code generator
-    void WriteLoadContext() { WriteLoadContext(c); }
-    void WriteSaveContext() { WriteSaveContext(c); }
-
-private:
     void BranchToPatch(uintptr_t module_dest) {
         LOG_DEBUG(Core_ARM, "Patch for offset {:#x}", module_dest);
         curr_patch->m_branch_to_patch_relocations.push_back({c.offset(), module_dest});
@@ -159,13 +122,11 @@ private:
     };
 
     struct ModulePatch {
-#if defined(_WIN32)
         struct PendingRecovery {
             WindowsPatchRecoveryRecipe recipe;
             bool pre_buffer;
         };
         std::vector<PendingRecovery> m_windows_recovery;
-#endif
         std::vector<Trampoline> m_trampolines;
         std::vector<Trampoline> m_trampolines_pre;
         std::vector<Relocation> m_branch_to_patch_relocations{};
@@ -182,14 +143,37 @@ private:
             u64* out;
         };
         std::vector<HookStart> m_hook_starts{};
+        size_t image_size{};
+        // Sites no patch area reaches by a branch (rangefb): trapped with BRK #0xF000
+        struct BrkFallback {
+            uintptr_t module_offset;
+            u32 instruction;
+        };
+        struct BrkRedirectToPatch {
+            uintptr_t module_offset;
+            ptrdiff_t patch_offset;
+            bool pre_buffer;
+        };
+        struct BrkRedirectToModule {
+            ptrdiff_t patch_offset;
+            uintptr_t module_offset;
+            bool pre_buffer;
+        };
+        struct BrkRedirectAbsolute {
+            uintptr_t module_offset;
+            u64 target;
+        };
+        std::vector<uintptr_t> m_windows_nop_patches{};
+        std::vector<BrkFallback> m_windows_brk_fallbacks{};
+        std::vector<BrkRedirectToPatch> m_windows_brk_to_patch{};
+        std::vector<BrkRedirectToModule> m_windows_brk_to_module{};
+        std::vector<BrkRedirectAbsolute> m_windows_brk_absolute{};
     };
 
     oaknut::VectorCodeGenerator c;
     oaknut::VectorCodeGenerator c_pre;
     oaknut::Label m_save_context{};
-    oaknut::Label m_load_context{};
     oaknut::Label m_save_context_pre{};
-    oaknut::Label m_load_context_pre{};
     PatchMode mode{PatchMode::None};
     size_t total_program_size{};
     size_t m_relocate_module_index{};

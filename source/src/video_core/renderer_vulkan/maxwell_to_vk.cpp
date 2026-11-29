@@ -613,12 +613,16 @@ VkFormat VertexFormat(const Device& device, Maxwell::VertexAttribute::Type type,
                                      FormatType::Buffer);
 }
 
+#if NXN1X_DIAGNOSTICS
+static int ReadDepthEqualRelaxMode() {
+    const char* value = std::getenv("EDEN_DEPTH_EQUAL_RELAX");
+    return value ? std::atoi(value) : 0;
+}
+#endif
+
 bool RelaxDepthEqualForStorageWriters() {
 #if NXN1X_DIAGNOSTICS
-    static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_DEPTH_EQUAL_RELAX");
-        return value != nullptr && std::atoi(value) == 3;
-    }();
+    static const bool enabled = ReadDepthEqualRelaxMode() == 3;
     return enabled;
 #else
     return false;
@@ -627,10 +631,7 @@ bool RelaxDepthEqualForStorageWriters() {
 
 VkCompareOp DepthComparisonOp(Maxwell::ComparisonOp comparison) {
 #if NXN1X_DIAGNOSTICS
-    static const int relax = [] {
-        const char* const value = std::getenv("EDEN_DEPTH_EQUAL_RELAX");
-        return value != nullptr ? std::atoi(value) : 0;
-    }();
+    static const int relax = ReadDepthEqualRelaxMode();
 #else
     constexpr int relax = 0;
 #endif

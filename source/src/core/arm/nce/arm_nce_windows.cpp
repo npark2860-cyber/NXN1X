@@ -32,6 +32,7 @@
 #include "core/arm/nce/arm_nce.h"
 #include "core/arm/nce/arm_nce_asm_definitions.h"
 #include "core/arm/nce/current_nce_context.h"
+#include "core/arm/nce/diagnostics.h"
 #include "core/arm/nce/patcher.h"
 #if NXN1X_DIAGNOSTICS
 #include "common/nce_read_guard.h"
@@ -54,6 +55,9 @@
 #include "core/arm/nce/windows_patch_recovery_metadata.h"
 #include "core/arm/nce/windows_x18_fallback_runner.h"
 #include "core/arm/nce/windows_x18_fallback_trap.h"
+#include "core/arm/nce/x18_site_patcher.h"
+#include "core/arm/nce/instructions.h"
+#include "common/cpu_features.h"
 #include "core/arm/nce/nx2_probe_trap.h"
 #include "core/arm/nce/hwa_pool.h"
 #include "core/core.h"
@@ -66,6 +70,7 @@
 
 extern "C" char dm_fatal_msg[512];   // stage2c (host dm.h die)
 extern "C" void (*dm_fatal_hook)(void);   // stage2c3 (dm.h die)
+extern "C" __attribute__((weak)) int nvnh_crash_sym(uint64_t a, char* s, size_t n);   // abortrep (host/dm/nxn1x/nvnh_rt.c)
 
 namespace Core {
 
@@ -1352,7 +1357,7 @@ static thread_local u32 t_crash_depth = 0;
 // stopped in the frame lookup (GetModuleHandleExA takes the loader lock; snprintf the CRT's), the second returned at once and the process ended. Now: the file
 // path and the module bases are fixed when the hooks are installed; the reason (and die()'s message, dm_fatal_msg) is written and flushed first; frames are raw
 // addresses with the exe's and ntdll's bases beside them (no lookup, no lock); a second caller waits (up to 2 s) for the first to finish
-#if NXN1X_DIAGNOSTICS   // the abort report (process-wide SIGABRT/CRT/purecall/terminate handlers): diagnostic builds (NCE_CLEANUP_REVIEW.md P3)
+#if 1   // the abort report (process-wide SIGABRT/CRT/purecall/terminate handlers). abortrep (NPARK 11-22): back in every build; behind NXN1X_DIAGNOSTICS (NCE_CLEANUP_REVIEW.md P3) the 18:34 abort (WER BEX64 c0000409 fast fail 7 in ucrtbase: abort()) left no report at all, and its reason was past the log's 100 MB limit
 static wchar_t g_abort_path[MAX_PATH];
 static uintptr_t g_abort_exe_base, g_abort_ntdll_base, g_abort_ucrt_base;
 static std::atomic<int> g_abort_state{0};   // 0 none, 1 writing, 2 written
@@ -1378,7 +1383,8 @@ static void AbortReport(const char* why) noexcept {
     for (USHORT i = 0; i < nf; i++) {
         n = 0; put("  #"); n += AbortHex(line + n, i); put(" "); n += AbortHex(line + n, reinterpret_cast<uintptr_t>(frames[i]));
         const uintptr_t a = reinterpret_cast<uintptr_t>(frames[i]);
-        if (g_abort_exe_base && a >= g_abort_exe_base && a < g_abort_exe_base + 0x8000000) { put(" (NXN1X.exe+"); n += AbortHex(line + n, a - g_abort_exe_base); put(")"); }
+        if (g_abort_exe_base && a >= g_abort_exe_base && a < g_abort_exe_base + 0x8000000) { put(" (NXN1X.exe+"); n += AbortHex(line + n, a - g_abort_exe_base); put(")");
+            if (nvnh_crash_sym) { char sy[300]; sy[0] = 0; nvnh_crash_sym(a, sy, sizeof sy); put(sy); } }   // abortrep: the function, from the PDB at the time of the abort
         put("\n"); AbortWrite(f, line, n);
     }
     CloseHandle(f);
@@ -1406,7 +1412,7 @@ static void InstallAbortReport() {
 }
 #endif
 static void CrashRingInit() {
-#if NXN1X_DIAGNOSTICS
+#if 1   // abortrep: in every build
     InstallAbortReport();   // stage2a
 #endif
 #if NXN1X_CRASH_RING
@@ -1772,6 +1778,72 @@ LONG CALLBACK WindowsNceVectoredExceptionHandler(PEXCEPTION_POINTERS exception) 
     return r;
 }
 
+
+// rangefb (patcher.cpp): an MRS / MSR TPIDR_EL0 / SVC trapped because no patch area reaches it.
+// True when it ran (context moved past it, or to the host for the SVC)
+static bool EmulateTrappedSystemInstruction(u32 insn, ARM64_NT_CONTEXT& context, GuestContext& guest,
+                                            Kernel::KThread::NativeExecutionParameters& params) {
+    const auto write_gpr = [&](u32 rt, u64 value) {
+        if (rt == 31U) {
+            return;
+        }
+        if (rt == 18U) {
+            guest.cpu_registers[18] = value;
+        } else {
+            context.X[rt] = value;
+        }
+    };
+    const auto read_gpr = [&](u32 rt) -> u64 {
+        if (rt == 31U) {
+            return 0;
+        }
+        return rt == 18U ? guest.cpu_registers[18] : context.X[rt];
+    };
+    if (auto mrs = NCE::MRS{insn}; mrs.Verify()) {
+        u64 value = 0;
+        switch (mrs.GetSystemReg()) {
+        case NCE::TpidrEl0:
+            value = params.tpidr_el0;
+            break;
+        case NCE::TpidrroEl0:
+            value = params.tpidrro_el0;
+            break;
+        case NCE::CtrEl0:
+            value = 0x8444C004ULL;
+            break;
+        case NCE::CntfrqEl0:
+            value = Common::g_wall_clock.GetGuestCNTFRQ();
+            break;
+        case NCE::CntpctEl0:
+        case NCE::CntvctEl0:
+            value = static_cast<u64>(Common::g_wall_clock.GetCNTPCT());
+            break;
+        default:
+            return false;
+        }
+        write_gpr(mrs.GetRt(), value);
+        context.Pc += sizeof(u32);
+        return true;
+    }
+    if (auto msr = NCE::MSR{insn}; msr.Verify() && msr.GetSystemReg() == NCE::TpidrEl0) {
+        const u64 value = read_gpr(msr.GetRt());
+        params.tpidr_el0 = value;
+        guest.tpidr_el0 = value;
+        context.Pc += sizeof(u32);
+        return true;
+    }
+    if (auto svc = NCE::SVC{insn}; svc.Verify()) {
+        params.lock.store(SpinLockLocked, std::memory_order_release);
+        guest.svc = svc.GetValue();
+        context.Pc += sizeof(u32);
+        const u64 pending = guest.esr_el1.exchange(0, std::memory_order_acq_rel);
+        const u64 reason = pending | static_cast<u64>(HaltReason::SupervisorCall);
+        NCE::WindowsNceTransition::RedirectToHost(context, guest, true, reason, reinterpret_cast<u64>(NtCurrentTeb()));
+        return true;
+    }
+    return false;
+}
+
 static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception) noexcept {
     if (exception == nullptr || exception->ExceptionRecord == nullptr ||
         exception->ContextRecord == nullptr) {
@@ -1843,12 +1915,30 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
     NoteGuestStackFault(*nce, thread, process, *exception->ExceptionRecord, context);
 #endif
 
+    // rangefb (patcher.cpp): a site no patch area reaches traps with BRK #0xF000 and RedirectKey(pc)
+    // names where execution goes on (its trampoline, or back in the module)
+    if (exception->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        const auto& post_handlers = process->GetPostHandlers();
+        if (const auto redir = post_handlers.find(NCE::X18SitePatcher::RedirectKey(context.Pc));
+            redir != post_handlers.end()) {
+            context.Pc = redir->second;
+            context.X[18] = reinterpret_cast<u64>(NtCurrentTeb());
+            ContinueChecked(exception, context);   // nceresume R3
+        }
+    }
+
     // IMP-006 ordinary guest-x18 sites deliberately trap with BRK #0xF000. Once the tagged
     // process-owned metadata confirms the site, transfer ownership of the native-parameter lock
     // back to the host return path and reuse the proven x18 trap/transition seam.
     if (exception->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT &&
         NCE::WindowsX18FallbackTrap::FindOriginalInstruction(
             context.Pc, process->GetPostHandlers()).has_value()) {
+        // rangefb: a system register access or SVC trapped because no patch area reaches it, run here
+        const u32 orig_insn = *NCE::WindowsX18FallbackTrap::FindOriginalInstruction(context.Pc, process->GetPostHandlers());
+        if (EmulateTrappedSystemInstruction(orig_insn, context, *guest, *params)) {
+            context.X[18] = reinterpret_cast<u64>(NtCurrentTeb());
+            ContinueChecked(exception, context);   // nceresume R3
+        }
         params->lock.store(SpinLockLocked, std::memory_order_release);
         const bool redirected = NCE::WindowsX18FallbackTrap::TryRedirect(
             exception, *guest, process->GetPostHandlers());
@@ -1933,10 +2023,8 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
 
         // Host code can run on a guest-owned thread inside a native epoch (generated-code C
         // helpers, the direct x18 Dynarmic helper and its memory callbacks). An access violation
-        // there is a host fault, never guest state: saving it as GuestContext and redirecting would
-        // later "resume" host code as guest code on a stale host frame. Mirror Linux
-        // HandleHostAccessFault instead: invalidate the guest page and retry, or let the fault
-        // propagate to the next handler.
+        // in a host helper must preserve the host frame. Invalidate the guest page and retry
+        // when possible. Otherwise pass the fault to the next exception handler.
         if (process == nullptr ||
             !process->GetMemory().IsValidVirtualAddressRange(context.Pc, sizeof(u32))) {
             NCE::Stats::Add(NCE::Stats::HostAccessFault);
@@ -1960,9 +2048,8 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        // Linux HandleGuestAccessFault resolves most faults (rasterizer write tracking) inside the
-        // signal handler and resumes guest code directly. Do the same here when the guest stack
-        // the VEH is running on has comfortable headroom; otherwise take the host-return path.
+        // Resolve rasterizer write-tracking faults in the exception handler when the guest
+        // stack has room. Otherwise defer them until execution returns to the host stack.
         {
             // nceresume R7: room to the bottom of the known guest stack block (see the watched-write path), not TIB StackLimit
             const auto* const st = FindGuestStackState(*nce, thread, context.Sp);
@@ -2435,9 +2522,7 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
             if (pending_fault_read && m_guest_ctx.pc != pending_fault_address) {
                 constexpr u32 MaxReadGuardRepeats = 256;
                 constexpr s64 ReadGuardWindowNs = 50'000'000;
-                const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count();
+                const s64 now_ns = NCE::Diagnostics::SteadyClockNanoseconds();
                 if (pending_fault_page != m_windows_read_guard_page ||
                     now_ns - m_windows_read_guard_since_ns > ReadGuardWindowNs) {
                     m_windows_read_guard_page = pending_fault_page;
@@ -2709,8 +2794,8 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
                     }
                 }
 
-                // Last resort: skip the instruction (inherited Linux NCE policy). Count and log it,
-                // since a skipped store silently corrupts data.
+                // Count and log the instruction skipped after recovery failed. A skipped store
+                // can leave the guest with stale data.
                 NCE::Stats::Add(NCE::Stats::FaultSkipped);
                 static std::atomic<u32> logged{};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {

@@ -26,9 +26,7 @@
 #include <unistd.h>
 #include "common/scope_exit.h"
 
-#if defined(__linux__)
-#include <sys/random.h>
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
 #include <sys/types.h>
 #include <sys/random.h>
 #include <mach/vm_map.h>
@@ -65,16 +63,6 @@
 #include <map>
 #include <vector>
 #include "common/logging.h"
-
-#if defined(__ANDROID__) && __ANDROID_API__ < 30
-#include <sys/syscall.h>
-#ifndef MFD_CLOEXEC
-#define MFD_CLOEXEC 0x0001U
-#endif
-static int memfd_create(const char* name, unsigned int flags) {
-    return syscall(__NR_memfd_create, name, flags);
-}
-#endif
 
 namespace Common {
 
@@ -1097,9 +1085,6 @@ public:
             LOG_CRITICAL(HW_Memory, "mmap failed: {}", strerror(errno));
             return false;
         }
-#if defined(__linux__)
-        madvise(virtual_base, virtual_size, MADV_HUGEPAGE);
-#endif
         free_manager.SetAddressSpace(virtual_base, virtual_size);
         return true;
     }
@@ -1150,7 +1135,7 @@ public:
         ASSERT_MSG(ret != MAP_FAILED, "mmap: {}", strerror(errno));
     }
 
-    void Protect(size_t virtual_offset, size_t length, bool read, bool write, bool execute) {
+    void Protect(size_t virtual_offset, size_t length, bool read, bool write, bool /*execute*/) {
         // Intersect the range with our address space.
         AdjustMap(&virtual_offset, &length);
 
@@ -1161,11 +1146,6 @@ public:
         if (write) {
             flags |= PROT_WRITE;
         }
-#ifdef HAS_NCE
-        if (execute) {
-            flags |= PROT_EXEC;
-        }
-#endif
         int ret = mprotect(virtual_base + virtual_offset, length, flags);
         ASSERT_MSG(ret == 0, "mprotect failed: {}", strerror(errno));
     }

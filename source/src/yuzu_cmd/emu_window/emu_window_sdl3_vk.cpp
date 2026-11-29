@@ -74,12 +74,6 @@ EmuWindow_SDL3_VK::EmuWindow_SDL3_VK(InputCommon::InputSubsystem* input_subsyste
                                       nullptr) != nullptr) {
         window_info.type = Core::Frontend::WindowSystemType::Cocoa;
         window_info.render_surface = SDL_Metal_CreateView(render_window);
-    } else if (void* android_window =
-                   SDL_GetPointerProperty(window_props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
-                                          nullptr);
-               android_window != nullptr) {
-        window_info.type = Core::Frontend::WindowSystemType::Android;
-        window_info.render_surface = android_window;
     } else {
         LOG_CRITICAL(Frontend, "Unable to determine native window backend from SDL properties");
         std::exit(EXIT_FAILURE);

@@ -261,6 +261,15 @@ void MeshEpilogue(EmitContext& ctx) {
                 ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, ctx.mesh_point_size, vertex),
                             point_size);
             }
+            for (const auto& [variable, mask] : ctx.mesh_vertex_defaults) {
+                for (u32 element = 0; element < 4; ++element) {
+                    if ((mask >> element) & 1U) {
+                        ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, variable, vertex,
+                                                      ctx.Const(element)),
+                                    element == 3 ? ctx.Const(1.0f) : ctx.f32_zero_value);
+                    }
+                }
+            }
             CopyLines(ctx, vertex, 0, vertex_lines, ctx.mesh_vertex_targets);
             if (convert_depth) {
                 ConvertDepth(ctx, vertex);
@@ -360,6 +369,20 @@ void EmitMeshPrologue(EmitContext& ctx) {
     } else {
         // Every invocation stores the zero.
         ctx.OpStore(ctx.mesh_primitive_count, ctx.u32_zero_value);
+        // Workgroup memory starts undefined and keeps what the previous workgroup wrote; zero
+        // the map and attribute regions before Barrier so unwritten indices/attributes are clean.
+        const Id invocation{LocalInvocation(ctx)};
+        const u32 step{(std::max)(ctx.mesh_threads, 1U)};
+        for (u32 first = 0; first < ctx.mesh_map_bytes; first += step) {
+            const Id word{Clamped(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
+                                  ctx.mesh_map_bytes)};
+            ctx.OpStore(SharedWord(ctx, ctx.mesh_map, word), ctx.u32_zero_value);
+        }
+        for (u32 first = 0; first < ctx.mesh_attribute_words; first += step) {
+            const Id word{Clamped(ctx, ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first)),
+                                  ctx.mesh_attribute_words)};
+            ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, word), ctx.u32_zero_value);
+        }
     }
     if (as_compute) {
         const Id invocation{LocalInvocation(ctx)};

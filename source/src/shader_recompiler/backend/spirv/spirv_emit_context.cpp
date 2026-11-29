@@ -15,6 +15,8 @@
 
 #include "common/common_types.h"
 #include "common/div_ceil.h"
+#include "common/settings.h"
+#include "shader_recompiler/re4_ui_shader.h"
 #include "shader_recompiler/backend/nvn_storage_descriptor.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
@@ -711,7 +713,15 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
     const Id element_type{TypeStruct(U32[1])};
     const Id type{TypeArray(element_type, Const(num_elements))};
     const Id pointer{TypePointer(spv::StorageClass::Private, type)};
-    local_memory = AddGlobalVariable(pointer, spv::StorageClass::Private);
+    static const bool zero_local_cfg = [] {
+        const char* const value = std::getenv("EDEN_NX2_LOCAL_ZERO");
+        return value == nullptr || value[0] != '0';
+    }();
+    const bool is_sw2 = Settings::CurrentProgramIsSwitch2() ||
+                        ((Settings::GetCurrentProgramID() >> 56) == 0x04);
+    local_memory = (is_sw2 && zero_local_cfg)
+                       ? AddGlobalVariable(pointer, spv::StorageClass::Private, ConstantNull(type))
+                       : AddGlobalVariable(pointer, spv::StorageClass::Private);
     if (profile.supported_spirv >= 0x00010400) {
         interfaces.push_back(local_memory);
     }
@@ -1176,6 +1186,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             callback(ssbo_pointer, ssbo_id, ssbo_index);
             AddLabel(else_label);
         }};
+        const auto bound_end_of{[&](size_t index, Id ssbo_addr) {
+            const Id words_len{OpCompositeExtract(U32[1], ssbos[index].U32, 0U)};
+            opcode_rewrites.emplace_back(words_len.value, spv::Op::OpArrayLength);
+            const Id byte_len{OpUConvert(U64, OpShiftLeftLogical(U32[1], words_len, Const(2U)))};
+            return OpIAdd(U64, ssbo_addr, byte_len);
+        }};
         if (info.native_global_bounds) {
             // Native pointers carry no NVN size word. The address belongs to the candidate buffer
             // whose base is the closest one at or below it (bounds come from the binding).
@@ -1183,18 +1199,21 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             Id best_index{Const(~0U)};
             Id best_distance{Constant(U64, ~u64{0})};
             for (size_t index = 0; index < num_buffers; ++index) {
-                if (gmem && index == *gmem) {
-                    continue;   // (the pool table, not a guest buffer)
+                if ((gmem && index == *gmem) || !Sirit::ValidId(ssbos[index].*ssbo_member)) {
+                    continue;   // (the pool table, or unused view)
                 }
                 bases[index] = base_address(index);
                 const Id distance{OpISub(U64, addr, bases[index])};
-                const Id better{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, bases[index]),
-                                             OpULessThan(U1, distance, best_distance))};
+                const Id in_bound = gmem
+                                        ? OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, bases[index]),
+                                                       OpULessThan(U1, addr, bound_end_of(index, bases[index])))
+                                        : OpUGreaterThanEqual(U1, addr, bases[index]);
+                const Id better{OpLogicalAnd(U1, in_bound, OpULessThan(U1, distance, best_distance))};
                 best_distance = OpSelect(U64, better, distance, best_distance);
                 best_index = OpSelect(U32[1], better, Const(static_cast<u32>(index)), best_index);
             }
             for (size_t index = 0; index < num_buffers; ++index) {
-                if (gmem && index == *gmem) {
+                if ((gmem && index == *gmem) || !Sirit::ValidId(ssbos[index].*ssbo_member)) {
                     continue;
                 }
                 access(index, bases[index],
@@ -1202,9 +1221,44 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             }
             return;
         }
+        if (gmem) {
+            // NVN2 (Channel 2): search all single-slot guest storage buffers, clamping each range
+            // to the actually bound buffer length (OpArrayLength) so addresses in adjacent pool
+            // chunks or unbound descriptors fall through to gmem_lookup instead of reading 0.
+            for (size_t index = 0; index < num_buffers; ++index) {
+                if (index == *gmem || !Sirit::ValidId(ssbos[index].*ssbo_member)) {
+                    continue;
+                }
+                const auto& ssbo{info.storage_buffers_descriptors[index]};
+                if (ssbo.cbuf_index >= MESH_DRAW_CBUF_INDEX || ssbo.count != 1) {
+                    continue;
+                }
+                const Id ssbo_addr{base_address(index)};
+                const Id bound_end{bound_end_of(index, ssbo_addr)};
+                Id ssbo_end{bound_end};
+                if (ssbo.indirect_offset == ~0U && UsesNvnStorageDescriptor(info, ssbo)) {
+                    const Id raw_words{EmitGetCbufU32x2(*this, IR::Value{ssbo.cbuf_index},
+                                                        IR::Value{ssbo.cbuf_offset})};
+                    const Id unaligned_addr{OpBitcast(U64, raw_words)};
+                    const Id size{EmitGetCbufU32(*this, IR::Value{ssbo.cbuf_index},
+                                                 IR::Value{ssbo.cbuf_offset + 8})};
+                    const Id req_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size))};
+                    ssbo_end = OpSelect(U64, OpULessThan(U1, bound_end, req_end), bound_end, req_end);
+                } else {
+                    const Id non_null{OpINotEqual(U1, ssbo_addr, Constant(U64, 0ULL))};
+                    ssbo_end = OpSelect(U64, non_null, bound_end, Constant(U64, 0ULL));
+                }
+                const Id cond{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, ssbo_addr),
+                                           OpULessThan(U1, addr, ssbo_end))};
+                access(index, ssbo_addr, cond);
+            }
+            if (gmem_access) {
+                gmem_lookup(addr, gmem_access);
+            }
+            return;
+        }
         for (size_t index = 0; index < num_buffers; ++index) {
-            if ((gmem && index == *gmem) ||
-                !UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
+            if (!UsesNvnStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
                 continue;
             }
             const auto& ssbo{info.storage_buffers_descriptors[index]};
@@ -1217,13 +1271,35 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                        OpULessThan(U1, addr, ssbo_end))};
             access(index, ssbo_addr, cond);
         }
-        if (gmem && gmem_access && !info.native_global_bounds) {
-            gmem_lookup(addr, gmem_access);
-        }
     }};
+    const bool is_sw2 = Settings::CurrentProgramIsSwitch2() ||
+                        ((Settings::GetCurrentProgramID() >> 56) == 0x04);
+    static const bool gm_inline_cfg = [] {
+        const char* const value = std::getenv("EDEN_NX2_GM_INLINE");
+        return value == nullptr || value[0] != '0';
+    }();
+    const auto load_ctrl = [&]() -> spv::FunctionControlMask {
+        if (!is_sw2 || !gm_inline_cfg) {
+            return spv::FunctionControlMask::MaskNone;
+        }
+        if (stage == Stage::Task || stage == Stage::Mesh) {
+            return spv::FunctionControlMask::Inline;
+        }
+        // RE4: inlined into every global access of a graphics stage, the helpers made its UI
+        // pipelines take seconds or hang in the driver's compiler (re4_ui_shader.h)
+        if (stage == Stage::Compute || Shader::Re4UiShaderPathOn()) {
+            return spv::FunctionControlMask::DontInline;
+        }
+        return spv::FunctionControlMask::MaskNone;
+    };
+    const spv::FunctionControlMask non_load_ctrl =
+        (is_sw2 && gm_inline_cfg && stage != Stage::Task && stage != Stage::Mesh &&
+         (stage == Stage::Compute || Shader::Re4UiShaderPathOn()))
+            ? spv::FunctionControlMask::DontInline
+            : spv::FunctionControlMask::MaskNone;
     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
         const Id function_type{TypeFunction(type, U64)};
-        const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone, function_type)};
+        const Id func_id{OpFunction(type, load_ctrl(), function_type)};
         const Id addr{OpFunctionParameter(U64)};
         if (!profile.support_descriptor_aliasing && shift > 2) {
             AddLabel();
@@ -1276,7 +1352,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     }};
     const auto define_write{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
         const Id function_type{TypeFunction(void_id, U64, type)};
-        const Id func_id{OpFunction(void_id, spv::FunctionControlMask::MaskNone, function_type)};
+        const Id func_id{OpFunction(void_id, non_load_ctrl, function_type)};
         const Id addr{OpFunctionParameter(U64)};
         const Id data{OpFunctionParameter(type)};
         if (!profile.support_descriptor_aliasing && shift > 2) {
@@ -1369,6 +1445,17 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             if (const auto kind = kind_of(inst.GetOpcode())) {
                 used[static_cast<size_t>(*kind)] = true;
             }
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::WriteGlobalU8:
+            case IR::Opcode::WriteGlobalS8:
+            case IR::Opcode::WriteGlobalU16:
+            case IR::Opcode::WriteGlobalS16:
+                used[static_cast<size_t>(And)] = true;
+                used[static_cast<size_t>(Or)] = true;
+                break;
+            default:
+                break;
+            }
         }
     }
     const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
@@ -1378,7 +1465,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         const auto kind = static_cast<GlobalAtomic>(index);
         const Id type{kind == AddF32 ? F32[1] : U32[1]};
-        const Id func_id{OpFunction(type, spv::FunctionControlMask::MaskNone,
+        const Id func_id{OpFunction(type, non_load_ctrl,
                                     TypeFunction(type, U64, type))};
         const Id addr{OpFunctionParameter(U64)};
         const Id value{OpFunctionParameter(type)};
@@ -1448,7 +1535,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         })) {
         const Id function_type{TypeFunction(U32[1], U64, U32[1], U32[1])};
         atomic_cas_global_func_u32 =
-            OpFunction(U32[1], spv::FunctionControlMask::MaskNone, function_type);
+            OpFunction(U32[1], non_load_ctrl, function_type);
         const Id address{OpFunctionParameter(U64)};
         const Id comparator{OpFunctionParameter(U32[1])};
         const Id value{OpFunctionParameter(U32[1])};
@@ -1930,15 +2017,14 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
     const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
     texture_buffers.reserve(info.texture_buffer_descriptors.size());
     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
-        if (desc.count != 1) {
-            throw NotImplementedException("Array of texture buffers");
-        }
-        const Id id{AddGlobalVariable(type, spv::StorageClass::UniformConstant)};
+        const Id desc_type{DescType(*this, image_buffer_type, type, desc.count)};
+        const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "texbuf"));
         texture_buffers.push_back({
             .id = id,
+            .pointer_type = type,
             .count = desc.count,
         });
         if (profile.supported_spirv >= 0x00010400) {
@@ -1956,7 +2042,8 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
         const Id image_type{
             TypeImage(sampled_type, spv::Dim::Buffer, false, false, false, 2, format)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+        const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
+        const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "imgbuf"));
@@ -2014,7 +2101,8 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
         const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
+        const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
+        const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
         Name(id, NameOf(stage, desc, "img"));
@@ -2193,6 +2281,35 @@ void EmitContext::DefineInputs(const IR::Program& program) {
         loads[IR::Attribute::TessellationEvaluationPointV]) {
         tess_coord = DefineInput(*this, F32[3], false, spv::BuiltIn::TessCoord);
     }
+    const bool use_barycentric{stage == Stage::Fragment &&
+                               (info.uses_fragment_shader_barycentric || info.per_vertex_generics.any()) &&
+                               profile.support_fragment_shader_barycentric};
+    if (use_barycentric) {
+        AddExtension(profile.support_nv_fragment_shader_barycentric
+                         ? "SPV_NV_fragment_shader_barycentric"
+                         : "SPV_KHR_fragment_shader_barycentric");
+        AddCapability(spv::Capability::FragmentBarycentricKHR);
+        bool need_bary_persp{loads[IR::Attribute::BaryCoordU] || loads[IR::Attribute::BaryCoordV]};
+        bool need_bary_nopersp{loads[IR::Attribute::BaryCoordNoPerspU] ||
+                               loads[IR::Attribute::BaryCoordNoPerspV]};
+        for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+            if (!info.per_vertex_generics.test(index)) {
+                continue;
+            }
+            if (info.interpolation[index] == Interpolation::Smooth) {
+                need_bary_persp = true;
+            } else if (info.interpolation[index] == Interpolation::NoPerspective) {
+                need_bary_nopersp = true;
+            }
+        }
+        if (need_bary_persp) {
+            bary_coord = DefineInput(*this, F32[3], false, spv::BuiltIn::BaryCoordKHR);
+        }
+        if (need_bary_nopersp) {
+            bary_coord_nopersp =
+                DefineInput(*this, F32[3], false, spv::BuiltIn::BaryCoordNoPerspKHR);
+        }
+    }
     for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
         const AttributeType input_type{runtime_info.generic_input_types[index]};
         if (vertex_pulling && runtime_info.vertex_pull_attribs[index].enabled) {
@@ -2236,6 +2353,20 @@ void EmitContext::DefineInputs(const IR::Program& program) {
                 Decorate(id, spv::Decoration::Flat);
                 break;
             }
+            continue;
+        }
+        if (stage == Stage::Fragment && info.per_vertex_generics.test(index) &&
+            profile.support_fragment_shader_barycentric) {
+            const Id elem_type{GetAttributeType(*this, input_type)};
+            const Id array_type{TypeArray(elem_type, Const(3u))};
+            const Id id{DefineInput(*this, array_type, false)};
+            Decorate(id, spv::Decoration::Location, static_cast<u32>(index));
+            Decorate(id, spv::Decoration::PerVertexKHR);
+            Name(id, fmt::format("in_attr{}_per_vertex", index));
+            InputGenericInfo generic_info{GetAttributeInfo(*this, input_type, id)};
+            generic_info.is_per_vertex = true;
+            generic_info.interpolation = info.interpolation[index];
+            input_generics[index] = generic_info;
             continue;
         }
         const Id type{GetAttributeType(*this, input_type)};
@@ -2326,7 +2457,7 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     mesh_attribute_words = (std::max)(
         mesh_primitive_base + Common::DivCeil(mesh_info.max_primitives, 32U) * primitive_lines * 32,
         1U);
-    mesh_map_bytes = 4 + mesh_info.PrimitiveVertices() * mesh_info.max_primitives;
+    mesh_map_bytes = 4 + mesh_info.PrimitiveVertices() * Common::DivCeil(mesh_info.max_primitives, 32U) * 32;
     mesh_shared_u32 = TypePointer(spv::StorageClass::Workgroup, U32[1]);
     mesh_attributes = DefineVariable(*this, TypeArray(U32[1], Const(mesh_attribute_words)),
                                      std::nullopt, spv::StorageClass::Workgroup);
@@ -2417,6 +2548,21 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     };
     for (const u32 line : mesh_info.vertex_lines) {
         mesh_vertex_targets.push_back(target(line, false));
+    }
+    {
+        std::array<u32, IR::NUM_GENERICS> written{};
+        for (const u32 line : mesh_info.vertex_lines) {
+            const IR::Attribute attribute{line};
+            if (IR::IsGeneric(attribute)) {
+                written[IR::GenericAttributeIndex(attribute)] |=
+                    1U << IR::GenericAttributeElement(attribute);
+            }
+        }
+        for (u32 index = 0; index < IR::NUM_GENERICS; ++index) {
+            if (Sirit::ValidId(generics[0][index]) && written[index] != 0xF) {
+                mesh_vertex_defaults.emplace_back(generics[0][index], 0xFU & ~written[index]);
+            }
+        }
     }
     for (const u32 line : mesh_info.primitive_lines) {
         mesh_primitive_targets.push_back(target(line, true));

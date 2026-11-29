@@ -4,13 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <cstdlib>
+#include <ranges>
+
 #include "common/algorithm.h"
 #include "common/assert.h"
 #include "common/logging.h"
-#include <ranges>
 #include "common/settings.h"
 #include "core/core.h"
+#include "video_core/engines/copy_trace.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/guest_memory.h"
@@ -18,7 +19,6 @@
 #include "video_core/renderer_base.h"
 #include "video_core/textures/decoders.h"
 #if NXN1X_DIAGNOSTICS
-#include <cstdlib>
 #include "video_core/engines/dma_trace.h"
 #include "video_core/texture_cache/tic_trace.h"
 #endif
@@ -69,13 +69,8 @@ void MaxwellDMA::CallMultiMethod(Core::System& system, u32 method, const u32* ba
 
 void MaxwellDMA::Launch() {
     LOG_TRACE(Render_OpenGL, "DMA copy {:#x} -> {:#x}", static_cast<GPUVAddr>(regs.offset_in), GPUVAddr(regs.offset_out));
-    // EDEN_NX2_TRACE_DST=<hex>: also log copies writing within 32 MiB above that GPU address.
-    static const u64 trace_destination = [] {
-        const char* value = std::getenv("EDEN_NX2_TRACE_DST");
-        return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ULL;
-    }();
-    if (trace_destination != 0 && GPUVAddr(regs.offset_out) >= trace_destination &&
-        GPUVAddr(regs.offset_out) < trace_destination + (32ULL << 20)) {
+    static const u64 trace_destination = CopyTrace::ReadDestinationBase();
+    if (CopyTrace::ContainsDestination(trace_destination, GPUVAddr(regs.offset_out))) {
         static u32 traced_destination{};
         if (traced_destination++ < 40) {
             LOG_INFO(HW_GPU,
@@ -87,7 +82,7 @@ void MaxwellDMA::Launch() {
                      regs.launch_dma.dst_memory_layout.Value() == LaunchDMA::MemoryLayout::PITCH ? "pitch" : "block");
         }
     }
-    if (static const bool trace = std::getenv("EDEN_NX2_RT_TRACE") != nullptr; trace) {
+    if (static const bool trace = CopyTrace::RenderTargetTraceRequested(); trace) {
         static u32 traced{};
         if (traced++ < 64) {
             LOG_INFO(HW_GPU, "nx2 DMA {:#x} -> {:#x} lines={} length={} launch={:#x}",

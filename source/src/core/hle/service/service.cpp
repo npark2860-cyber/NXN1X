@@ -68,6 +68,21 @@ namespace {
 // device id). Stub replies carry this many zeroed words.
 constexpr u32 StubZeroedWords = 32;
 
+bool AutoStubSwitchSet() {
+    return std::getenv("EDEN_NX2_AUTO_STUB") != nullptr;
+}
+
+bool IpcTraceSwitchSet() {
+    return std::getenv("EDEN_NX2_IPC_TRACE") != nullptr;
+}
+
+bool ShouldAutoStub(HLERequestContext& ctx, const char* service_name, bool env_auto_stub) {
+    const auto* caller = ctx.GetThread().GetOwnerProcess();
+    return Settings::values.use_auto_stub || env_auto_stub ||
+           std::string_view{service_name}.starts_with(Nx2StubPrefix) ||
+           (caller != nullptr && caller->IsSwitch2());
+}
+
 void PushStubZeroes(IPC::ResponseBuilder& rb) {
     for (u32 i = 0; i < StubZeroedWords; ++i) {
         rb.Push<u32>(0);
@@ -77,11 +92,8 @@ void PushStubZeroes(IPC::ResponseBuilder& rb) {
 } // namespace
 
 bool ServiceFrameworkBase::StubAllowed(HLERequestContext& ctx) {
-    static const bool env_auto_stub = std::getenv("EDEN_NX2_AUTO_STUB") != nullptr;
-    const auto* const caller = ctx.GetThread().GetOwnerProcess();
-    if (Settings::values.use_auto_stub || env_auto_stub ||
-        std::string_view{service_name}.starts_with(Nx2StubPrefix) ||
-        (caller != nullptr && caller->IsSwitch2())) {
+    static const bool env_auto_stub = AutoStubSwitchSet();
+    if (ShouldAutoStub(ctx, service_name, env_auto_stub)) {
         // Logged once per command: these are still unimplemented.
         static std::mutex mutex;
         static std::set<std::pair<std::string_view, u32>> logged;
@@ -143,13 +155,8 @@ void ServiceFrameworkBase::RegisterHandlersBaseTipc(const FunctionInfoBase* func
 
 void ServiceFrameworkBase::ReportUnimplementedFunction(HLERequestContext& ctx,
                                                        const FunctionInfoBase* info) {
-    // EDEN_NX2_AUTO_STUB=1 auto-stubs every unknown command without touching the config. Switch 2
-    // programs are always auto-stubbed: they still call many commands nobody has implemented.
-    static const bool env_auto_stub = std::getenv("EDEN_NX2_AUTO_STUB") != nullptr;
-    const auto* const caller = ctx.GetThread().GetOwnerProcess();
-    const bool auto_stub = Settings::values.use_auto_stub || env_auto_stub ||
-                           std::string_view{service_name}.starts_with(Nx2StubPrefix) ||
-                           (caller != nullptr && caller->IsSwitch2());
+    static const bool env_auto_stub = AutoStubSwitchSet();
+    const bool auto_stub = ShouldAutoStub(ctx, service_name, env_auto_stub);
     // Auto-stubbed commands are reported once each: title 1 polls nx2:camera 29 every frame
     // (~47 calls a second), and every report wrote a Critical line, which flushes the log file.
     if (auto_stub) {
@@ -193,7 +200,7 @@ void ServiceFrameworkBase::InvokeRequest(HLERequestContext& ctx) {
 
     LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
     // EDEN_NX2_IPC_TRACE=1 logs every dispatched command and the result word it returned.
-    static const bool ipc_trace = std::getenv("EDEN_NX2_IPC_TRACE") != nullptr;
+    static const bool ipc_trace = IpcTraceSwitchSet();
     if (ipc_trace) {
         LOG_INFO(Service, "ipc {}::{} ({})", service_name, ctx.GetCommand(), info->name);
     }
@@ -224,7 +231,7 @@ void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {
 
     LOG_TRACE(Service, "{}", MakeFunctionString(info->name, GetServiceName(), ctx.CommandBuffer()));
     const uint64_t s49_t0 = S49::On() ? S49::Now() : 0;   // s49: handler time per (service, command)
-    static const bool ipc_trace = std::getenv("EDEN_NX2_IPC_TRACE") != nullptr;
+    static const bool ipc_trace = IpcTraceSwitchSet();
     if (ipc_trace) {
         const auto* w = ctx.CommandBuffer();
         LOG_INFO(Service, "tipc {}::{} ({}) [2]={:#x} [3]={:#x} [4]={:#x}", service_name,

@@ -26,6 +26,7 @@
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/nvn/nvn_pipeline_key.h"
 #include "video_core/nvn/nvn_shader_env.h"
+#include "video_core/shader_handle_program.h"
 #include "video_core/renderer_vulkan/nvn_bridge_device.h"   // lane A: Vulkan::NvnBridge::Get*
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -177,6 +178,35 @@ void KeepLowered(nvn_eden_shader& s, const NvnEnvironment& env) {
         s.lowered = env.LoweredNative();
     }
 }
+// shadertime (NPARK 11-27: stalls of 1-58 s in play): a single shader call on the replay over 50 ms (a translation, a graphics or compute pipeline asked of
+// Eden's cache, a wait for a pipeline still building) is logged in red with its kind and key, so a stall names its path
+enum ShaderTimeKind { ST_TRANSLATE, ST_GRAPHICS, ST_COMPUTE, ST_WAIT, ST_QUEUED, ST_BUILDNOW, ST_N };
+constexpr const char* kShaderTimeName[ST_N] = {"translation", "graphics pipeline", "compute pipeline", "wait for a build", "compute queued before taken", "compute built by the replay"};
+s64 ShaderTimeNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// buildnow: DM_VK_COMPUTE_BUILDNOW=0 waits for the worker as before
+bool BuildNowOn() {
+    static const bool on = [] {
+        const char* const e = std::getenv("DM_VK_COMPUTE_BUILDNOW");
+        const bool v = !(e && e[0] == '0');
+        LOG_INFO(Render_Vulkan, "buildnow: a compute pipeline the replay waits for is {} (DM_VK_COMPUTE_BUILDNOW)", v ? "taken out of the worker queue and built by the replay" : "waited for, as before");
+        return v;
+    }();
+    return on;
+}
+void ShaderTimeNoteNs(ShaderTimeKind kind, u64 ns, s64 now, u64 key);
+void ShaderTimeNote(ShaderTimeKind kind, s64 start, u64 key) {
+    const s64 now = ShaderTimeNow();
+    ShaderTimeNoteNs(kind, static_cast<u64>(now - start), now, key);
+}
+void ShaderTimeNoteNs(ShaderTimeKind kind, u64 ns, s64 now, u64 key) {
+    (void)now;
+    if (ns > 50'000'000 && kind != ST_QUEUED) {   // (a queued time is not the replay's)
+        LOG_WARNING(Render_Vulkan, "[RED] shadertime: {} took {:.1f} ms (key {:016x}): the replay stood still for it", kShaderTimeName[kind], ns / 1e6, key);
+    }
+}
+
 // Graphics state changes can build many pipelines around the same immutable
 // program. Keep the scan result on the shader, but give each environment its
 // own code window and descriptor queries, just as on a cold build.
@@ -333,7 +363,7 @@ void Dim(Shader::TextureType type, nvn_eden_bind& b) {
 struct BridgeFeature { const char* name; bool handled; };
 constexpr BridgeFeature BRIDGE_FEATURES[] = {
     {"texture handle read from a storage buffer table (handle_program)", true},
-    {"texture descriptor array indexed per invocation (is_descriptor_array)", false},
+    {"texture descriptor array indexed per invocation (is_descriptor_array)", true},
     {"texture handle as a pointer word (handle_is_pointer_word)", true},
     {"texture buffer handle from a table (handle_program)", true},
     {"storage texel buffer handle from a table (handle_program)", true},
@@ -422,6 +452,8 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
               .size_shift = d.size_shift, .handle_info = d.handle_program == ~0U ? nullptr : &info, .handle_program = d.handle_program});
     }
     for (const auto& d : info.texture_descriptors) {
+        const bool is_ptr = d.handle_is_pointer_word ||
+                            (nvn_stage == 1 && VideoCommon::HandleIsStoragePointer(info, d, 0));
         nvn_eden_bind b{.kind = NVN_EB_TEX, .is_depth = d.is_depth, .is_ms = d.is_multisample,
                         .is_integer = d.is_integer, .count = d.count, .cbuf = d.cbuf_index,
                         .offset = d.cbuf_offset, .shift_left = d.shift_left,
@@ -430,7 +462,7 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
                         .secondary_offset = d.secondary_cbuf_offset,
                         .secondary_shift_left = d.secondary_shift_left,
                         .handle_info = d.handle_program == ~0U ? nullptr : &info, .handle_program = d.handle_program,
-                        .handle_is_pointer = d.handle_is_pointer_word};
+                        .handle_is_pointer = static_cast<uint8_t>(is_ptr ? 1 : 0)};
         Dim(d.type, b);
         push(b);
     }
@@ -560,7 +592,9 @@ nvn_eden_pipeline* nvn_eden_graphics_pipeline(nvn_eden_shader* const shaders[5],
         }
         auto& env = envs[PROGRAM_OF_NVN[st]].emplace(s->source, query, Lowered(*s));
         KeepLowered(*s, env);
+        const s64 translate_start = ShaderTimeNow();
         const u64 hash = PrepareProgram(*s, env);
+        ShaderTimeNote(ST_TRANSLATE, translate_start, hash);
         if (hash == 0) {
             return nullptr;
         }
@@ -579,7 +613,9 @@ nvn_eden_pipeline* nvn_eden_graphics_pipeline(nvn_eden_shader* const shaders[5],
             env_ptrs.push_back(&*env);
         }
     }
+    const s64 graphics_start = ShaderTimeNow();
     Vulkan::GraphicsPipeline* const pipeline = cache->NvnGraphicsPipeline(key, env_ptrs);
+    ShaderTimeNote(ST_GRAPHICS, graphics_start, key.unique_hashes[0] ^ key.unique_hashes[4]);
     for (auto& env : envs) {
         if (env) {
             env->SetQuery(nullptr);
@@ -639,7 +675,9 @@ nvn_eden_pipeline* nvn_eden_compute_pipeline(nvn_eden_shader* shader, const nvn_
     KeepLowered(*shader, env);
     Vulkan::ComputePipelineCacheKey key;
     std::memset(&key, 0, sizeof(key));
+    const s64 translate_start = ShaderTimeNow();
     key.unique_hash = PrepareProgram(*shader, env);
+    ShaderTimeNote(ST_TRANSLATE, translate_start, key.unique_hash);
     if (key.unique_hash == 0) {
         return nullptr;
     }
@@ -648,7 +686,9 @@ nvn_eden_pipeline* nvn_eden_compute_pipeline(nvn_eden_shader* shader, const nvn_
     }
     key.shared_memory_size = env.SharedMemorySize();
     key.workgroup_size = env.WorkgroupSize();
+    const s64 compute_start = ShaderTimeNow();
     Vulkan::ComputePipeline* const pipeline = cache->NvnComputePipeline(key, env);
+    ShaderTimeNote(ST_COMPUTE, compute_start, key.unique_hash);
     env.SetQuery(nullptr);
     return pipeline ? Record(pipeline, nullptr, pipeline, &key.workgroup_size) : nullptr;
 } catch (const std::exception& e) {
@@ -680,7 +720,10 @@ int nvn_eden_dump_ir(nvn_eden_shader* shader, const nvn_eden_query* query, uint6
     Shader::ObjectPool<Shader::IR::Inst> inst{8192};
     Shader::ObjectPool<Shader::IR::Block> block{32};
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow{32};
-    Shader::Maxwell::Flow::CFG cfg{env, flow, env.StartAddress()};
+    // A graphics stage's code follows its 0x50-byte program header, as the pipeline cache translates it (vk_pipeline_cache.cpp); compute starts at its address
+    const bool graphics = env.ShaderStage() != Shader::Stage::Compute;
+    const u32 start = static_cast<u32>(env.StartAddress() + (graphics ? sizeof(Shader::ProgramHeader) : 0));
+    Shader::Maxwell::Flow::CFG cfg{env, flow, start, false};
     const Shader::IR::Program program = Shader::Maxwell::TranslateProgram(inst, block, env, cfg, cache->NvnHostInfo());
     env.SetQuery(nullptr);
     char name[64];
@@ -710,14 +753,78 @@ int nvn_eden_dump_ir(nvn_eden_shader* shader, const nvn_eden_query* query, uint6
     return 0;
 }
 
+int nvn_eden_pipeline_writes(nvn_eden_pipeline* p) {   // pipeskip (Longshot's writes_memory): the record's bindings, built or not
+    if (!p) {
+        return 1;
+    }
+    const auto* r = reinterpret_cast<const PipelineRecord*>(p);
+    for (const auto& b : r->binds) {
+        if (b.kind == NVN_EB_IMG || b.kind == NVN_EB_IMG_TBUF || (b.kind == NVN_EB_SSBO && b.is_written)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+void* nvn_eden_pipeline_full(nvn_eden_pipeline* p) {
+    const auto* r = reinterpret_cast<const PipelineRecord*>(p);
+    if (!r || !r->graphics || !r->graphics->IsBuilt()) {
+        return nullptr;
+    }
+    return r->graphics->NvnPipeline();
+}
+namespace {
+// quickpipe: a pipeline made with the optimizer off for a draw that waits; VK_NULL_HANDLE when the full one is built by now or none can be made
+VkPipeline QuickPipelineOf(Vulkan::GraphicsPipeline& g) {
+    static std::atomic<u64> made{0}, failed{0}, total_ns{0}, max_ns{0};
+    const s64 t0 = ShaderTimeNow();
+    const VkPipeline qp = g.NvnQuickPipeline();
+    if (g.IsBuilt()) {
+        return VK_NULL_HANDLE;
+    }
+    if (!qp) {
+        const u64 n = ++failed;
+        if (n <= 4 || !(n & (n - 1))) {
+            LOG_WARNING(Render_Vulkan, "quickpipe: {} draws found no quick pipeline (modules released or a build error): they waited for the full one", n);
+        }
+        return VK_NULL_HANDLE;
+    }
+    const u64 ns = static_cast<u64>(ShaderTimeNow() - t0);
+    total_ns += ns;
+    u64 m = max_ns.load();
+    while (ns > m && !max_ns.compare_exchange_weak(m, ns)) {
+    }
+    const u64 n = ++made;
+    if (n <= 4 || !(n & (n - 1))) {
+        LOG_INFO(Render_Vulkan, "quickpipe: {} draws took a quick pipeline instead of waiting (asks {:.1f} ms in all, longest {:.1f} ms)",
+                 n, total_ns.load() / 1e6, max_ns.load() / 1e6);
+    }
+    return qp;
+}
+} // namespace
 int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, int wait) {
     if (!p || !info) {
         return 0;
     }
     const auto* r = reinterpret_cast<const PipelineRecord*>(p);
     *info = {};
-    const bool built = r->graphics ? (r->graphics->IsBuilt() || (wait && r->graphics->NvnWaitForBuild()))
-                                   : (r->compute->NvnIsBuilt() || (wait && r->compute->NvnWaitForBuild()));
+    bool built = r->graphics ? r->graphics->IsBuilt() : r->compute->NvnIsBuilt();
+    VkPipeline quick = VK_NULL_HANDLE;
+    if (!built && wait == 2 && r->graphics) {
+        quick = QuickPipelineOf(*r->graphics);
+        built = quick || r->graphics->IsBuilt();
+    }
+    if (!built && wait && r->compute && BuildNowOn()) {   // buildnow: the compute build taken out of the queue and run here
+        double queued_ms = 0, build_ms = 0;
+        bool on_worker = false;
+        built = r->compute->NvnBuildNow(&queued_ms, &build_ms, &on_worker);
+        const s64 now = ShaderTimeNow();
+        ShaderTimeNoteNs(ST_QUEUED, static_cast<u64>(queued_ms * 1e6), now, r->compute->NvnShaderHash());
+        ShaderTimeNoteNs(on_worker ? ST_WAIT : ST_BUILDNOW, static_cast<u64>(build_ms * 1e6), now, r->compute->NvnShaderHash());
+    } else if (!built && wait) {   // shadertime: the replay waits for the build here
+        const s64 wait_start = ShaderTimeNow();
+        built = r->graphics ? r->graphics->NvnWaitForBuild() : r->compute->NvnWaitForBuild();
+        ShaderTimeNote(ST_WAIT, wait_start, r->graphics ? r->graphics->NvnKey().unique_hashes[4] : r->compute->NvnShaderHash());
+    }
     if (!built) return 1;
     info->built = 1;
     const auto fill = [&](const auto& pl) {
@@ -730,6 +837,10 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
     };
     if (r->graphics) {
         fill(*r->graphics);
+        if (quick) {
+            info->pipeline = quick;
+            info->quick = 1;
+        }
         const auto& h = r->graphics->NvnKey().unique_hashes;
         std::copy(h.begin(), h.end(), info->unique_hashes);
     } else {
@@ -743,8 +854,10 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
     if (r->graphics) {
         const auto& infos = r->graphics->NvnStageInfos();
         info->dyn = DynOf(r->graphics->NvnKey().state);
+        info->viewport_indexed = r->graphics->DrawDiffViewportIndexed();
         if (const Vulkan::Device* const device = Vulkan::NvnBridge::GetDevice()) {   // MakePipeline's
             info->num_viewports = (std::min<u32>)(device->GetMaxViewports(), VideoCommon::Nvn::Maxwell::NumViewports);
+            info->vertex_buffer_sizes = device->IsExtExtendedDynamicStateSupported();
         }
         for (u32 i = 0; i < 32; ++i) {
             info->vs_inputs |= infos[0].loads.Generic(i) ? 1u << i : 0u;
@@ -835,6 +948,12 @@ int nvn_eden_resolution_x2(void) {
     return Settings::values.resolution_info.up_factor == 2.0f;
 }
 
+int nvn_eden_color_is_integer(int vk_format) {
+    const auto rt = VideoCommon::Nvn::NvnRenderTargetFormat(vk_format);
+    return rt != Tegra::RenderTargetFormat::NONE &&
+           VideoCore::Surface::IsPixelFormatInteger(VideoCore::Surface::PixelFormatFromRenderTargetFormat(rt));
+}
+
 void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_state* d,
                         const nvn_eden_dyn* o) {
     const PipelineRecord* const r = RecordOf(p);
@@ -849,7 +968,9 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
     static constexpr std::array<u32, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> NO_RESCALING{};
     auto scaling = NO_RESCALING;
     static_assert(NUM_TEXTURE_SCALING_WORDS == sizeof(o->scaled_textures) / sizeof(u32));
+    static_assert(NUM_IMAGE_SCALING_WORDS == sizeof(o->scaled_images) / sizeof(u32));
     if (o) std::copy_n(o->scaled_textures, NUM_TEXTURE_SCALING_WORDS, scaling.begin());
+    if (o) std::copy_n(o->scaled_images, NUM_IMAGE_SCALING_WORDS, scaling.begin() + NUM_TEXTURE_SCALING_WORDS);
     if (r->compute) {
         cmd.PushConstants(r->compute->NvnPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT,
                           RESCALING_LAYOUT_WORDS_OFFSET, sizeof(scaling), scaling.data());
@@ -967,11 +1088,7 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
         for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
             masks[i] = static_cast<VkColorComponentFlags>(mask_of(i));   // R G B A bits = VK's
             const bool used = i < d->num_colors && d->color_format[i] != 0;
-            const auto rt = used ? VideoCommon::Nvn::NvnRenderTargetFormat(d->color_format[i])
-                                 : Tegra::RenderTargetFormat::NONE;
-            const bool is_int = rt != Tegra::RenderTargetFormat::NONE &&
-                                VideoCore::Surface::IsPixelFormatInteger(
-                                    VideoCore::Surface::PixelFormatFromRenderTargetFormat(rt));
+            const bool is_int = used && nvn_eden_color_is_integer(d->color_format[i]);
             enables[i] = !is_int && ((d->blend_enable >> i) & 1) ? VK_TRUE : VK_FALSE;
             const auto& b = d->blend[i];
             using VideoCommon::Nvn::NvnEquation;
@@ -1008,6 +1125,11 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
             Maxwell::VertexAttribute::Type type;
             if (in.location >= max_attributes || in.stream >= max_bindings ||
                 !VideoCommon::Nvn::NvnAttribFormat(in.vk_format, size, type)) {
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) < 8) {
+                    LOG_ERROR(Render_Vulkan, "[RED] vattr: attribute {} (stream {}, VkFormat {}) left constant: no Maxwell vertex format or past the limits",
+                              in.location, in.stream, in.vk_format);
+                }
                 continue;   // a constant attribute (FillNvnRegs leaves it constant too)
             }
             attributes.push_back({
@@ -1037,7 +1159,7 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
 
 void nvn_eden_cmd_vertex_buffers(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_state* d,
                                  uint32_t first, uint32_t count, void* const* buffers,
-                                 const uint64_t* offsets) {
+                                 const uint64_t* offsets, const uint64_t* sizes) {
     const PipelineRecord* const r = RecordOf(p);
     const Vulkan::Device* const device = Vulkan::NvnBridge::GetDevice();
     if (!r || !r->graphics || !device || !cmdbuf || !count || count > 32) {
@@ -1046,17 +1168,22 @@ void nvn_eden_cmd_vertex_buffers(void* cmdbuf, nvn_eden_pipeline* p, const nvn_e
     const Vulkan::vk::CommandBuffer cmd = Vulkan::vk::CommandBuffer{static_cast<VkCommandBuffer>(cmdbuf), device->GetDispatchLoader()};
     std::array<VkBuffer, 32> bufs;
     std::array<VkDeviceSize, 32> offs;
+    std::array<VkDeviceSize, 32> lens;
     for (u32 i = 0; i < count; ++i) {
         bufs[i] = static_cast<VkBuffer>(buffers[i]);
         offs[i] = offsets[i];
+        lens[i] = sizes && sizes[i] ? sizes[i] : VK_WHOLE_SIZE;
     }
-    if (DynOf(r->graphics->NvnKey().state) & NVN_ED_STRIDE) {
+    const bool dyn_stride = (DynOf(r->graphics->NvnKey().state) & NVN_ED_STRIDE) != 0;
+    if (dyn_stride) {
         std::array<VkDeviceSize, 32> strides;
         for (u32 i = 0; i < count; ++i) {
             const u32 b = first + i;
             strides[i] = d && b < d->num_streams && b < 16 ? d->stream[b].stride : 0;
         }
-        cmd.BindVertexBuffers2EXT(first, count, bufs.data(), offs.data(), nullptr, strides.data());
+        cmd.BindVertexBuffers2EXT(first, count, bufs.data(), offs.data(), sizes ? lens.data() : nullptr, strides.data());
+    } else if (sizes && device->IsExtExtendedDynamicStateSupported()) {
+        cmd.BindVertexBuffers2EXT(first, count, bufs.data(), offs.data(), lens.data(), nullptr);
     } else {
         cmd.BindVertexBuffers(first, count, bufs.data(), offs.data());
     }

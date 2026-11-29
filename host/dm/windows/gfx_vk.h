@@ -5,7 +5,17 @@
 #pragma once
 #define VK_NO_PROTOTYPES
 #include "video_core/nvn/nvn_shader_bridge.h"   // NXN1X (lane B): Eden shaders
+#if defined(DM_NXN1X)
+#include "video_core/drawdiff.h"
+extern uint64_t vk_drawdiff_frame;
+extern int vk_drawdiff_configured;
+void vk_drawdiff_next_frame(uint64_t frame);
+void vk_drawdiff_stop(void);
+#endif
 #include <vulkan/vulkan.h>
+#if defined(DM_NXN1X)
+const uint8_t *vk_drawdiff_scratch(VkBuffer buffer, uint64_t offset, uint64_t size);
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -16,6 +26,7 @@
 #include "nvn_foundation_diag.h"
 #if defined(DM_NXN1X)
 #include "nvn_memory_content.h"
+#include "nvnh_policy.h"
 #endif
 
 // Foundation F0: NVN2-only observation; never changes resource/sync decisions.
@@ -43,7 +54,7 @@ void vk_f0_present_done(uint64_t ticket);
     X(vkCreateSemaphore) X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkDestroyFence) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdResolveImage) \
-    X(vkCreateRenderPass) X(vkCreateRenderPass2) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) \
+    X(vkCreateRenderPass) X(vkCreateRenderPass2) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdExecuteCommands) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdSetLineWidth) X(vkCmdDraw) X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCreatePipelineCache) \
@@ -82,6 +93,9 @@ typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; i
        rb the CPU-mapped readback landing (rbuf in rmh at roff); smem/rmem are owned memories (NULL when bound into a shared backing range pcr) */
     int dl, pcr, rb_whole, rb_noncoh; VkBuffer sbuf, rbuf; VkDeviceMemory smem, rmem, smh, rmh; VkDeviceSize soff, roff; uint8_t *rb; uint64_t rb_sub, pcv_cur, pc_wfence; struct pcvol *pv; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
+#if defined(DM_NXN1X)
+const vkpool_t *vk_drawdiff_pool(uint64_t *address, uint64_t bytes);
+#endif
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
 // Tracked copies refresh at submission begin; NVN2 untracked copies may refresh on first binding, before GPU access.
 void vk_pools_sync(VkCommandBuffer cb);
@@ -89,6 +103,7 @@ void vk_pools_sync(VkCommandBuffer cb);
 // ---- submissions (gfx_vk_core.c) ----
 typedef struct vksub vksub_t;
 VkCommandBuffer vk_cmd(void);          // the current submission's main command buffer (recording); R2 (parallel recording): this thread's recording target's
+VkCommandBuffer vk_cmd_peek(void);     // same handle without marking main dirty (for conditional preparation such as vk_tex_prepare)
 // R2 (parallel recording): the command buffer a thread records into and its generation (bumped at each begin and whenever the host's own binds make the memos
 // of the bound state stale: the bind cache g_bc, s35, s45, the vertex stream memos compare it). g_vk_rt points every thread at the replay thread's target, which
 // gfx_vk_core.c keeps equal to the current slot's main command buffer (vk_cmd_split, mtl_sub_begin, mtl_sub_commit); a worker may later point its own at its
@@ -96,7 +111,7 @@ VkCommandBuffer vk_cmd(void);          // the current submission's main command 
 // R3 (parallel recording): ar is the arena the thread's per-draw allocations come from (vk_scratch, vk_alloc_set: scratch blocks and descriptor pools,
 // gfx_vk_core.c struct vk_arena); NULL = the current slot's own arena, as before (the replay thread's target keeps it NULL)
 struct vk_arena;
-typedef struct vk_rec_target { VkCommandBuffer cb; uint64_t gen; struct vk_arena *ar; } vk_rec_target;
+typedef struct vk_rec_target { VkCommandBuffer cb; uint64_t gen; struct vk_arena *ar; int dirty; } vk_rec_target;
 extern _Thread_local vk_rec_target *g_vk_rt;   // R2 (parallel recording)
 #define g_cmd_gen (g_vk_rt->gen)   // R2 (parallel recording): was a global (gfx_vk_core.c)
 int vk_sub_open(void);                 // a submission is being recorded
@@ -112,12 +127,13 @@ void vk_up_lock(void); void vk_up_unlock(void);
 // arena or context is made and nothing below runs). Each worker has its own recording contexts (gfx_vk_exec.c struct rec_ctx, struct rec_eden with its own Eden rings),
 // recording target (g_vk_rt), and per submission slot a command pool, primary command buffers and an arena, all rewound in that slot's slot_recycle. Nothing submits
 // a worker's command buffer yet. A chunk is one primary command buffer of a part's ordered list; the slot keeps the list (vk_chunk_*), recycled with the slot
-typedef struct vk_chunk { VkCommandBuffer cb; int worker; int done; } vk_chunk;   // done: 0 recording, 1 ended, -1 failed (cb not usable)
+typedef struct vk_chunk { VkCommandBuffer cb; int worker; int done; int sec; } vk_chunk;   // done: 0 recording, 1 ended, -1 failed; sec: 1 secondary CB executed via wrapper primary
 int vk_par_workers(void);                                  // workers running (0: parallel recording off)
 void vk_par_run(int w, void (*fn)(void *), void *arg);     // queue fn(arg) on worker w (its g_rec, g_rec_e, g_vk_rt are its own); blocks while its queue is full
 void vk_par_drain(void);                                   // wait until every worker's queue is empty and its last job returned
 int vk_sub_slot(void);                                     // the open submission's slot (-1 between submissions)
 VkCommandBuffer vk_par_chunk_begin(int slot);              // worker thread: begin its next primary of that slot as its recording target (NULL if the begin failed)
+VkCommandBuffer vk_par_chunk_begin_sec(int slot, VkRenderPass rp);   // worker thread: begin its next secondary CB for an inherited render pass
 VkResult vk_par_chunk_end(void);                           // worker thread: end it; its target has no command buffer until the next begin
 int vk_chunk_add(int worker);                              // replay thread: append a chunk to the open slot's list (cb unknown yet), its index
 void vk_chunk_finish(int slot, int i, VkCommandBuffer cb, int ok);   // any thread: chunk i of that slot recorded (ok) or not
@@ -152,7 +168,8 @@ void vk_ubl_copy(struct vk_ubl *dst, const struct vk_ubl *src);   // S1e (parall
 // puts them back at the segment's place among the submission's post ops when the part is joined (vk_par_merge_posts)
 typedef struct vk_par_view vk_par_view;
 vk_par_view *vk_par_view_new(void);
-int vk_par_handout(int worker, vk_par_view *v);   // replay thread, no pass open: the view taken, the segment's post placeholder, the R chunk ended, the W chunk listed (its index), a new R chunk begun
+int vk_par_handout(int worker, vk_par_view *v);   // replay thread, no pass open: the view taken, the segment's post placeholder, the R chunk ended (if dirty), the W chunk listed (its index), a new R chunk begun
+int vk_par_handout_sec(int worker, vk_par_view *v, int *wrap_ci_out);   // same for a secondary CB chunk; when wrap_ci_out != NULL, flushes dirty R chunk and reserves a primary wrapper slot before it
 void vk_par_wk_begin(vk_par_view *v); void vk_par_wk_end(void);   // worker thread: its segment's view (post ops, occlusion, GPU-write lookups go to / come from it)
 void vk_par_merge_posts(vk_par_view *v);   // replay thread, the part joined: the view's post ops in place of the segment's placeholder
 int vk_par_pick(void);                     // the worker with the fewest jobs queued or running
@@ -179,6 +196,12 @@ int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size);
 void vk_gml_note(const uint32_t *log);   // its write log, copied back after the submission (gfx_vk_core.c gml_copy_back)   // raw global memory: the memory pool table (dmsh_abi.h DMSH_GMEM_MAP_*), 0 when the device has no buffer device address
 VkBuffer vk_atomic_scratch(VkDeviceSize size);
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off);   // host-visible memory that lives until this submission completes
+int vk_exposure_mode(void);
+void vk_oot_flash_log(const char *format, ...);
+void vk_exposure_trace_skipped(uint64_t shader, unsigned mode, unsigned matches, unsigned reason);
+void vk_exposure_sample(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                        uint64_t address, uint64_t pool_base, uint64_t pool_serial,
+                        uint64_t shader, unsigned mode, int staged, int copied);
 void vk_tex_mem_stats(uint64_t out[5]);   // NVN2 memory report (gfx_vk_core.c): live images, their bytes, evicted over their memory, evicted under memory pressure, NVN2 sparse layers' bytes
 int vk_sparse_tiles_ok(void);   // NVN2 2D sparse tiles (gfx_vk_tex.c s2tile_*): sparse binding, sparseResidencyImage2D enabled and the standard 2D block shape (logged once)
 void vk_image_sparse_reqs(VkImage img, uint32_t *n, VkSparseImageMemoryRequirements *r);   // vkGetImageSparseMemoryRequirements (0 when the entry point is missing)
@@ -209,13 +232,14 @@ extern int g_occdiag, g_occ2;
 extern uint64_t g_vk_pends;   // gfx_vk_exec.c: the replay thread's pass ends
 void vk_occ2_begin(VkCommandBuffer cb, uint64_t ser); void vk_occ2_end(void); void vk_occ2_handout(uint64_t ser0, uint64_t n); uint64_t vk_occ2_serial(void); uint64_t vk_occ2_ser_off(void);
 void vk_occd_read(uint64_t a, uint64_t n, int kind); void vk_occd_exec_log(double frames);
+void vk_occ2_bind_read(uint64_t a, uint64_t n);   // occ-s3: a buffer bind over a pending report word resolves it first
 // occ-s2 / occ-s3 (design\OCCLUSION_REDESIGN.md steps 2 and 3; gfx_vk_core.c "occ-s2 / occ-s3"). g_occ2 = 2 (DM_VK_OCC2=s2): samples-passed reports resolved on the GPU in stream order
 // (vk_occ2_pass_end: a pass of the replay thread ended, a resolve point if reports are pending); 3 (s3): and render conditions on them evaluated by the GPU. vk_occ2_rseq: the replay
 // thread's next report sequence (a report's record and predicate index); vk_occ2_rseq_chk: the dry pass's name for the report being committed; vk_occ2_job_join / join_end: a part's
 // worker segments joined (their begun queries; deferred resolves). vk_occ3_pred: a GPU condition's predicate (q: report rx against report ry or the constant yc), 1 with its byte offset
 // in the resolve buffer, 0 = evaluated on the CPU; vk_occ3_wait: the CPU's last resort (wait for report r's submission; 1 landed); vk_occ3_begin / end: around a gated draw or clear
 typedef struct { uint64_t rx, ry, yc; int yrep; } vk_occ3_q;
-void vk_occ2_pass_end(void); uint64_t vk_occ2_rseq(void); void vk_occ2_rseq_chk(uint64_t want); void vk_occ2_job_join(vk_par_view *v, int ok); void vk_occ2_join_end(void);
+void vk_occ2_pass_end(void); uint64_t vk_occ2_rseq(void); void vk_occ2_rseq_chk(uint64_t want); void vk_occ2_job_join(vk_par_view *v, int ok); void vk_occ2_join_end(void); int vk_occ2_is_counting(void);
 int vk_occ3_pred(const vk_occ3_q *q, uint32_t *off); int vk_occ3_wait(uint64_t r); void vk_occ3_begin(VkCommandBuffer cb, uint32_t off, int inv); void vk_occ3_end(VkCommandBuffer cb);
 void vk_occ3_exec_log(double f, const uint64_t *core);
 // occ-s3fast (design\OCCLUSION_REDESIGN.md 6.10): resolve points only where something reads the reports. vk_o3p_want (gfx_vk_exec.c, the plan made by a pre-walk of each list): at
@@ -226,11 +250,41 @@ int vk_o3p_want(uint64_t ser, uint64_t plo, uint64_t phi); void vk_occ2_opp(void
 // vk_o3r_cond / vk_o3r_flush (DM_VK_OCC_CONDDIAG=1, diagnostic): a CPU-evaluated condition's words read back by the GPU at its place in the stream (flushed where no pass is open)
 void vk_o3r_cond(uint64_t addr, int mode, int skip, int cls); void vk_o3r_flush(void);
 uint64_t vk_fence_done(void);   // highest submission with GPU work AND CPU copy-back/mirrors/post ops completed
+void vk_frame_metrics_present(uint64_t ticket);
+
+enum { OOT_FLASH_LIGHTING, OOT_FLASH_DLSS_IN, OOT_FLASH_DLSS_OUT,
+       OOT_FLASH_COMPOSE_SCENE, OOT_FLASH_COMPOSE_BLOOM, OOT_FLASH_COMPOSE_GAIN };
+typedef struct {
+    uint32_t valid, nonfinite, white, capped, sum_q10, peak_bits;
+} vk_oot_flash_values;
+typedef struct {
+    union { vk_oot_flash_values values; uint32_t compose_constants[15]; };
+    uint64_t frame, recorded_frame, capture_ns, key, eval;
+    uint32_t width, height, stage, source_width, source_height;
+    VkImageUsageFlags raw_flags;
+    VkResult view_result;
+    const char *status;
+} vk_oot_flash_record;
+int vk_oot_flash_enabled(void);
+int vk_oot_flash_portable_enabled(void);
+uint64_t vk_oot_flash_frame(void);
+void vk_oot_flash_present(uint64_t ticket);
+void vk_oot_flash_post(vk_oot_flash_record *record);
+void vk_oot_flash_sample(VkCommandBuffer cb, VkImageView view, uint32_t w, uint32_t h,
+                         unsigned stage, uint64_t key, uint64_t eval);
 
 // ---- formats and textures (gfx_vk_tex.c) ----
 typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb; } vkfmt_t;
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 typedef struct vkimg vkimg_t;
+#if defined(DM_NXN1X)
+typedef struct {
+    int64_t width, height, depth, format, levels, layers, type;
+} vk_drawdiff_view;
+int vk_drawdiff_image_view(const vkimg_t *base, VkImageView bound, vk_drawdiff_view *out);
+int vk_drawdiff_dummy_texel(VkBufferView bound);
+int vk_drawdiff_texel_matches(VkBufferView view, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkFormat format);
+#endif
 VkImageView vk_rescaled_view(vkimg_t *im, const tex_t *tex, const view_t *view, int dim, int arrayed, int attachment);
 void vk_before_native_readback(const vkimg_t *im);
 int vk_rescale_eligible(vkimg_t *im);
@@ -240,6 +294,7 @@ void vk_rescale_blit(VkCommandBuffer cb, vkimg_t *im, int enlarge, VkImageAspect
 struct vkimg {
     vkimg_t *scaled;
     unsigned scaled_valid, scale_rating;
+    unsigned native_stale;   // 2X persist (gfx_vk_exec.c finish_pass_scale): the 4K copy was drawn and the 1X one not brought up to it
     int scale_caps;
     uint64_t scale_frame;
 
@@ -254,6 +309,7 @@ struct vkimg {
     uint64_t residency_key;          // bounded eviction history; never used to identify image contents
     uint32_t residency_idle;         // learned reuse interval for normal pressure; critical reclamation still uses fences
     uint8_t released_hint;           // API object finalized; a cache hint, NEVER content/lifetime proof
+    uint8_t no_storage_upgrade;      // S1e/r72: img_upgrade refused or format cannot take STORAGE_BIT (workers do not abort on it)
     uint8_t rdi_first;                // slot12 replaydiag: first use since made, 0 none yet, 1 a GPU write (attachment, clear, copy, storage), 2 a read (sampled view)
     uint16_t rdi_slot;                // slot12 replaydiag: its entry in the new-image table (gfx_vk_tex.c rdi_*) + 1, 0 untracked
     uint32_t rdi_gen;                // slot12 replaydiag: the table window it was counted in
@@ -270,6 +326,8 @@ struct vkimg {
     uint64_t pkg_tser;   // s27 (gfx_vk_tex.c): the texture object (serial) its storage was last uploaded or checked for
     nvn_texdesc pkg_d;              // r44: the description it was uploaded with (DM_VK_TEXDUMP raw blocks)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released; uint64_t cc_ser;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep); cc_ser: r73, the last serial cpu_first_use looked at
+    uint64_t no_pkg_ser, no_pkg_cwgen;   // lock-free fast path in vk_tex: non-packaged serial verified at g_cw_gen
+    uint64_t video_seq;                  // NVN2 (nx2:vdecsvc): sequence of the last CPU-decoded video frame uploaded into this image
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     uint64_t made;                  // NVN2 (11-16): the present it was made at (img_evict_idle's minimum age)
     uint64_t gaddr; int refs;       // NVN2 (11-16): its storage's guest address; storage keys beyond the first that share it (sparse_share), each dropped once before the image
@@ -288,6 +346,7 @@ struct vkimg {
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
     uint64_t wpres;                   // NVN2 diagnostic: 1 + the present (g_tex_frame) it was last rendered to as an attachment, 0 never
+    uint64_t first_rf;                // pipeskip: 1 + the present it was first rendered to as an attachment, 0 never (Longshot targets_persistent)
     nvn_texdesc kd;                   // NVN2 diagnostic: the description it was made for ([alias] stale read: what differs)
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
@@ -300,7 +359,11 @@ void vk_defer_free_bview(VkBufferView v);   // r75   // r74: a texture buffer as
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 enum vk_view_role { VK_VIEW_SAMPLED, VK_VIEW_ATTACHMENT, VK_VIEW_STORAGE };
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+VkImageView vk_oot_flash_attachment_view(vkimg_t *im, const tex_t *tex, VkResult *result);
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
+extern _Thread_local int g_treg_is_cur;
+int vk_tex_is_static_pkg(const vkimg_t *im, const tex_t *t);
+int vk_tex_static_still_ok(vkimg_t *im, uint64_t tser);
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)
 VkSampler vk_samp_by_id(int sid);
 extern __thread VkFormat vk_view_fmt; extern __thread uint32_t vk_view_layers;   // the format and layer count of the view vk_tex_view last returned on this thread
@@ -308,6 +371,9 @@ VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int)
 VkSampler vk_dummy_sampler(void);
 int vk_samp_cmp(int sid);   // r46: the registered sampler's compare mode (-1 not registered)
 VkSampler vk_samp_cmp_variant(int sid, int want);   // r46: the sampler with compare on (want 1) or off (0), other parameters as registered
+enum oot_lighting_pass { OOT_LIGHT_NONE, OOT_TREE_SHADOW, OOT_LOCAL_SHADOW, OOT_VOLUME_FOG, OOT_FOG_COMPOSITE };
+enum oot_lighting_pass vk_oot_lighting_pass(int stage, uint64_t shader);
+VkSampler vk_oot_lighting_sampler(enum oot_lighting_pass pass, int sid, int dref, VkImageAspectFlags aspect, VkSampler original);
 VkBufferView vk_dummy_tbuf(int storage);
 void vk_end_pass_land(void);   // vk_end_pass, then the deferred uniform updates land (before copies, dispatches, the submission's end)
 void vk_img_barrier_all(VkCommandBuffer cb);   // version 1: one global memory barrier (all images stay in GENERAL)
@@ -318,6 +384,16 @@ enum { RK_SUPPORT, RK_CBUF, RK_C1, RK_DRV, RK_SBUF, RK_UBO_PTR, RK_SBUF_UBO, RK_
 enum { RD_UBO, RD_SSBO, RD_SAMPLED, RD_STORAGE, RD_TBUF, RD_STORAGE_TBUF, RD_IMAGE, RD_SAMPLER };
 enum { RS_NONE, RS_TEX, RS_SLOT, RS_ID, RS_UBO };
 typedef struct __attribute__((packed)) { uint8_t kind, desc, dim, flags; uint16_t binding, count; int16_t reg; uint8_t samp, fmt; int32_t off, samp_arg; } dmsv_bind;
+// DMSV flags: the writer bit takes precedence. Older bundles cannot distinguish
+// an absent resource record from a read-only one and have no confirmed-read bit.
+static inline int vk_bundle_ssbo_access(unsigned flags) {
+    if (flags & 4) return 1;
+    return (flags & 16) ? 0 : -1;
+}
+void vk_ssbo_bound(int stage, uint64_t address, uint64_t size, int written,
+                   int indirect, int has_reach, uint64_t reach);
+void vk_hy_bind_ssbo_read(int bundle, int indirect, uint64_t size);
+void vk_hy_bind_st(int kind, int st, uint64_t bytes, uint64_t key);
 _Static_assert(sizeof(dmsv_bind) == 20, "dmsv_bind");
 typedef struct {
     uint64_t key; int stage;          // NVN stage: 0 vertex 1 fragment 2 geometry 3 tess control 4 tess eval 5 compute
@@ -344,8 +420,12 @@ typedef struct {
                                         // from their binds: 0 not known yet, 1 none, 2 writes storage (an image, a storage texel buffer, a written storage buffer); sticky at 2
     // fstage (gfx_vk_eden.inc, DK Bananza 11-22): a fragment shader's written storage buffers seen bound from imported pool chunks (learned by the replay thread at its
     // draws' bindings: Eden bind cbuf, offset, array index, indirect offset, atomic); fst_state 0 none seen, 1 staged at its direct draws, 2 off for the run (reason logged)
-    struct { uint32_t cbuf, off, k, ind; uint8_t atomic; } fst_b[4]; int fst_n, fst_state, fst_unused; uint64_t fst_frame; uint32_t fst_in_frame;
+    struct { uint32_t cbuf, off, k, ind; uint8_t atomic, stage; } fst_b[4]; int fst_n, fst_state, fst_unused; uint64_t fst_frame; uint32_t fst_in_frame, fst_reused_in_frame;
+    uint16_t hy3_cancels, hy3_ok; uint8_t hy3_skip;   // stage2s: auto-skip new staging for compute shaders that always self-cancel
 } vkshader_t;
+extern uint64_t g_st_gpuw_ns, g_st_gpuw_n, g_st_split_ns, g_st_split_n;
+void vk_hy3_mark(VkBuffer *b, VkDeviceSize *u);
+void vk_hy3_rewind(VkBuffer b, VkDeviceSize u);
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader (Eden mode: when SetShaders gave no readable code for the key)
 int vk_shader_stage(uint64_t key);   // the shader's NVN stage, -1 unknown
 int vk_eden_mode(void);   // NXN1X (lane B): 1 = NVN shaders go through Eden's recompiler and pipeline cache (default), 0 = the shaders.dmsv bundle (DM_VK_EDEN=0, bring-up A/B only)

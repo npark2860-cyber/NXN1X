@@ -17,7 +17,6 @@ std::vector<X18FallbackSite> X18SitePatcher::Collect(
     std::span<const u8> program_image, const Kernel::CodeSet::Segment& code) {
     std::vector<X18FallbackSite> result;
 
-#if defined(_WIN32)
     const auto text = program_image.subspan(code.offset, code.size);
     const auto words = std::span<const u32>{reinterpret_cast<const u32*>(text.data()),
                                             text.size() / sizeof(u32)};
@@ -33,10 +32,6 @@ std::vector<X18FallbackSite> X18SitePatcher::Collect(
             });
         }
     }
-#else
-    (void)program_image;
-    (void)code;
-#endif
 
     return result;
 }
@@ -46,7 +41,6 @@ void X18SitePatcher::Apply(Common::ProcessAddress load_base,
                            std::vector<u8>& program_image,
                            std::span<const X18FallbackSite> sites,
                            X18FallbackMetadata& metadata) {
-#if defined(_WIN32)
     auto text = std::span{program_image}.subspan(code.offset, code.size);
     auto words = std::span<u32>{reinterpret_cast<u32*>(text.data()), text.size() / sizeof(u32)};
 
@@ -76,13 +70,6 @@ void X18SitePatcher::Apply(Common::ProcessAddress load_base,
         metadata.insert_or_assign(MetadataKey(runtime_pc),
                                   MetadataValue(site.instruction, site.may_access_memory));
     }
-#else
-    (void)load_base;
-    (void)code;
-    (void)program_image;
-    (void)sites;
-    (void)metadata;
-#endif
 }
 
 } // namespace Core::NCE

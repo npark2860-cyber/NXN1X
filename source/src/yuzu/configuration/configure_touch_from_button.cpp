@@ -13,22 +13,8 @@
 #include "input_common/main.h"
 #include "ui_configure_touch_from_button.h"
 #include "yuzu/configuration/configure_touch_from_button.h"
+#include "yuzu/configuration/input_mapping_text.h"
 #include "yuzu/configuration/configure_touch_widget.h"
-
-static QString GetKeyName(int key_code) {
-    switch (key_code) {
-    case Qt::Key_Shift:
-        return QObject::tr("Shift");
-    case Qt::Key_Control:
-        return QObject::tr("Ctrl");
-    case Qt::Key_Alt:
-        return QObject::tr("Alt");
-    case Qt::Key_Meta:
-        return QString{};
-    default:
-        return QKeySequence(key_code).toString();
-    }
-}
 
 static QString ButtonToText(const Common::ParamPackage& param) {
     if (!param.Has("engine")) {
@@ -36,7 +22,7 @@ static QString ButtonToText(const Common::ParamPackage& param) {
     }
 
     if (param.Get("engine", "") == "keyboard") {
-        return GetKeyName(param.Get("code", 0));
+        return InputMapping::GetKeyName(param.Get("code", 0));
     }
 
     if (param.Get("engine", "") == "sdl") {

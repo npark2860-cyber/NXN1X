@@ -20,17 +20,13 @@ cd eden
 
 Or use Qt Creator (Create Project -> Import Project -> Git Clone).
 
-## Android
-
-Android has a completely different build process than other platforms. See its [dedicated page](build/Android.md).
-
 ## Initial Configuration
 
 If the configure phase fails, see the `Troubleshooting` section below. Usually, as long as you followed the dependencies guide, the defaults *should* successfully configure and build.
 
 ### Option A: Qt Creator
 
-This is the recommended GUI method for Linux, macOS, and Windows.
+This is the recommended GUI method for macOS and Windows.
 
 <details>
 <summary>Click to Open</summary>

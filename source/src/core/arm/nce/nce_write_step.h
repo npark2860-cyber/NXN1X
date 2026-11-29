@@ -28,6 +28,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "core/arm/nce/diagnostics.h"
 
 namespace Core::NCE::WriteStep {
 
@@ -80,11 +81,6 @@ enum class Kind : u32 {
         return Kind::System;
     }
     return Kind::Step;
-}
-
-// Log the first four faults, then every power of two.
-[[nodiscard]] inline bool Sample(u64 count) {
-    return count <= 4 || (count & (count - 1)) == 0;
 }
 
 struct Counters {
@@ -149,7 +145,7 @@ inline void NoteFallback(u64 fault, Kind kind) {
     case Kind::Step:
         break;
     }
-    if (Sample(fault)) {
+    if (Diagnostics::ShouldLogSample(fault)) {
         LogSummary(fault);
     }
 }
@@ -171,13 +167,14 @@ inline void NoteStep(u64 fault, bool completed, bool halted, bool still_cached, 
             c.halts.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if ((incomplete != 0 && Sample(incomplete)) || (stepped != 0 && stepped <= 4)) {
+    if ((incomplete != 0 && Diagnostics::ShouldLogSample(incomplete)) ||
+        (stepped != 0 && stepped <= 4)) {
         LOG_WARNING(Core_ARM,
                     "NCE_WRITE_STEP step pc={:#x} insn={:08x} fault={:#x} completed={} halted={} "
                     "still_cached={} ns={}",
                     pc, instruction, fault_address, completed, halted, still_cached, ns);
     }
-    if (Sample(fault)) {
+    if (Diagnostics::ShouldLogSample(fault)) {
         LogSummary(fault);
     }
 }

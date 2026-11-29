@@ -1192,9 +1192,6 @@ add_library(core STATIC
 
 if (ENABLE_WIFI_SCAN)
     target_sources(core PRIVATE internal_network/wifi_scanner.cpp)
-    if (LINUX)
-        target_link_libraries(core PRIVATE iw)
-    endif()
 else()
     target_sources(core PRIVATE internal_network/wifi_scanner_dummy.cpp)
 endif()
@@ -1202,10 +1199,6 @@ endif()
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 
-    if(TARGET iw)
-        target_link_libraries(core PRIVATE iw)
-        message(STATUS "Linking 'core' with iw on Linux.")
-    endif()
 endif()
 
 if (MSVC)
@@ -1252,98 +1245,78 @@ if (ENABLE_WEB_SERVICE)
 endif()
 
 if (HAS_NCE)
+    # Windows ARM64 keeps x18/TEB and host TPIDR platform-owned. Use the verified
+    # Windows transition/runtime owners and assemble the entry shim with MSVC armasm64.
+    get_filename_component(NCE_WINDOWS_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(NCE_ARMASM64 "${NCE_WINDOWS_COMPILER_BIN}/armasm64.exe")
+    if (NOT EXISTS "${NCE_ARMASM64}")
+        # Eden's normal Windows ARM64 build uses MSYS2 CLANGARM64, while the verified
+        # Windows entry shim is assembled by the Visual Studio ARM64 assembler already
+        # present on supported Windows build hosts. Do not add a second assembler.
+        file(GLOB NCE_ARMASM64_CANDIDATES
+            "C:/Program Files/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
+            "C:/Program Files/Microsoft Visual Studio/18/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
+            "C:/Program Files (x86)/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
+            "C:/Program Files (x86)/Microsoft Visual Studio/18/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe")
+        if (NCE_ARMASM64_CANDIDATES)
+            list(SORT NCE_ARMASM64_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
+            list(GET NCE_ARMASM64_CANDIDATES 0 NCE_ARMASM64)
+        endif()
+    endif()
+    if (NOT EXISTS "${NCE_ARMASM64}")
+        message(FATAL_ERROR
+            "Windows ARM64 NCE requires the Visual Studio ARM64 armasm64.exe tool")
+    endif()
+
+    set(NCE_WINDOWS_ENTRY_SOURCE
+        "${CMAKE_CURRENT_SOURCE_DIR}/arm/nce/windows_nce_entry.asm")
+    set(NCE_WINDOWS_ENTRY_OBJECT
+        "${CMAKE_CURRENT_BINARY_DIR}/windows_nce_entry.obj")
+    add_custom_command(
+        OUTPUT "${NCE_WINDOWS_ENTRY_OBJECT}"
+        COMMAND "${NCE_ARMASM64}" -nologo
+                "${NCE_WINDOWS_ENTRY_SOURCE}" "${NCE_WINDOWS_ENTRY_OBJECT}"
+        DEPENDS "${NCE_WINDOWS_ENTRY_SOURCE}"
+        VERBATIM)
+    set_source_files_properties("${NCE_WINDOWS_ENTRY_OBJECT}" PROPERTIES
+        GENERATED TRUE
+        EXTERNAL_OBJECT TRUE)
+
     target_sources(core PRIVATE
-        arm/nce/arm_nce_asm_definitions.h
         arm/nce/arm_nce.h
+        arm/nce/arm_nce_asm_definitions.h
+        arm/nce/arm_nce_windows.cpp
+        arm/nce/current_nce_context.h
+        arm/nce/diagnostics.h
         arm/nce/guest_context.h
         arm/nce/instructions.h
         arm/nce/patcher.cpp
         arm/nce/patcher.h
-        arm/nce/visitor_base.h)
-
-    if (WIN32)
-        # Windows ARM64 keeps x18/TEB and host TPIDR platform-owned. Use the verified
-        # Windows transition/runtime owners and assemble the entry shim with MSVC armasm64.
-        get_filename_component(NCE_WINDOWS_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
-        set(NCE_ARMASM64 "${NCE_WINDOWS_COMPILER_BIN}/armasm64.exe")
-        if (NOT EXISTS "${NCE_ARMASM64}")
-            # Eden's normal Windows ARM64 build uses MSYS2 CLANGARM64, while the verified
-            # Windows entry shim is assembled by the Visual Studio ARM64 assembler already
-            # present on supported Windows build hosts. Do not add a second assembler.
-            file(GLOB NCE_ARMASM64_CANDIDATES
-                "C:/Program Files/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
-                "C:/Program Files/Microsoft Visual Studio/18/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
-                "C:/Program Files (x86)/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe"
-                "C:/Program Files (x86)/Microsoft Visual Studio/18/*/VC/Tools/MSVC/*/bin/Hostarm64/arm64/armasm64.exe")
-            if (NCE_ARMASM64_CANDIDATES)
-                list(SORT NCE_ARMASM64_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
-                list(GET NCE_ARMASM64_CANDIDATES 0 NCE_ARMASM64)
-            endif()
-        endif()
-        if (NOT EXISTS "${NCE_ARMASM64}")
-            message(FATAL_ERROR
-                "Windows ARM64 NCE requires the Visual Studio ARM64 armasm64.exe tool")
-        endif()
-
-        set(NCE_WINDOWS_ENTRY_SOURCE
-            "${CMAKE_CURRENT_SOURCE_DIR}/arm/nce/windows_nce_entry.asm")
-        set(NCE_WINDOWS_ENTRY_OBJECT
-            "${CMAKE_CURRENT_BINARY_DIR}/windows_nce_entry.obj")
-        add_custom_command(
-            OUTPUT "${NCE_WINDOWS_ENTRY_OBJECT}"
-            COMMAND "${NCE_ARMASM64}" -nologo
-                    "${NCE_WINDOWS_ENTRY_SOURCE}" "${NCE_WINDOWS_ENTRY_OBJECT}"
-            DEPENDS "${NCE_WINDOWS_ENTRY_SOURCE}"
-            VERBATIM)
-        set_source_files_properties("${NCE_WINDOWS_ENTRY_OBJECT}" PROPERTIES
-            GENERATED TRUE
-            EXTERNAL_OBJECT TRUE)
-
-        target_sources(core PRIVATE
-            arm/nce/arm_nce_windows.cpp
-            arm/nce/current_nce_context.h
-            arm/nce/windows_cross_thread_break.h
-            arm/nce/windows_exception_context.h
-            arm/nce/windows_generated_context.h
-            arm/nce/windows_nce_entry.asm
-            arm/nce/windows_nce_transition.cpp
-            arm/nce/windows_nce_transition.h
-            arm/nce/windows_patch_code_metadata.h
-            arm/nce/windows_x18_exclusive.h
-            arm/nce/windows_x18_fallback_runner.cpp
-            arm/nce/windows_x18_fallback_runner.h
-            arm/nce/windows_x18_fallback_trap.cpp
-            arm/nce/windows_x18_fallback_trap.h
-            arm/nce/windows_x18_lse.h
-            arm/nce/x18_classifier.cpp
-            arm/nce/x18_fallback.cpp
-            arm/nce/x18_fallback.h
-            arm/nce/x18_site_patcher.cpp
-            arm/nce/x18_site_patcher.h
-            hle/service/ro/ro_nce_windows.cpp
-            hle/service/ro/ro_nce_windows.h
-            "${NCE_WINDOWS_ENTRY_OBJECT}")
-        set_source_files_properties(arm/nce/windows_nce_entry.asm PROPERTIES HEADER_FILE_ONLY TRUE)
-    else()
-        enable_language(C ASM)
-        set(CMAKE_ASM_FLAGS "${CFLAGS} -x assembler-with-cpp")
-
-        target_sources(core PRIVATE
-            arm/nce/arm_nce.cpp
-            arm/nce/arm_nce.s
-            arm/nce/interpreter_visitor.cpp
-            arm/nce/interpreter_visitor.h)
-    endif()
+        arm/nce/windows_cross_thread_break.h
+        arm/nce/windows_exception_context.h
+        arm/nce/windows_generated_context.h
+        arm/nce/windows_nce_entry.asm
+        arm/nce/windows_nce_transition.cpp
+        arm/nce/windows_nce_transition.h
+        arm/nce/windows_patch_code_metadata.h
+        arm/nce/windows_x18_exclusive.h
+        arm/nce/windows_x18_fallback_runner.cpp
+        arm/nce/windows_x18_fallback_runner.h
+        arm/nce/windows_x18_fallback_trap.cpp
+        arm/nce/windows_x18_fallback_trap.h
+        arm/nce/windows_x18_lse.h
+        arm/nce/x18_classifier.cpp
+        arm/nce/x18_fallback.cpp
+        arm/nce/x18_fallback.h
+        arm/nce/x18_site_patcher.cpp
+        arm/nce/x18_site_patcher.h
+        hle/service/ro/ro_nce_windows.cpp
+        hle/service/ro/ro_nce_windows.h
+        "${NCE_WINDOWS_ENTRY_OBJECT}")
+    set_source_files_properties(arm/nce/windows_nce_entry.asm PROPERTIES HEADER_FILE_ONLY TRUE)
 
     target_link_libraries(core PRIVATE merry::oaknut)
 
-    # NVN path (NVN_HOST_BRIDGE.md): the host NVN layer src/nvn_host (Windows ARM64; elsewhere nvn_layer.cpp reports it absent)
-    target_sources(core PRIVATE
-        nvn/nvn_layer.cpp
-        nvn/nvn_layer.h
-        nvn/nvn_output.cpp
-        nvn/sv1.cpp
-        nvn/sv1.h)
     if (TARGET nvn_host)
         target_sources(core PRIVATE
             nvn/nvn_gate.cpp
@@ -1352,6 +1325,14 @@ if (HAS_NCE)
         target_compile_definitions(core PRIVATE NXN1X_NVN_HOST=1)
     endif()
 endif()
+
+# The kernel and compositor also use these interfaces without the native NVN host.
+target_sources(core PRIVATE
+    nvn/nvn_layer.cpp
+    nvn/nvn_layer.h
+    nvn/nvn_output.cpp
+    nvn/sv1.cpp
+    nvn/sv1.h)
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)
     target_sources(core PRIVATE

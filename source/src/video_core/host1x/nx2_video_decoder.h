@@ -41,12 +41,14 @@ bool IsH264Stream(std::span<const u8> data);
 class Nx2VideoDecoder {
 public:
     /// mime: the codec name nn::codec sends with Configure ("video/vp9", "video/vp8", ...).
-    explicit Nx2VideoDecoder(std::string_view mime);
+    /// extradata: optional codec configuration bytes (e.g. H.264 SPS/PPS or avcC from Configure).
+    explicit Nx2VideoDecoder(std::string_view mime, std::span<const u8> extradata = {});
     ~Nx2VideoDecoder();
 
     bool IsOpen() const;
 
     const std::string& Name() const;
+    const std::vector<u8>& Extradata() const;
 
     /// Decodes one compressed frame and appends the pictures it completes.
     void Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures);

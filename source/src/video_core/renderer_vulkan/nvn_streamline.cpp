@@ -62,6 +62,22 @@ uint64_t generation{};
 std::array<Inputs, sl::MAX_FRAMES_IN_FLIGHT> sealed{};
 nvn_fg_profile profile{};
 std::atomic_bool ready{};
+// fgquit (11-28, Mario Kart World): automatic input discovery collects per draw on the replay thread, which keeps every draw off the
+// parallel recording workers. A title where it finds no depth / motion inputs to tag in fgquit_limit presents (no profile either; MKW
+// finds its camera but no motion vectors) stops collecting, so its draws go to the workers again (MKW: all 762 draws a frame were kept serial, replay 17 ms). NXN1X_FG_DISCOVERY_PRESENTS=0: never stops
+std::atomic_bool inputs_seen{};
+std::atomic_bool discovery_quit{};
+// fgrecon (gfx_vk_fg_recon.inc): a title whose inputs a host path hands over itself keeps collecting; fgquit would stop it before its first scene
+std::atomic_bool explicit_source{};
+std::atomic_bool keep_on_resize{};   // fgcamera: a scene size change keeps DLSS-G's history (TotK's dynamic resolution; its inputs are sub-rectangles of fixed images)
+std::atomic<uint64_t> discovery_presents{};
+uint64_t FgQuitLimit() {
+    static const uint64_t limit = [] {
+        const char* const e = std::getenv("NXN1X_FG_DISCOVERY_PRESENTS");
+        return e && *e ? std::strtoull(e, nullptr, 10) : uint64_t{1800};
+    }();
+    return limit;
+}
 bool enabled{};
 using Clock = std::chrono::steady_clock;
 Clock::time_point sample_start{};
@@ -169,7 +185,7 @@ bool CameraConstants(const Inputs& f, sl::Constants& c) {
     c.cameraViewToClip = p;
     sl::matrixFullInvert(c.clipToCameraView, p);
     const bool reset = f.reset || !previous.camera || last_ticket + 1 != f.ticket ||
-                       previous.width != f.width || previous.height != f.height;
+                       ((previous.width != f.width || previous.height != f.height) && !keep_on_resize.load(std::memory_order_relaxed));
     const auto& prev = reset ? f : previous;
     sl::float4x4 view_delta{}, clip_to_view{};
     sl::calcCameraToPrevCamera(view_delta, f.world, prev.world);
@@ -204,7 +220,11 @@ std::shared_ptr<Common::DynamicLibrary> Open() {
 
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
-    fg_requested = requested ? std::string_view(requested) == "1" : bool(Settings::dlss_frame_generation.GetValue());
+    // DLSS-G is loaded whenever the frame generation source allows it (0 auto, 1 DLSS-G only), on or off: it can only be loaded here, at the
+    // start, and F10 (fgtoggle) turns frame generation on later. Loaded only when the setting was on at the start, a run started with it off
+    // got no frame generation from F10 at all under "DLSS-G only" (Ocarina 11-29: F10 on, DLSS-G never loaded, the optical path refused)
+    fg_requested = requested ? std::string_view(requested) == "1"
+                             : Settings::dlss_frame_generation.GetValue() || Settings::dlss_fg_source.GetValue() != 2;
     const auto dir = Common::FS::GetExeDirectory() / L"streamline";
     const auto mod = LoadLibraryExW((dir / L"sl.interposer.dll").c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -447,10 +467,13 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
 }
 
 extern "C" int nvn_dlss_sr_wanted(void) { return Settings::dlss_upscale.GetValue() ? 1 : 0; }   // dlsstoggle: the setting (and its hotkey), read live by gfx_vk_exec.c ootdl_on
+extern "C" void nvn_fg_explicit_source(void) { explicit_source.store(true, std::memory_order_relaxed); }   // fgrecon: no fgquit for this title
+extern "C" void nvn_fg_keep_history_on_resize(void) { keep_on_resize.store(true, std::memory_order_relaxed); }   // fgcamera (gfx_vk_fg_camera.inc)
 extern "C" int nvn_fg_collecting() {
 #ifdef NXN1X_STREAMLINE_SDK
     // fgtoggle: the setting is read live (F10), so with frame generation switched off the replay collects nothing for it and its segments may go to the workers
-    return Active() && ready && Settings::dlss_frame_generation.GetValue();
+    return Active() && ready && Settings::dlss_frame_generation.GetValue() &&
+           !(discovery_quit.load(std::memory_order_relaxed) && !profile.vertex);
 #else
     return 0;
 #endif
@@ -491,6 +514,7 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
     if (!Active()) return;
+    inputs_seen.store(true, std::memory_order_relaxed);
     if (!ready || pending.ambiguous || !width || !height ||
         !std::isfinite(scale[0]) || !std::isfinite(scale[1]) ||
         !std::isfinite(jitter[0]) || !std::isfinite(jitter[1])) return;
@@ -633,6 +657,30 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
 }
 
 void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool generated) {
+    if (ready.load(std::memory_order_acquire) && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
+        !discovery_quit.load(std::memory_order_relaxed) && !explicit_source.load(std::memory_order_relaxed) && FgQuitLimit() != 0 &&
+        discovery_presents.fetch_add(1, std::memory_order_relaxed) + 1 >= FgQuitLimit()) {
+        discovery_quit.store(true, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "fgquit: no frame generation inputs found in {} presents: automatic frame generation input discovery stops, the draws go to "
+                 "the parallel recording workers (NXN1X_FG_DISCOVERY_PRESENTS=0: keep looking)", FgQuitLimit());
+    }
+    static const bool frame_metrics = [] {
+        const char* enabled = std::getenv("DM_VK_FRAME_METRICS");
+        return enabled && std::string_view(enabled) == "1";
+    }();
+    if (frame_metrics && accepted && !generated && original_ticket) {
+        // Use the same original identity as the FPS counter, even with FG off.
+        static std::mutex metrics_mutex;
+        static uint64_t previous_ticket{}, sequence{};
+        std::scoped_lock metrics_lock{metrics_mutex};
+        if (original_ticket != previous_ticket) {
+            previous_ticket = original_ticket;
+            const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            LOG_INFO(Render_Vulkan, "FRAME_METRICS original seq={} ticket={} present_ns={}",
+                     ++sequence, original_ticket, now_ns);
+        }
+    }
 #ifdef NXN1X_STREAMLINE_SDK
     if (!Settings::dlss_frame_generation.GetValue() && !ready.load()) { VideoCommon::FgStatus::mode.store(VideoCommon::FgStatus::Off, std::memory_order_relaxed); return; }
     std::scoped_lock lock{mutex};

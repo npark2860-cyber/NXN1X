@@ -45,20 +45,6 @@ vk::SurfaceKHR CreateSurface(
             throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
         }
     }
-#elif defined(__ANDROID__)
-    if (window_info.type == Core::Frontend::WindowSystemType::Android) {
-        const VkAndroidSurfaceCreateInfoKHR android_ci{
-            VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, nullptr, 0,
-            reinterpret_cast<ANativeWindow*>(window_info.render_surface)};
-        const auto vkCreateAndroidSurfaceKHR = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
-            dld.vkGetInstanceProcAddr(*instance, "vkCreateAndroidSurfaceKHR"));
-        if (!vkCreateAndroidSurfaceKHR ||
-            vkCreateAndroidSurfaceKHR(*instance, &android_ci, nullptr, &unsafe_surface) !=
-                VK_SUCCESS) {
-            LOG_ERROR(Render_Vulkan, "Failed to initialize Android surface");
-            throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
-        }
-    }
 #elif defined(__HAIKU__)
     if (window_info.type == Core::Frontend::WindowSystemType::Xcb) {
         const VkXcbSurfaceCreateInfoKHR xcb_ci{

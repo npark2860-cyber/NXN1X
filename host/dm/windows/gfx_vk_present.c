@@ -20,7 +20,7 @@ void *dm_front_window(void);
 void dm_front_size(void *w, uint32_t *width, uint32_t *height);
 VkResult dm_front_surface(VkInstance inst, PFN_vkGetInstanceProcAddr gipa, void *w, VkSurfaceKHR *out);
 PFN_vkGetInstanceProcAddr vk_gipa(void);   // gfx_vk_core.c
-static uint64_t g_presents;
+static _Atomic uint64_t g_presents;
 // Vulkan present IDs include overlay redraws; only the game's tickets have a time for the NVN frame statistics.
 enum { PRES_TIMES = 64 };
 static struct { uint64_t ticket, ns; } g_pres_t[PRES_TIMES];
@@ -1257,6 +1257,7 @@ static int present_out(vkimg_t *im, const int crop[4], uint64_t n, double period
 #endif
 extern _Atomic uint64_t dm_present_ns;   // r92: hle_thread.c DM_HITCH_DUMP watches it; only nvn_mtl.m (Mac) wrote it, so the stall dump never fired on Windows
 static uint64_t present_enqueue(vkimg_t *im, const int crop[4], uint64_t n, double period) {   // im NULL: nothing to show, the ticket still completes in order
+    vk_frame_metrics_present(n);
     atomic_store(&dm_present_ns, now_ns());
     static int sync = -1; static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (sync < 0) sync = getenv("DM_VK_SYNC_PRESENT") != NULL;
@@ -1276,9 +1277,14 @@ static uint64_t present_enqueue(vkimg_t *im, const int crop[4], uint64_t n, doub
     pthread_mutex_unlock(&g_pq_mu);
     return n;
 }
+uint64_t vk_oot_flash_present_count(void) {
+    return atomic_load_explicit(&g_presents, memory_order_relaxed);
+}
+
 uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     vk_init();
-    uint64_t n = ++g_presents;
+    uint64_t n = atomic_fetch_add_explicit(&g_presents, 1, memory_order_relaxed) + 1;
+    vk_oot_flash_present(n);
 #if defined(DM_NXN1X)
     extern void vk_video_use(const tex_t *, int);
     vk_video_use(t, 1);
@@ -1300,6 +1306,10 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         VKLOG("replay per frame (last 600): %.0f draws, replay %.2f ms (descriptor sets %.2f, pipeline keys %.2f), queue submit %.2f ms, uniform shadows %.0f KB; GPU busy %.2f ms; texture uploads %.1f (%.2f MB, %.2f ms); descriptor sets reused %llu, new %llu (collecting %.2f ms, hashing %.2f, new ones %.2f), kept per stage %.0f a frame (memo differences %llu)",
               nd, (g_vkst.ns_exec - pe) / 6e8, (g_vkst.ns_desc - pd) / 6e8, (g_vkst.ns_pipe - pp) / 6e8, (g_ns_submit - ps) / 6e8, (g_ubd_bytes - pb) / 600.0 / 1024, (g_gpu_ns - pg) / 6e8, (g_pkg_n - pkn) / 600.0, (g_pkg_bytes - pkb) / 600.0 / 1048576, (g_pkg_ns - pkt) / 6e8, (unsigned long long)g_set_hits, (unsigned long long)g_set_new, (g_ns_set_build - psb) / 6e8, (g_ns_set_hash - psh) / 6e8, (g_ns_set_new - psn) / 6e8,
               (g_set_memo - psm) / 600.0, (unsigned long long)g_set_memo_bad);
+        { extern uint64_t g_gpu_ns, g_gpu_pure_ns, g_gpu_parts; static uint64_t gs0, gp0, gn0;   // gpupart: the GPU inside the parts, and the gaps where it waited for the CPU
+          VKLOG("gpupart (last 600): GPU busy inside the parts %.2f ms a frame over %.1f parts, gaps between parts %.2f ms (submission spans %.2f)", (g_gpu_pure_ns - gp0) / 6e8, (g_gpu_parts - gn0) / 600.0,
+                ((g_gpu_ns - gs0) > (g_gpu_pure_ns - gp0) ? (double)((g_gpu_ns - gs0) - (g_gpu_pure_ns - gp0)) : 0.0) / 6e8, (g_gpu_ns - gs0) / 6e8);
+          gs0 = g_gpu_ns; gp0 = g_gpu_pure_ns; gn0 = g_gpu_parts; }
         { extern void vk_r80_log(void); vk_r80_log(); }   // r80 (diagnostic): viewports
         { extern void vk_rd_log(double); vk_rd_log(600); }   // replaydiag (DM_VK_REPLAYDIAG=1)
         { extern uint64_t g_ns_subwait, g_ns_poolsync, g_nsubs; static uint64_t w0, ys0, n0;   // r30: how much of a frame the replay spends waiting for the GPU at each submission's start

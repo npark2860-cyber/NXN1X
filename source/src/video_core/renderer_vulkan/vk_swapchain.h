@@ -45,7 +45,7 @@ public:
 
     /// Returns true when the swapchain needs to be recreated.
     bool NeedsRecreation() const {
-        return IsSubOptimal() || NeedsPresentModeUpdate();
+        return IsSubOptimal() || NeedsPresentModeUpdate() || NeedsHdrUpdate();
     }
 
     /// Returns true when the swapchain is outdated.
@@ -80,6 +80,18 @@ public:
 
     VkImage CurrentImage() const {
         return images[image_index];
+    }
+
+    VkImageView CurrentImageView() const {
+        return *image_views[image_index];
+    }
+
+    VkImageView GetImageView(std::size_t index) const {
+        return *image_views[index];
+    }
+
+    bool IsHdr() const {
+        return is_hdr;
     }
 
     VkFormat GetImageViewFormat() const {
@@ -118,6 +130,8 @@ private:
     void Destroy();
 
     bool NeedsPresentModeUpdate() const;
+    bool NeedsHdrUpdate() const;
+    void UpdateHdrMetadata(bool force);
 
     VkSurfaceKHR_T* surface;
 
@@ -128,6 +142,7 @@ private:
 
     std::size_t image_count{};
     std::vector<VkImage> images;
+    std::vector<vk::ImageView> image_views;
     std::vector<u64> resource_ticks;
     std::vector<vk::Semaphore> present_semaphores;
     std::vector<vk::Semaphore> render_semaphores;
@@ -145,6 +160,11 @@ private:
     bool has_imm{false};
     bool has_mailbox{false};
     bool has_fifo_relaxed{false};
+    bool is_hdr{false};
+    bool hdr_available{false};
+    u64 hdr_monitor_gen{};
+    u16 applied_hdr_peak{};
+    u16 applied_hdr_white{};
 
     bool is_outdated{};
     bool is_suboptimal{};

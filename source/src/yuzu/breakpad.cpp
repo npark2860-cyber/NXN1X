@@ -6,8 +6,6 @@
 
 #if defined(_WIN32)
 #include <client/windows/handler/exception_handler.h>
-#elif defined(__linux__)
-#include <client/linux/handler/exception_handler.h>
 #else
 #error Minidump creation not supported on this platform
 #endif
@@ -49,15 +47,6 @@ static void PruneDumpDirectory(const std::filesystem::path& dump_path) {
     }
 }
 
-#if defined(__linux__)
-[[noreturn]] bool DumpCallback(const google_breakpad::MinidumpDescriptor& descriptor, void* context,
-                               bool succeeded) {
-    // Prevent time- and space-consuming core dumps from being generated, as we have
-    // already generated a minidump and a core file will not be useful anyway.
-    _exit(1);
-}
-#endif
-
 void InstallCrashHandler() {
     // Write crash dumps to profile directory.
     const auto dump_path = GetEdenPath(Common::FS::EdenPath::CrashDumpsDir);
@@ -67,10 +56,6 @@ void InstallCrashHandler() {
     // TODO: If we switch to MinGW builds for Windows, this needs to be wrapped in a C API.
     static google_breakpad::ExceptionHandler eh{dump_path, nullptr, nullptr, nullptr,
                                                 google_breakpad::ExceptionHandler::HANDLER_ALL};
-#elif defined(__linux__)
-    static google_breakpad::MinidumpDescriptor descriptor{dump_path};
-    static google_breakpad::ExceptionHandler eh{descriptor, nullptr, DumpCallback,
-                                                nullptr,    true,    -1};
 #endif
 }
 

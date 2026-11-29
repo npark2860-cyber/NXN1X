@@ -8,7 +8,6 @@
 
 #include <chrono>
 #include <memory>
-#include <QString>
 #include <QWidget>
 #include <QtGlobal>
 
@@ -29,7 +28,6 @@ enum class LoadCallbackStage;
 }
 
 class QBuffer;
-class QByteArray;
 class QGraphicsOpacityEffect;
 class QMovie;
 class QPropertyAnimation;
@@ -40,10 +38,9 @@ class LoadingScreen : public QWidget {
 public:
     explicit LoadingScreen(QWidget* parent = nullptr);
 
-    ~LoadingScreen();
+    ~LoadingScreen() override;
 
-    /// Call before showing the loading screen to load the widgets with the logo and banner for the
-    /// currently loaded application.
+    /// Starts a fresh CI reveal and loads optional artwork for this game.
     void Prepare(Loader::AppLoader& loader);
 
     /// After the loading screen is hidden, the owner of this class can call this to clean up any
@@ -56,9 +53,8 @@ public:
     /// Hides the LoadingScreen with a fade out effect
     void OnLoadComplete();
 
-    // In order to use a custom widget with a stylesheet, you need to override the paintEvent
-    // See https://wiki.qt.io/How_to_Change_the_Background_Color_of_QWidget
-    void paintEvent(QPaintEvent* event) override;
+protected:
+    void resizeEvent(QResizeEvent* event) override;
 
 signals:
     void LoadProgress(VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total);
@@ -68,20 +64,15 @@ signals:
 
 private:
 #ifndef YUZU_QT_MOVIE_MISSING
-    std::unique_ptr<QMovie> animation;
     std::unique_ptr<QBuffer> backing_buf;
-    std::unique_ptr<QByteArray> backing_mem;
+    std::unique_ptr<QMovie> animation;
 #endif
     std::unique_ptr<Ui::LoadingScreen> ui;
-    std::size_t previous_total = 0;
     VideoCore::LoadCallbackStage previous_stage;
+    bool animate = true;
 
     QGraphicsOpacityEffect* opacity_effect = nullptr;
     std::unique_ptr<QPropertyAnimation> fadeout_animation;
-
-    // Definitions for the differences in text and styling for each stage
-    ankerl::unordered_dense::map<VideoCore::LoadCallbackStage, const char*> progressbar_style;
-    ankerl::unordered_dense::map<VideoCore::LoadCallbackStage, QString> stage_translations;
 
     // newly generated shaders are added to the end of the file, so when loading and compiling
     // shaders, it will start quickly but end slow if new shaders were added since previous launch.

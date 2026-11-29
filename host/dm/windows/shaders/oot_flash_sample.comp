@@ -1,0 +1,57 @@
+#version 450
+
+// All three stages use the same 16x16 grid of normalized pixel centres.
+// The DLSS resources can be larger than their active top-left rectangle.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D source_image;
+layout(binding = 1, std430) writeonly buffer Result {
+    uint valid, nonfinite, white, capped, sum_q10, peak_bits;
+} result;
+layout(push_constant) uniform Params { uvec2 extent; uint filtered; } params;
+
+shared uvec4 counts[64];
+shared uvec2 luma_values[64];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uvec4 count = uvec4(0);
+    uint total = 0;
+    float peak = 0.0;
+    for (uint sample_index = lane; sample_index < 256; sample_index += 64) {
+        uvec2 grid = uvec2(sample_index % 16, sample_index / 16);
+        ivec2 pixel = ivec2(((grid * 2 + 1) * params.extent) / 32);
+        vec2 step_uv = 1.0 / vec2(params.extent);
+        vec3 rgb;
+        if (params.filtered != 0u) {
+            vec2 uv = (vec2(grid) + 0.5) / 16.0;
+            rgb = textureGrad(source_image, uv, vec2(step_uv.x, 0), vec2(0, step_uv.y)).rgb;
+        } else {
+            rgb = texelFetch(source_image, pixel, 0).rgb;
+        }
+        if (any(isnan(rgb)) || any(isinf(rgb))) {
+            count.y++;
+            continue;
+        }
+        count.x++;
+        if (all(greaterThanEqual(rgb, vec3(0.95)))) count.z++;
+        float luma = dot(max(vec3(0.0), rgb), vec3(0.2126, 0.7152, 0.0722));
+        if (luma > 256.0) count.w++;
+        total += uint(round(min(luma, 256.0) * 1024.0));
+        peak = max(peak, luma);
+    }
+    counts[lane] = count;
+    luma_values[lane] = uvec2(total, floatBitsToUint(peak));
+    barrier();
+    if (lane != 0) return;
+    for (uint i = 1; i < 64; ++i) {
+        count += counts[i];
+        total += luma_values[i].x;
+        peak = max(peak, uintBitsToFloat(luma_values[i].y));
+    }
+    result.valid = count.x;
+    result.nonfinite = count.y;
+    result.white = count.z;
+    result.capped = count.w;
+    result.sum_q10 = total;
+    result.peak_bits = floatBitsToUint(peak);
+}

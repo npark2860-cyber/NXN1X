@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <array>
 #include <memory>
 #include <vector>
 
@@ -31,8 +30,7 @@ struct NroNcePatch {
 // Windows NCE: patch an NRO mapped by ldr:ro the way the NSO loader patches static modules.
 // Runs between ValidateNro and SetNroPerms. On any precondition miss the NRO stays unpatched.
 bool ApplyNroNcePatch(NroNcePatch& out, Kernel::KernelCore& kernel, Kernel::KProcess* process,
-                      u64 base_address, u64 nro_size, u64 bss_size, u64 rx_size,
-                      const std::array<u8, 0x20>& module_id);
+                      u64 base_address, u64 nro_size, u64 bss_size, u64 rx_size);
 
 // Restores the original text, retires the NRO's metadata, unmaps and frees its patch pages. Runs
 // before UnmapNro.

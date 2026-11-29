@@ -35,13 +35,25 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0xa02:
     case 0xc3e:
     case 0x802:
+    case 0xb07:
     case 0xb08:
     case 0xd08:
     case 0x908:
     case 0x919:
+    case 0x925:
+    case 0xa13:
+    case 0xa45:
         operand(16);
         break;
+    case 0x582: {
+        const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
+        operand(16, count);
+        operand(64);
+        break;
+    }
+    case 0xa0b:
     case 0xa0c:
+    case 0x634:
     case 0x804:
     case 0x80b:
     case 0x80c:
@@ -53,11 +65,19 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(32);
         break;
     case 0x807:
+    case 0xa07:
     case 0x808:
+    case 0xa08:
+    case 0xa09:
+    case 0xa0a:
+    case 0xa17:
     case 0x923:
     case 0x820:
     case 0xa20:
     case 0x421:
+    case 0xa21:
+    case 0xa32:
+    case 0x630:
         operand(16);
         operand(24);
         break;
@@ -78,11 +98,16 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(16);
         operand(24);
         break;
+    case 0xa19:
     case 0xa24:
+    case 0xa27:
     case 0xc24: // IMAD with a uniform multiplier: Rd, Ra and the addend Rc are registers
     case 0xa23:
     case 0x623:
     case 0x423:
+    case 0xa31:
+    case 0x631:
+    case 0xa3e:
         operand(16);
         operand(24);
         operand(64);
@@ -99,6 +124,15 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x322:
         operand(24);
         operand(32, input.Bits(74, 2) + 1);
+        break;
+    case 0x326:
+        operand(16);
+        if (input.Bits(76, 2) == 2) {
+            operand(32);
+        }
+        break;
+    case 0x3ad:
+        operand(16, input.Bits(72, 1) ? 1 : 2);
         break;
     case 0x927:
         operand(24);

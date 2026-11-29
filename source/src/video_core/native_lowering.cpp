@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "common/cityhash.h"
+#include "common/settings.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "shader_recompiler/frontend/ampere/program_override.h"
@@ -15,6 +17,25 @@
 namespace VideoCommon {
 
 using Shader::Ampere::Instruction;
+
+namespace {
+bool OotFoliageAtomic(std::span<const Instruction> native) {
+    if (Settings::GetCurrentProgramID() != 0x0400486024DEC000ULL) return false;
+    // v131072 foliage_mesh_turf (first two) and foliage_mesh_leaf. Only hash
+    // programs of a matching length while loading the game's shader cache.
+    static constexpr std::pair<size_t, u64> kernels[]{
+        {0x8c60, 0x9732585f08a0ea5eULL}, {0x9030, 0xcc4742f8208ebe53ULL},
+        {0x159d0, 0xe1803a1b04968e94ULL}, {0x162b0, 0xca7dc49ef86a2aefULL},
+        {0x15d90, 0x00ff0f4b483fd024ULL}, {0x16500, 0xdac6f64b859224e1ULL},
+    };
+    for (const auto& [size, key] : kernels) {
+        if (native.size_bytes() == size && Shader::Ampere::NativeProgramKey(native) == key) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
 
 std::vector<u32> NativeTrapOffsets(std::span<const Instruction> native) {
     std::vector<u32> offsets;
@@ -37,7 +58,8 @@ Shader::Ampere::LoweredProgram LowerNativeProgram(std::span<const Instruction> n
                                                    .tensor = true,
                                                    .native_code_address = inputs.native_code_address,
                                                    .verified_traps = verified_traps,
-                                                   .tessellation_stage = inputs.tessellation_stage});
+                                                   .tessellation_stage = inputs.tessellation_stage,
+                                                   .foliage_atomic_cas = OotFoliageAtomic(native)});
 }
 
 std::shared_ptr<LoweredNativeCode> MakeLoweredNativeCode(std::span<const Instruction> native,

@@ -36,13 +36,7 @@ MemoryPoolInfo* PoolMapper::FindMemoryPool(MemoryPoolInfo* pools, const u64 coun
 }
 
 MemoryPoolInfo* PoolMapper::FindMemoryPool(const CpuAddr address, const u64 size) const {
-    auto pool{pool_infos};
-    for (u64 i = 0; i < pool_count; i++, pool++) {
-        if (pool->Contains(address, size)) {
-            return pool;
-        }
-    }
-    return nullptr;
+    return FindMemoryPool(pool_infos, pool_count, address, size);
 }
 
 bool PoolMapper::FillDspAddr(AddressInfo& address_info, MemoryPoolInfo* pools,

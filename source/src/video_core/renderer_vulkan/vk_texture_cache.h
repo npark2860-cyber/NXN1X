@@ -557,6 +557,8 @@ public:
     [[nodiscard]] bool SupportsDepthComparison() const noexcept {
         return supports_depth_comparison;
     }
+    [[nodiscard]] VkFormat BoundViewFormat(VkFormat requested, Shader::TextureType type,
+                                           bool compare_depth) const noexcept;
 
     /// Depth-format twin of this view for depth-comparison (shadow) sampling when the view's own
     /// format cannot be compared (Adreno: R32_SFLOAT). The twin is refreshed with a copy whenever

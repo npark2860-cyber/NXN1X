@@ -93,6 +93,7 @@
 
 #if defined(NXN1X_NVN_HOST)
 extern "C" void nvnh_video_written(uint64_t address, uint64_t length, uint64_t pts, uint32_t image);
+extern "C" uint64_t nvnh_content_sparse_address(uint64_t a, uint64_t n);
 #endif
 
 namespace Service {
@@ -1750,6 +1751,8 @@ struct Nx2NativeObjects {
     std::map<u32, Image> images;
     std::optional<VideoTrace> last_video_write;
     std::atomic<u64> video_services{}, video_inputs{}, video_pictures{}, video_writes{};
+    // moviestall (RE4 11-27): output polls (213), empty replies, busy refusals (109), images returned (314)
+    std::atomic<u64> video_polls{}, video_polls_empty{}, video_refused{}, video_released{};
     u32 next_memory{1};
     u32 next_image{1};
 
@@ -1883,8 +1886,46 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
         return;
     }
     auto& memory = system.ApplicationMemory();
+    const auto read_bytes = [&](u64 src_addr, void* dst_ptr, size_t byte_len) {
+#if defined(NXN1X_NVN_HOST)
+        if (Core::NvnLayer::Wanted()) {
+            auto* p = static_cast<u8*>(dst_ptr);
+            u64 cur = src_addr;
+            size_t rem = byte_len;
+            while (rem > 0) {
+                const size_t chunk = (std::min<size_t>)(rem, 0x1000ULL - (cur & 0xfffULL));
+                const u64 resolved = nvnh_content_sparse_address(cur, chunk);
+                memory.ReadBlock(resolved, p, chunk);
+                cur += chunk;
+                p += chunk;
+                rem -= chunk;
+            }
+            return;
+        }
+#endif
+        memory.ReadBlock(src_addr, dst_ptr, byte_len);
+    };
+    const auto write_bytes = [&](u64 dst_addr, const void* src_ptr, size_t byte_len) {
+#if defined(NXN1X_NVN_HOST)
+        if (Core::NvnLayer::Wanted()) {
+            const auto* p = static_cast<const u8*>(src_ptr);
+            u64 cur = dst_addr;
+            size_t rem = byte_len;
+            while (rem > 0) {
+                const size_t chunk = (std::min<size_t>)(rem, 0x1000ULL - (cur & 0xfffULL));
+                const u64 resolved = nvnh_content_sparse_address(cur, chunk);
+                memory.WriteBlock(resolved, p, chunk);
+                cur += chunk;
+                p += chunk;
+                rem -= chunk;
+            }
+            return;
+        }
+#endif
+        memory.WriteBlock(dst_addr, src_ptr, byte_len);
+    };
     std::vector<u8> linear(layout.size);
-    memory.ReadBlock(address, linear.data(), linear.size());
+    read_bytes(address, linear.data(), linear.size());
     if (layout.format == Tegra::Host1x::Nx2PictureFormat::Bgra8) {
         for (size_t i = 0; i + 3 < linear.size(); i += 4) {
             std::swap(linear[i], linear[i + 2]);
@@ -1893,7 +1934,7 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
     std::vector<u8> tiled(layout.size);
     Tegra::Texture::SwizzleTexture(tiled, linear, 4, static_cast<u32>(layout.pitch / 4),
                                    layout.height, 1, 4, 0, 1, true);
-    memory.WriteBlock(address, tiled.data(), tiled.size());
+    write_bytes(address, tiled.data(), tiled.size());
     if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
         system.GPU().InvalidateRegion(*device, tiled.size());
     }
@@ -1978,9 +2019,46 @@ public:
             Core::NvnLayer::SetNx2Compose([&sys = system, objects = m_objects](const Core::NvnLayer::OutputFrame& f) {
                 Nx2ComposeNvnFrame(sys, f);
                 if (f.ticket <= 2 || f.ticket % 300 == 0) {
-                    LOG_INFO(Service, "NVN movie stages ticket={} nx2_decoder_services={} accepted_packets={} decoded_pictures={} writes={} composite_image={:#x}",
+                    LOG_INFO(Service, "NVN movie stages ticket={} nx2_decoder_services={} accepted_packets={} decoded_pictures={} writes={} composite_image={:#x} "
+                             "polls={} empty={} refused={} released={}",
                              f.ticket, objects->video_services.load(), objects->video_inputs.load(),
-                             objects->video_pictures.load(), objects->video_writes.load(), f.image);
+                             objects->video_pictures.load(), objects->video_writes.load(), f.image,
+                             objects->video_polls.load(), objects->video_polls_empty.load(),
+                             objects->video_refused.load(), objects->video_released.load());
+                }
+                // moviestall: a decoder holds written frames, but no packet goes in and no image comes back
+                // for 6 s while the game keeps presenting: dump the guest threads (at most 2, 15 s apart)
+                {
+                    static u64 last_sig = ~0ULL, last_change_ticket = 0, last_dump_ticket = 0;
+                    static int dumps = 0;
+                    const u64 sig = objects->video_inputs.load() * 1000003ULL + objects->video_writes.load() * 7919ULL +
+                                    objects->video_released.load();
+                    if (sig != last_sig) { last_sig = sig; last_change_ticket = f.ticket; }
+                    else if (dumps < 2 && objects->video_services.load() && objects->video_writes.load() &&
+                             f.ticket - last_change_ticket >= 360 && (!last_dump_ticket || f.ticket - last_dump_ticket >= 900)) {
+                        ++dumps; last_dump_ticket = f.ticket;
+                        const std::string why = fmt::format("moviestall: no movie progress for {} presents (polls={} empty={} refused={} released={}), dump {} of 2",
+                            f.ticket - last_change_ticket, objects->video_polls.load(), objects->video_polls_empty.load(),
+                            objects->video_refused.load(), objects->video_released.load(), dumps);
+                        Core::Sv1::DumpGuestThreads(sys, why.c_str());
+                    }
+                }
+                // moviewait (RE4 11-28: the session open, then 40 s to 2+ min of black before the first packet, 4 s in nxn1x_gem):
+                // dump the guest threads at 15 s and 45 s of that wait
+                {
+                    static u64 open_ticket = 0;
+                    static int dumps = 0;
+                    const bool waiting = objects->video_services.load() && !objects->video_inputs.load();
+                    if (!waiting) {
+                        open_ticket = 0;
+                    } else if (!open_ticket) {
+                        open_ticket = f.ticket;
+                    } else if (dumps < 2 && f.ticket - open_ticket >= (dumps ? 2700u : 900u)) {
+                        ++dumps;
+                        const std::string why = fmt::format("moviewait: decoder session open, no packet for {} presents, dump {} of 2",
+                                                            f.ticket - open_ticket, dumps);
+                        Core::Sv1::DumpGuestThreads(sys, why.c_str());
+                    }
                 }
             });
         }
@@ -2109,7 +2187,7 @@ private:
         int frames_ahead = frames_ahead_setting;
         const u64 app_program_id = system.GetApplicationProcessProgramID();
         if (frames_ahead == -1 && app_program_id == DonkeyKongBananzaProgramId) {
-            frames_ahead = 0;
+            frames_ahead = 1;
         } else if (frames_ahead == -1 && app_program_id == OcarinaOfTimeProgramId) {
             frames_ahead = 1;
         }
@@ -3243,6 +3321,7 @@ private:
     void Configure(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         std::string codec;
+        std::vector<u8> extradata;
         std::span<const u8> name_buf;
         if (!ctx.BufferDescriptorA().empty()) {
             name_buf = ctx.ReadBufferA(0);
@@ -3264,17 +3343,23 @@ private:
                     }
                 }
             }
-            if (codec.empty()) {
+            if (codec.empty() && Tegra::Host1x::IsH264Stream(name_buf)) {
+                codec = "video/avc";
+                extradata.assign(name_buf.begin(), name_buf.end());
+                LOG_INFO(Service, "{} configure: detected H.264 extradata ({} bytes)",
+                         GetServiceName(), extradata.size());
+            } else if (codec.empty()) {
                 LOG_INFO(Service, "{} configure: no codec name in {:02x}", GetServiceName(),
                          fmt::join(name_buf, " "));
             }
         }
         Log(ctx, "configure");
-        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {}", GetServiceName(), codec, w[5],
-                 w[6], w[7]);
+        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {} extradata={}B", GetServiceName(),
+                 codec, w[5], w[6], w[7], extradata.size());
         {
             std::scoped_lock lk{m_mutex};
             m_codec = std::move(codec);
+            m_extradata = std::move(extradata);
             m_width = w[5];
             m_height = w[6];
             m_clock.Reset();
@@ -3371,6 +3456,7 @@ private:
     void ReleaseBuffer(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         Log(ctx, "release output");
+        ++m_objects->video_released;
         const auto handle = HandOut(w[2], Fence{~w[4], w[6]});
         TipcReplyWords(ctx, {handle[0], handle[1], handle[2], handle[3]});
     }
@@ -3408,6 +3494,7 @@ private:
             // queued), and until the last was in, its pictures came at 20-28 fps, so the video
             // started ~11 s behind its audio. End of stream is never refused.
             if (!m_inputs.Submit(std::move(input))) {
+                ++m_objects->video_refused;
                 if (Nx2VideoTraceEnabled()) {
                     LOG_INFO(Service, "nx2:vdec trace refuse syncpoint={} pts={} queued={}",
                              m_syncpoint, pts, m_inputs.Size());
@@ -3546,6 +3633,7 @@ private:
 
     void GetOutputInfo(HLERequestContext& ctx) {
         Log(ctx, "output info");
+        ++m_objects->video_polls;
         std::optional<Output> output;
         {
             std::scoped_lock lk{m_mutex};
@@ -3556,6 +3644,7 @@ private:
             }
         }
         if (!output) {
+            ++m_objects->video_polls_empty;
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service, "nx2:vdec trace output empty syncpoint={} result=0x1c286f",
                          m_syncpoint);
@@ -3668,8 +3757,9 @@ private:
                 LOG_INFO(Service, "{} empty codec, detected H.264 stream: using \"{}\"",
                          GetServiceName(), codec);
             }
+            std::vector<u8> extradata = m_extradata;
             lk.unlock();
-            if (!decoder || decoder->Name() != codec) {
+            if (!decoder || decoder->Name() != codec || decoder->Extradata() != extradata) {
                 if (codec.empty()) {
                     LOG_WARNING(Service,
                                 "{} input without codec: size {}, pts {}, end {}, first bytes {:02x}",
@@ -3678,7 +3768,7 @@ private:
                                               std::min(input.data.size(), size_t{16})),
                                           " "));
                 }
-                decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec);
+                decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec, extradata);
             }
             pictures.clear();
             const auto decode_start = std::chrono::steady_clock::now();
@@ -3830,6 +3920,25 @@ private:
         const u32 height = std::min(frame.picture->height, layout.height);
         bytes.resize(layout.size);
         auto& memory = system.ApplicationMemory();
+        const auto write_video_bytes = [&](u64 dst_addr, const void* src_ptr, size_t byte_len) {
+#if defined(NXN1X_NVN_HOST)
+            if (Core::NvnLayer::Wanted()) {
+                const auto* p = static_cast<const u8*>(src_ptr);
+                u64 cur = dst_addr;
+                size_t rem = byte_len;
+                while (rem > 0) {
+                    const size_t chunk = (std::min<size_t>)(rem, 0x1000ULL - (cur & 0xfffULL));
+                    const u64 resolved = nvnh_content_sparse_address(cur, chunk);
+                    memory.WriteBlock(resolved, p, chunk);
+                    cur += chunk;
+                    p += chunk;
+                    rem -= chunk;
+                }
+                return;
+            }
+#endif
+            memory.WriteBlock(dst_addr, src_ptr, byte_len);
+        };
         const auto format = block_linear ? Tegra::Host1x::Nx2PictureFormat::Rgba8 : layout.format;
         if (!decoder->Render(*frame.picture, format, width, height, layout.pitch,
                              block_linear ? 0 : layout.chroma_offset, bytes)) {
@@ -3844,7 +3953,7 @@ private:
             m_tiled.resize(layout.size);
             Tegra::Texture::SwizzleTexture(m_tiled, bytes, 4, static_cast<u32>(layout.pitch / 4),
                                            layout.height, 1, 4, 0, 1, true);
-            memory.WriteBlock(address, m_tiled.data(), m_tiled.size());
+            write_video_bytes(address, m_tiled.data(), m_tiled.size());
             if (const auto device =
                     Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
                 system.GPU().InvalidateRegion(*device, m_tiled.size());
@@ -3853,9 +3962,9 @@ private:
             return {width, height};
         }
         DumpFrame(image_id, bytes, layout, width, height);
-        memory.WriteBlock(address, bytes.data(), layout.pitch * height);
+        write_video_bytes(address, bytes.data(), layout.pitch * height);
         if (layout.format == Tegra::Host1x::Nx2PictureFormat::Nv12) {
-            memory.WriteBlock(address + layout.chroma_offset, bytes.data() + layout.chroma_offset,
+            write_video_bytes(address + layout.chroma_offset, bytes.data() + layout.chroma_offset,
                               layout.pitch * ((height + 1) / 2));
         }
         // The game samples the image on the GPU: drop the texture cache's copy of the old frame.
@@ -3917,6 +4026,7 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::string m_codec;
+    std::vector<u8> m_extradata;
     u32 m_width{};
     u32 m_height{};
     u32 m_handed{}; ///< Output images handed out (registered or released) so far
@@ -4034,7 +4144,9 @@ public:
             {902, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSession (guessed)"},
             {905, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSessionWithFlag"},
             {906, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSessionWithVersion"},
+            {903, &INx2GraphicsSystemSession::Stub, "VideoFinalize (guessed)"},
             {1001, &INx2GraphicsSystemSession::Stub, "VideoInitialize2 (guessed)"},
+            {1003, &INx2GraphicsSystemSession::Stub, "VideoFinalize2 (guessed)"},
             {1002, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSession2 (guessed)"},
             {601, &INx2GraphicsSystemSession::Stub, "CameraInitialize (guessed)"},
             {602, &INx2GraphicsSystemSession::OpenCameraSession, "OpenCameraContext (guessed)"},
@@ -4191,7 +4303,7 @@ private:
 
     // 1111(u32): a version or mode number the server checks and records.
     void SetFeatureVersion(HLERequestContext& ctx) {
-        LOG_INFO(Service, "nx2:gsv TIPC 1111 value {:#x}", ctx.CommandBuffer()[2]);
+        LOG_DEBUG(Service, "nx2:gsv TIPC 1111 value {:#x}", ctx.CommandBuffer()[2]);
         TipcReplyWords(ctx, {});
     }
 

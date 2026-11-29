@@ -471,8 +471,7 @@ public:
 #if defined(_WIN32) && defined(HAS_NCE)
         NroNcePatch& nce_patch = context->GetNroNcePatch(nro_info);
         (void)ApplyNroNcePatch(nce_patch, context->GetNroNceKernel(), context->GetProcess(),
-                               nro_info->base_address, nro_size, bss_size, rx_size,
-                               nro_info->module_id.data);
+                               nro_info->base_address, nro_size, bss_size, rx_size);
 #endif
 
         // Set NRO perms.

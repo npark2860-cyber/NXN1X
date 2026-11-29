@@ -6,12 +6,6 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
-# Set the RPATH for Qt Libraries
-# This must be done before the `yuzu` target is created
-if (YUZU_USE_BUNDLED_QT AND LINUX)
-    set(CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}/bin/lib/")
-endif()
-
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
 add_executable(yuzu
@@ -148,6 +142,8 @@ add_executable(yuzu
     configuration/configure_web.cpp
     configuration/configure_web.h
     configuration/configure_web.ui
+    configuration/input_mapping_text.cpp
+    configuration/input_mapping_text.h
     configuration/input_profiles.cpp
     configuration/input_profiles.h
     configuration/shared_widget.cpp
@@ -168,6 +164,8 @@ add_executable(yuzu
     hotkeys.h
     install_dialog.cpp
     install_dialog.h
+    loading_artwork.cpp
+    loading_artwork.h
     loading_screen.cpp
     loading_screen.h
     loading_screen.ui

@@ -14,6 +14,8 @@ int nvn_sr_evaluate(void *cmd, const nvn_fg_image images[6], uint32_t iw, uint32
                     uint32_t ow, uint32_t oh, const float mv[2], const float jitter[2],
                     float exposure, uint32_t flags, int reset, uint64_t network);
 int nvn_fg_collecting(void);
+void nvn_fg_explicit_source(void);   // fgrecon: this title hands its inputs over itself (no fgquit)
+void nvn_fg_keep_history_on_resize(void);   // fgcamera: a scene size change does not reset DLSS-G (TotK dynamic resolution)
 int nvn_dlss_sr_wanted(void);   // dlsstoggle (nvn_streamline.cpp): Settings::dlss_upscale
 int nvn_sr_fit(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, uint32_t out[2]);   // srfit (nvn_streamline.cpp): the size DLSS is given for a render size
 typedef struct {

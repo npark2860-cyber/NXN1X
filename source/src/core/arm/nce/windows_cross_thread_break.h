@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +18,7 @@
 #include "common/common_types.h"
 #include "common/hang_diag.h"
 #include "common/logging.h"
+#include "core/arm/nce/diagnostics.h"
 #include "video_core/renderer_vulkan/vk_hang_watch.h"
 
 namespace Core::NCE {
@@ -197,6 +197,7 @@ inline void Finish(const Delivery& delivery) noexcept {
 // kick (CountOutcome). Whether a kicked wait would also have ended without the kick is not known; the
 // counts show only that the kicks run and when.
 extern std::atomic<u64> g_s39_nce_steals;   // patcher.cpp (s39)
+extern std::atomic<u64> g_s39_last_pc;   // patcher.cpp (s39)
 
 namespace BreakRescue {
 
@@ -249,12 +250,6 @@ inline SRWLOCK g_register_lock = SRWLOCK_INIT;
 #else
     return true;
 #endif
-}
-
-[[nodiscard]] inline s64 SteadyNs() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
 }
 
 struct Kick {
@@ -349,7 +344,8 @@ inline void WatchLoop() noexcept {
             if (n != s39_seen) {
                 s39_seen = n;
                 try {
-                    LOG_WARNING(Core_ARM, "s39: NCE LockContext took over a parameter lock left taken ({} so far): it had waited ~8M tries", n);
+                    LOG_WARNING(Core_ARM, "s39: NCE LockContext took over a parameter lock left taken ({} so far): it had waited ~8M tries; last at patch code {:#x}",
+                                n, g_s39_last_pc.load(std::memory_order_relaxed));
                 } catch (...) {
                 }
             }
@@ -365,7 +361,7 @@ inline void WatchLoop() noexcept {
             if (since == 0 || slot.generation.load(std::memory_order_acquire) != generation) {
                 continue;
             }
-            const s64 now = SteadyNs();
+            const s64 now = Diagnostics::SteadyClockNanoseconds();
             for (u32 stage = 0; stage < NumStages; ++stage) {
                 if (now - since < STAGE_AFTER_NS[stage]) {
                     break;
@@ -460,7 +456,7 @@ inline void Unregister(int index) noexcept {
 [[nodiscard]] inline u64 BeginWait(Slot& slot) noexcept {
     slot.sender_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     const u64 generation = slot.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-    slot.waiting_since_ns.store(SteadyNs(), std::memory_order_release);
+    slot.waiting_since_ns.store(Diagnostics::SteadyClockNanoseconds(), std::memory_order_release);
     return generation;
 }
 
@@ -477,7 +473,7 @@ struct Outcome {
 [[nodiscard]] inline Outcome EndWait(Slot& slot, u64 generation) noexcept {
     Outcome outcome{};
     outcome.since_ns = slot.waiting_since_ns.exchange(0, std::memory_order_acq_rel);
-    outcome.end_ns = SteadyNs();
+    outcome.end_ns = Diagnostics::SteadyClockNanoseconds();
     for (u32 stage = 0; stage < NumStages; ++stage) {
         if (slot.stage_generation[stage].load(std::memory_order_acquire) != generation) {
             continue;
@@ -607,10 +603,8 @@ public:
     // raced with SignalInterrupt, which could call SuspendThread/SetThreadContext on a handle that
     // had just been closed (or recycled for an unrelated object). Only the host stack bounds are
     // refreshed per entry, because each guest KThread runs RunThread on its own host fiber stack.
-    // nceresume R4 (11-20): handle, thread id, TEB and host stack bounds are one binding. A rebind published the new handle before the new TEB, and a
-    // delivery read the handle once and Teb() later: the pair could belong to two threads. Now the writer (the bound thread itself) brackets every change
-    // with m_bind_seq (odd while changing), and SuspendTransformResume takes a consistent snapshot of all of them before it suspends; DeliveryTeb() /
-    // DeliveryHostStack*() hand the transform that snapshot
+    // A rebind updates the handle, thread ID and TEB together. The delivery thread samples
+    // them under m_bind_seq before suspending the target and exposes that TEB to the transform.
     [[nodiscard]] bool BindCurrentThread() noexcept {
         struct SeqScope { std::atomic<u32>& s; explicit SeqScope(std::atomic<u32>& x) noexcept : s(x) { s.fetch_add(1, std::memory_order_acq_rel); }
                           ~SeqScope() { s.fetch_add(1, std::memory_order_release); } } seq{m_bind_seq};
@@ -680,8 +674,6 @@ public:
             if (s0 & 1) { if (tries > 100000) { failure.api = FailedApi::Unbound; return fail(DeliveryResult::SuspendFailed); } YieldProcessor(); continue; }
             thread = m_thread.load(std::memory_order_acquire); snap_tid = m_thread_id.load(std::memory_order_relaxed);
             m_delivery_teb.store(m_teb.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            m_delivery_low.store(m_host_stack_low.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            m_delivery_high.store(m_host_stack_high.load(std::memory_order_relaxed), std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
             if (m_bind_seq.load(std::memory_order_relaxed) == s0) break;
         }
@@ -804,8 +796,6 @@ public:
 
     // nceresume R4: the binding SuspendTransformResume snapshotted for the delivery in progress (valid inside its transform and commit)
     [[nodiscard]] std::uintptr_t DeliveryTeb() const noexcept { return m_delivery_teb.load(std::memory_order_relaxed); }
-    [[nodiscard]] std::uintptr_t DeliveryHostStackLow() const noexcept { return m_delivery_low.load(std::memory_order_relaxed); }
-    [[nodiscard]] std::uintptr_t DeliveryHostStackHigh() const noexcept { return m_delivery_high.load(std::memory_order_relaxed); }
 
     [[nodiscard]] bool IsBound() const noexcept {
         return m_thread.load(std::memory_order_acquire) != nullptr;
@@ -841,7 +831,7 @@ private:
     std::atomic<std::uintptr_t> m_teb{};
     std::atomic<int> m_rescue_slot{-1};
     std::atomic<u32> m_bind_seq{0};   // nceresume R4
-    mutable std::atomic<std::uintptr_t> m_delivery_teb{}, m_delivery_low{}, m_delivery_high{};
+    mutable std::atomic<std::uintptr_t> m_delivery_teb{};
 };
 
 } // namespace Core::NCE

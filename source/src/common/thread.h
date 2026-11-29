@@ -136,9 +136,6 @@ void SetCurrentThreadToEfficiencyCores();
 void SetCurrentThreadToBackgroundWork();
 void SetCurrentThreadToAllCores();
 
-void RefreshThreadPolicies();
-void PollThreadPolicies();
-
 /// How long to poll before blocking next time, after a wait of `waited` that polled `poll`, with
 /// `limit` the longest poll. This is the cpuidle-haltpoll governor's rule (Linux,
 /// drivers/cpuidle/governors/haltpoll.c): a wait a longer poll would have caught doubles the poll,

@@ -1,6 +1,6 @@
-# NXN1X 2.0 — emulator source
+# NXN1X 2.1 — emulator source
 
-This folder is the emulator part of NXN1X 2.0: the Eden-based core (loaders, HLE services, NCE, shader recompiler, Vulkan renderer, Qt frontend).
+This folder is the emulator part of NXN1X 2.1: the Eden-based core (loaders, HLE services, NCE, shader recompiler, Vulkan renderer, Qt frontend).
 
 See the repository's [README](../README.md) for what NXN1X 2.0 is (SnapRYU 2.0 skeleton, NVIDIA N1X target), how to build it, and the [technical document](../docs/NXN1X_2.0_TECHNICAL.md) ([English](../docs/NXN1X_2.0_TECHNICAL_EN.md)).
 

@@ -248,20 +248,148 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     QLayout& graphics_layout = *ui->graphics_widget->layout();
     auto* hdr = new QCheckBox(QStringLiteral("HDR"), ui->graphics_widget);
     hdr->setObjectName("hdrEnabled");
+    hdr->setToolTip(tr("Enable HDR10 output on HDR-capable displays.\n"
+                       "Switch 1 & SDR titles: RTX HDR inverse tone-mapped highlight expansion.\n"
+                       "Switch 2 HDR titles: Native 10-bit Rec.2020 PQ output."));
     const bool global = Settings::IsConfiguringGlobal();
     hdr->setTristate(!global);
     const auto initial = !global && Settings::values.hdr_mode.UsingGlobal() ? Qt::PartiallyChecked :
         Settings::values.hdr_mode.GetValue(global) == Settings::HdrMode::Off ? Qt::Unchecked : Qt::Checked;
     hdr->setCheckState(initial);
-    hdr->setEnabled(!system.IsPoweredOn());
     graphics_layout.addWidget(hdr);
-    apply_funcs.push_back([hdr, previous = initial, global](bool powered_on) mutable {
+
+    // Longshot-style HDR calibration sliders: HDR Paper White (80..400 nits) & HDR Peak Brightness (400..4000 nits)
+    auto* hdr_sliders_widget = new QWidget(ui->graphics_widget);
+    hdr_sliders_widget->setObjectName("hdrSlidersContainer");
+    auto* hdr_grid = new QGridLayout(hdr_sliders_widget);
+    hdr_grid->setContentsMargins(20, 2, 0, 6);
+    hdr_grid->setHorizontalSpacing(10);
+    hdr_grid->setVerticalSpacing(6);
+
+    const auto clamp_white_step = [](u16 v) -> int {
+        return v == 0 ? 20 : std::clamp<int>((static_cast<int>(v) + 5) / 10, 8, 40);
+    };
+    const auto clamp_peak_step = [](u16 v) -> int {
+        return v == 0 ? 20 : std::clamp<int>((static_cast<int>(v) + 25) / 50, 8, 80);
+    };
+
+    auto* white_label = new QLabel(tr("HDR Paper White:"), hdr_sliders_widget);
+    auto* white_slider = new QSlider(Qt::Horizontal, hdr_sliders_widget);
+    white_slider->setObjectName("hdrPaperWhiteSlider");
+    white_slider->setRange(8, 40); // 80..400 nits in 10-nit steps
+    white_slider->setSingleStep(1);
+    white_slider->setPageStep(2);
+    white_slider->setValue(clamp_white_step(Settings::values.hdr_reference_white.GetValue(global)));
+    white_slider->setToolTip(tr("How bright SDR / UI white is with HDR on (80–400 nits, default 200 nits)."));
+    auto* white_val_label = new QLabel(QStringLiteral("%1 nits").arg(white_slider->value() * 10), hdr_sliders_widget);
+    white_val_label->setMinimumWidth(75);
+    white_val_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    hdr_grid->addWidget(white_label, 0, 0);
+    hdr_grid->addWidget(white_slider, 0, 1);
+    hdr_grid->addWidget(white_val_label, 0, 2);
+
+    auto* peak_label = new QLabel(tr("HDR Peak Brightness:"), hdr_sliders_widget);
+    auto* peak_slider = new QSlider(Qt::Horizontal, hdr_sliders_widget);
+    peak_slider->setObjectName("hdrPeakBrightnessSlider");
+    peak_slider->setRange(8, 80); // 400..4000 nits in 50-nit steps
+    peak_slider->setSingleStep(1);
+    peak_slider->setPageStep(2);
+    peak_slider->setValue(clamp_peak_step(Settings::values.hdr_peak_luminance.GetValue(global)));
+    peak_slider->setToolTip(tr("Peak highlight brightness with HDR on (400–4000 nits, default 1000 nits)."));
+    auto* peak_val_label = new QLabel(QStringLiteral("%1 nits").arg(peak_slider->value() * 50), hdr_sliders_widget);
+    peak_val_label->setMinimumWidth(75);
+    peak_val_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    hdr_grid->addWidget(peak_label, 1, 0);
+    hdr_grid->addWidget(peak_slider, 1, 1);
+    hdr_grid->addWidget(peak_val_label, 1, 2);
+
+    QPushButton* white_restore_btn = nullptr;
+    QPushButton* peak_restore_btn = nullptr;
+    if (!global) {
+        white_restore_btn = ConfigurationShared::Widget::CreateRestoreGlobalButton(
+            Settings::values.hdr_reference_white.UsingGlobal(), hdr_sliders_widget);
+        peak_restore_btn = ConfigurationShared::Widget::CreateRestoreGlobalButton(
+            Settings::values.hdr_peak_luminance.UsingGlobal(), hdr_sliders_widget);
+        hdr_grid->addWidget(white_restore_btn, 0, 3);
+        hdr_grid->addWidget(peak_restore_btn, 1, 3);
+        connect(white_restore_btn, &QAbstractButton::clicked, this, [white_slider, white_restore_btn, clamp_white_step] {
+            white_slider->blockSignals(true);
+            white_slider->setValue(clamp_white_step(Settings::values.hdr_reference_white.GetValue(true)));
+            white_slider->blockSignals(false);
+            white_restore_btn->setVisible(false);
+            white_restore_btn->setEnabled(false);
+        });
+        connect(peak_restore_btn, &QAbstractButton::clicked, this, [peak_slider, peak_restore_btn, clamp_peak_step] {
+            peak_slider->blockSignals(true);
+            peak_slider->setValue(clamp_peak_step(Settings::values.hdr_peak_luminance.GetValue(true)));
+            peak_slider->blockSignals(false);
+            peak_restore_btn->setVisible(false);
+            peak_restore_btn->setEnabled(false);
+        });
+    }
+
+    connect(white_slider, &QSlider::valueChanged, this, [white_val_label, white_restore_btn](int v) {
+        white_val_label->setText(QStringLiteral("%1 nits").arg(v * 10));
+        if (white_restore_btn) {
+            white_restore_btn->setVisible(true);
+            white_restore_btn->setEnabled(true);
+        }
+    });
+    connect(peak_slider, &QSlider::valueChanged, this, [peak_val_label, peak_restore_btn](int v) {
+        peak_val_label->setText(QStringLiteral("%1 nits").arg(v * 50));
+        if (peak_restore_btn) {
+            peak_restore_btn->setVisible(true);
+            peak_restore_btn->setEnabled(true);
+        }
+    });
+
+    const auto update_hdr_sliders_visibility = [hdr, hdr_sliders_widget] {
+        const auto st = hdr->checkState();
+        const bool effective_on = st == Qt::Checked ||
+            (st == Qt::PartiallyChecked && Settings::values.hdr_mode.GetValue(true) != Settings::HdrMode::Off);
+        hdr_sliders_widget->setVisible(effective_on);
+    };
+    connect(hdr, &QCheckBox::stateChanged, this, update_hdr_sliders_visibility);
+    update_hdr_sliders_visibility();
+    graphics_layout.addWidget(hdr_sliders_widget);
+
+    const int initial_white = white_slider->value();
+    const int initial_peak = peak_slider->value();
+    apply_funcs.push_back([hdr, white_slider, peak_slider, white_restore_btn, peak_restore_btn,
+                           previous = initial, prev_white = initial_white, prev_peak = initial_peak,
+                           global](bool /*powered_on*/) mutable {
         const auto state = hdr->checkState();
-        if (powered_on || state == previous) return;
-        Settings::values.hdr_mode.SetGlobal(global || state == Qt::PartiallyChecked);
-        if (state != Qt::PartiallyChecked)
-            Settings::values.hdr_mode.SetValue(state == Qt::Checked ? Settings::HdrMode::On : Settings::HdrMode::Off);
-        previous = state;
+        if (state != previous) {
+            Settings::values.hdr_mode.SetGlobal(global || state == Qt::PartiallyChecked);
+            if (state != Qt::PartiallyChecked) {
+                Settings::values.hdr_mode.SetValue(state == Qt::Checked ? Settings::HdrMode::On
+                                                                        : Settings::HdrMode::Off);
+            }
+            previous = state;
+        }
+        const int cur_white = white_slider->value();
+        const int cur_peak = peak_slider->value();
+        if (global) {
+            if (cur_white != prev_white || Settings::values.hdr_reference_white.GetValue(true) == 0) {
+                Settings::values.hdr_reference_white.SetValue(static_cast<u16>(cur_white * 10));
+                prev_white = cur_white;
+            }
+            if (cur_peak != prev_peak || Settings::values.hdr_peak_luminance.GetValue(true) == 0) {
+                Settings::values.hdr_peak_luminance.SetValue(static_cast<u16>(cur_peak * 50));
+                prev_peak = cur_peak;
+            }
+        } else {
+            const bool white_global = white_restore_btn && !white_restore_btn->isEnabled();
+            Settings::values.hdr_reference_white.SetGlobal(white_global);
+            if (!white_global) {
+                Settings::values.hdr_reference_white.SetValue(static_cast<u16>(cur_white * 10));
+            }
+            const bool peak_global = peak_restore_btn && !peak_restore_btn->isEnabled();
+            Settings::values.hdr_peak_luminance.SetGlobal(peak_global);
+            if (!peak_global) {
+                Settings::values.hdr_peak_luminance.SetValue(static_cast<u16>(cur_peak * 50));
+            }
+        }
     });
 
     std::map<u32, QWidget*> hold_graphics;

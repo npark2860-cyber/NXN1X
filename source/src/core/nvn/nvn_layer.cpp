@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#if defined(NXN1X_NVN_HOST)
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -8,9 +8,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
+#if defined(NXN1X_NVN_HOST)
 #include <array>
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cxxabi.h>
@@ -22,9 +23,11 @@
 #include <fmt/format.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/nvn/nvn_layer.h"
@@ -38,6 +41,7 @@
 #include "core/memory.h"
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/sv1.h"
+#include "nvnh_policy.h"
 #include "nvnh_api.h"
 #endif
 
@@ -450,6 +454,30 @@ bool Available() {
 
 #if defined(NXN1X_NVN_HOST)
 extern "C" void nvnh_set_title(unsigned long long id);   // s31 (host dm/nxn1x/nvnh_rt.c)
+
+// Bridges nn::vi::QueryDisplayHdrStatus / QueryDisplayHdrPaperWhite (host/dm/gfx/hle_vi.c).
+// Switch 1 (Channel 1) does not support native HDR and always sees SDR (host applies RTX HDR when HDR is enabled).
+// Switch 2 (Channel 2) sees HDR10 (fmt = 1) when the host swapchain actively presents HDR10, allowing native HDR
+// titles to output 10-bit Rec.2020 PQ while non-HDR Switch 2 titles stay SDR and route through host RTX HDR.
+extern "C" void nvnh_query_display_hdr(int* out_on, uint32_t* out_fmt, uint16_t* out_peak, uint16_t* out_white) {
+    if (!Settings::CurrentProgramIsSwitch2() ||
+        Settings::values.renderer_backend.GetValue() != Settings::RendererBackend::Vulkan) {
+        if (out_on) *out_on = 0;
+        if (out_fmt) *out_fmt = 0;
+        if (out_peak) *out_peak = 0;
+        if (out_white) *out_white = 203;
+        return;
+    }
+    auto& monitor = Common::DisplayHdrMonitor::Instance();
+    const auto hdr = Common::ResolveGuestHdrOutput(
+        monitor.Current(), Settings::values.hdr_mode.GetValue(),
+        Settings::values.hdr_peak_luminance.GetValue(),
+        Settings::values.hdr_reference_white.GetValue(), monitor.PresentingHdr());
+    if (out_on) *out_on = hdr.enabled ? 1 : 0;
+    if (out_fmt) *out_fmt = hdr.enabled ? 1u : 0u;
+    if (out_peak) *out_peak = hdr.enabled ? hdr.peak_luminance : 0;
+    if (out_white) *out_white = hdr.reference_white != 0 ? hdr.reference_white : 200;
+}
 #endif
 bool RanInProcess() {   // u1
 #if defined(NXN1X_NVN_HOST)
@@ -465,7 +493,13 @@ void OnAppLoad() {
     InstallThrowTraceOnce();
     GateBeginBoot();
     ReportLinkedOnce();
-    if (Settings::values.nce_gpu_path.GetValue() != Settings::NceGpuPath::Nvn) {
+    const char* const override_value = std::getenv("NXN1X_GPU_PATH");
+    const std::string_view path = override_value ? override_value : "";
+    if (path == "emulation") {
+        LOG_INFO(Core, "GPU path: Emulation (NXN1X_GPU_PATH)");
+        return;
+    }
+    if (path != "nvn" && Settings::values.nce_gpu_path.GetValue() != Settings::NceGpuPath::Nvn) {
         LOG_INFO(Core, "GPU path: Emulation (nce_gpu_path)");
         return;
     }
@@ -486,7 +520,8 @@ void OnAppLoad() {
         return;
     }
     if (Settings::CurrentProgramIsSwitch2()) {
-        LOG_INFO(Core, "GPU path: NVN host layer (Switch 2, NVN2)");
+        nvnh_policy_set_channel(NVNH_CH_SWITCH2);
+        LOG_INFO(Core, "GPU path: NVN host layer (Channel 2: Switch 2 / NVN2, mode={})", nvnh_mode_name(nvnh_mode()));
 #if defined(_WIN32)
         // NVN2: Turnip's TU_GS_ONCE (NXN1X's Turnip build, ir3_nir_lower_tess.c gs_once_enabled): a geometry shader's storage / global / image writes and atomics
         // run on its thread 0 only. Turnip runs a geometry shader's body once per output vertex, so Donkey Kong Bananza's terrain GS (5d537f7630ec3671, which
@@ -495,10 +530,9 @@ void OnAppLoad() {
         // compiles, from the process environment (GetEnvironmentVariableA): set here, at the boot's path decision, before the game's shaders. A value the
         // environment already has (TU_GS_ONCE=0 included) is kept.
         // 11-16 (NPARK: "nvn2_run.bat 이건 기본값으로 해줘"): the settings nvn2_run.bat sets are the Switch 2 defaults, so NXN1X.exe started directly behaves as the bat.
-        // DM_VK_TBUF_FRESH=1 (host gfx_vk_tex.c tbuf_fresh_on): a texel buffer's copy is made again on the GPU after a GPU write into its storage. Each only when the
-        // environment has none (a user's value, 0 included, wins). One line per Switch 2 boot with what was set and what the environment already had
+        // DM_VK_TBUF_FRESH is the Channel 2 policy's now (NVNH_OPT_TBUF_FRESH). A value the environment already has is kept; one line per Switch 2 boot with what was set
         struct Nvn2Default { const char* name; const char* value; };
-        static constexpr Nvn2Default nvn2_defaults[] = {{"TU_GS_ONCE", "1"}, {"DM_VK_TBUF_FRESH", "1"}};
+        static constexpr Nvn2Default nvn2_defaults[] = {{"TU_GS_ONCE", "1"}};
         std::string applied, kept;
         for (const Nvn2Default& d : nvn2_defaults) {
             if (const char* const have = std::getenv(d.name); have == nullptr) {
@@ -513,7 +547,11 @@ void OnAppLoad() {
                  applied.empty() ? "none" : applied, kept.empty() ? "none" : kept);
 #endif
     } else {
-        LOG_INFO(Core, "GPU path: NVN host layer");
+        nvnh_policy_set_channel(NVNH_CH_SWITCH1);
+#if defined(_WIN32)
+        _putenv_s("NXN1X_NVN2_HOST", "0");
+#endif
+        LOG_INFO(Core, "GPU path: NVN host layer (Channel 1: Switch 1 / NVN1, mode={})", nvnh_mode_name(nvnh_mode()));
     }
     g_wanted.store(true, std::memory_order_relaxed);
 #endif
@@ -569,6 +607,7 @@ void GateOn() {
 #endif
 }
 
+#if defined(HAS_NCE)
 namespace {
 std::atomic<u64> g_wf_gh{}, g_wf_gp{}, g_wf_hh{}, g_wf_hp{}, g_wf_noroom{};
 std::atomic<u32> g_wf_n{};
@@ -597,6 +636,13 @@ WatchFaultKinds GetWatchFaultKinds() {
     for (u32 i = 0; i < k.nfirst; ++i) k.first[i] = g_wf_first[i];
     return k;
 }
+#else
+void NoteWatchFault(bool, bool, bool, u64, u64, u64) {}
+
+WatchFaultKinds GetWatchFaultKinds() {
+    return {};
+}
+#endif
 
 bool OnWatchedWrite(u64 address) {
 #if defined(NXN1X_NVN_HOST)
@@ -684,9 +730,12 @@ void BeforeGuestWrite(u64 address, u64 size) {
 #endif
 }
 
-void ObserveGuestWrite(u64 address, u64 size) {
+void AcquireGuestWrite(u64 address, u64 size) {
 #if defined(NXN1X_NVN_HOST)
-    if (size && g_wanted.load(std::memory_order_relaxed)) nvnc_cpu(address, size, NVNC_CPU_PRESTORE);
+    if (size && g_wanted.load(std::memory_order_relaxed)) {
+        nvnh_acquire_guest_store(address, size);
+        nvnc_cpu(address, size, NVNC_CPU_PRESTORE);
+    }
 #else
     (void)address; (void)size;
 #endif

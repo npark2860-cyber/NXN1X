@@ -126,6 +126,9 @@ public:
     ~PipelineCache();
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline();
+    [[nodiscard]] const std::array<u64, 6>& CurrentGraphicsShaderHashes() const noexcept {
+        return graphics_key.unique_hashes;
+    }
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline();
 

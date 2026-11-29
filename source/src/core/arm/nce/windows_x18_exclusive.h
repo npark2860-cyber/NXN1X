@@ -24,13 +24,9 @@ struct WindowsX18ExclusivePlan {
     bool writes_x18{};
 };
 
-// CASP shares Eden's broad Exclusive::Verify() signature even though it is a single-instruction
-// LSE atomic. Keep it outside the classic load-exclusive/store-exclusive production seam; bounded
-// CASP handling remains a later IMP-007 step.
+// CASP overlaps the classic exclusive encoding. The LSE path handles it separately.
 [[nodiscard]] constexpr bool IsClassicExclusiveForWindowsX18(Exclusive exclusive) noexcept {
-    constexpr u32 CaspMask = 0xBFA07C00U;
-    constexpr u32 CaspPattern = 0x08207C00U;
-    return exclusive.Verify() && (exclusive.raw & CaspMask) != CaspPattern;
+    return exclusive.Verify() && !IsCaspInstruction(exclusive.raw);
 }
 
 // Build the bounded native-execution plan for one classic exclusive instruction touching guest

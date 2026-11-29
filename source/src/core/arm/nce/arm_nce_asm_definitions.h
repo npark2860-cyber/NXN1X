@@ -3,23 +3,10 @@
 
 #pragma once
 
-#if !defined(_WIN32)
-#define __ASSEMBLY__
-
-#include <asm-generic/signal.h>
-#include <asm-generic/unistd.h>
-
-#define ReturnToRunCodeByExceptionLevelChangeSignal SIGUSR2
-#define BreakFromRunCodeSignal SIGURG
-#define GuestAccessFaultSignal SIGSEGV
-#define GuestAlignmentFaultSignal SIGBUS
-#endif
-
 #define GuestContextSp 0xF8
 #define GuestContextHostContext 0x320
 
-#define HostContextSpTpidrEl0 0xE0
-#define HostContextTpidrEl0 0xE8
+#define HostContextSp 0xE0
 #define HostContextFpcr 0xF0
 #define HostContextRegs 0x0
 #define HostContextVregs 0x60

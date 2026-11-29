@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2015 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <QFontDatabase>
 #include <QPainter>
 
 #include "applets/qt_profile_select.h"
@@ -23,6 +24,21 @@ QFont GetMonospaceFont() {
     font.setStyleHint(QFont::Monospace);
     font.setFixedPitch(true);
     return font;
+}
+
+QString GetPretendardFamily() {
+    static const QString family = [] {
+        QString name;
+        for (const auto* weight : {"Regular", "Medium", "SemiBold", "Bold"}) {
+            const int id = QFontDatabase::addApplicationFont(
+                QStringLiteral(":/fonts/PretendardStd-%1.otf").arg(QLatin1String(weight)));
+            if (id >= 0 && name.isEmpty()) {
+                name = QFontDatabase::applicationFontFamilies(id).value(0);
+            }
+        }
+        return name.isEmpty() ? QStringLiteral("Segoe UI") : name;
+    }();
+    return family;
 }
 
 const std::optional<Common::UUID> GetProfileID() {

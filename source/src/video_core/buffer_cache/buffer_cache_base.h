@@ -61,6 +61,7 @@ constexpr u32 NUM_STAGES = 5;
 static_assert(NUM_GRAPHICS_UNIFORM_BUFFERS <= 32, "fast bitmask must fit u32");
 
 using UniformBufferSizes = std::array<std::array<u32, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
+using GraphicsUniformSpans = std::array<std::array<std::span<const u8>, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
 using ComputeUniformBufferSizes = std::array<u32, NUM_COMPUTE_UNIFORM_BUFFERS>;
 
 enum class ObtainBufferSynchronize : u32 {
@@ -313,6 +314,26 @@ public:
 
     [[nodiscard]] std::pair<Buffer*, u32> GetDrawIndirectBuffer();
 
+    [[nodiscard]] const Binding& IndexBinding() const {
+        return channel_state->index_buffer;
+    }
+
+    [[nodiscard]] const Binding& VertexBinding(size_t slot) const {
+        return channel_state->vertex_buffers[slot];
+    }
+
+    [[nodiscard]] const Binding& GraphicsUniformBinding(size_t stage, size_t bank) const {
+        return channel_state->uniform_buffers[stage][bank];
+    }
+
+    void ObserveUniformUploads(GraphicsUniformSpans* spans) {
+        observed_uniform_uploads = spans;
+    }
+
+    void ObserveQueryCopies(bool enabled) {
+        observe_query_copies = enabled;
+    }
+
     template <typename Func>
     void BufferOperations(Func&& func) {
         do {
@@ -483,6 +504,8 @@ private:
     DelayedDestructionRing<Buffer, TICKS_TO_DESTROY> delayed_destruction_ring;
 
     const Tegra::Engines::Maxwell3D::DrawManager::IndirectParams* current_draw_indirect{};
+    GraphicsUniformSpans* observed_uniform_uploads{};
+    bool observe_query_copies{};
 
     u32 last_index_count = 0;
 

@@ -2,7 +2,7 @@
 // occ-s2 / occ-s3 / occ-s3fast (design\OCCLUSION_REDESIGN.md steps 2 and 3; gfx_vk_core.c occ2_resolve): one dispatch per resolve point, one invocation per entry.
 // P (host-visible, this resolve's): P[0] = the entries, then from word 4 one entry of 16 words each:
 //   kind 0, a samples-passed report: [1] its first query ring slot, [2] its slots, [3] the window's base slot (~0: none), [4] its record index, [5] [6] its timestamp (low, high),
-//      [7] occ-s3fast: its staging slot (~0: none; the guest's words of one resolve point in address order, copied from STG in runs)
+//      [7] its staging slot (~0: none); [8] incomplete measurement in the OoT-only shader
 //      REC[record] = {count, timestamp} (the guest's 16-byte report, copied into the guest's word afterwards), PRED[record] = count != 0
 //   kind 1, a running base (a window longer than a quarter of the ring): [1] first slot, [2] slots, [3] base in (~0: none), [4] base out: BASE[out] = base in + their sum
 //   kind 2, a render condition's own predicate: [1] its predicate word; the two operands at [2..7] and [8..13]: [0] 0 a constant ([1] low, [2] high), 1 a report resolved
@@ -39,7 +39,12 @@ void main() {
     if (i >= p[0]) return;
     uint e = 4u + 16u * i, k = p[e];
     if (k == 0u) {
-        uvec2 s = wsum(p[e + 1u], p[e + 2u], p[e + 3u]); uint r = p[e + 4u];
+        uvec2 s =
+#ifdef OOT_OCC_UNKNOWN_VISIBLE
+            p[e + 8u] != 0u ? uvec2(4096u, 0u) :
+#endif
+            wsum(p[e + 1u], p[e + 2u], p[e + 3u]);
+        uint r = p[e + 4u];
         d[REC + 4u * r] = s.x; d[REC + 4u * r + 1u] = s.y; d[REC + 4u * r + 2u] = p[e + 5u]; d[REC + 4u * r + 3u] = p[e + 6u];
         d[PRED + r] = (s.x | s.y) != 0u ? 1u : 0u;
         uint g = p[e + 7u];

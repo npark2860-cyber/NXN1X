@@ -3,14 +3,13 @@
 
 #include <algorithm>
 #include <array>
-#include <numeric>
+#include <atomic>
 #include <bit>
-#include <optional>
-#include <atomic>   // s39
-#include <chrono>
 #include <cstdlib>
-#include <mutex>
-#include <thread>
+#include <cstring>
+#include <optional>
+#include <type_traits>
+#include <utility>
 #include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/alignment.h"
@@ -20,14 +19,13 @@
 #include "core/arm/nce/instructions.h"
 #include "core/arm/nce/x18_fallback.h"
 #include "core/arm/nce/patcher.h"
-#if defined(_WIN32)
 #include "core/arm/nce/windows_generated_context.h"
 #include "core/arm/nce/windows_nce_transition.h"
 #include "core/arm/nce/windows_patch_code_metadata.h"
 #include "core/arm/nce/windows_x18_exclusive.h"
 #include "core/arm/nce/windows_x18_lse.h"
 #include "core/arm/nce/windows_x18_fallback_runner.h"
-#endif
+#include "core/arm/nce/x18_site_patcher.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/svc.h"
@@ -42,6 +40,27 @@ using namespace oaknut::util;
 using NativeExecutionParameters = Kernel::KThread::NativeExecutionParameters;
 
 constexpr size_t MaxRelativeBranch = 128_MiB;
+constexpr ptrdiff_t MinRelativeBranchOffset = -static_cast<ptrdiff_t>(MaxRelativeBranch);
+constexpr ptrdiff_t MaxRelativeBranchOffset = static_cast<ptrdiff_t>(MaxRelativeBranch) - 4;
+// Optional x18 trampolines stop here, so the patch area keeps room for the required sites
+constexpr size_t MaxPatchBufferOptionalBytes = 112_MiB;
+constexpr size_t TrampolineRangeHeadroom = 4_KiB;
+
+[[nodiscard]] constexpr bool IsRelativeBranchInRange(ptrdiff_t diff) noexcept {
+    return (diff & 3) == 0 && diff >= MinRelativeBranchOffset && diff <= MaxRelativeBranchOffset;
+}
+
+// rangefb (11-28, Resident Evil 4 Gold: main has 185 MB of text and 90 MB after it, so some sites are out of
+// branch range of both patch areas and the plan threw oaknut "out of range"): every site picks a patch area its
+// branches reach, a module is checked against the +-128 MB range after it is planned, and a site no area reaches
+// traps with BRK #0xF000 (the x18 fallback's mechanism). Ported from nxn1x_gem. NXN1X_NCE_RANGE_FALLBACK=0: off
+[[nodiscard]] bool RangeFallbackOn() {
+    static const bool on = [] {
+        const char* const e = std::getenv("NXN1X_NCE_RANGE_FALLBACK");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
 
 // EntryHook (patcher.h): whether a definition's first instruction does the same at another address, so the patch section can hold the
 // definition's original start. Not PC-relative, not a branch, system instruction or exception, and no register field that may be x18 (the
@@ -64,20 +83,12 @@ constexpr size_t MaxRelativeBranch = 128_MiB;
 constexpr u32 ModuleCodeIndex = 0x24 / sizeof(u32);
 constexpr u32 NzcvMask = 0xF0000000U;
 
-#if defined(_WIN32)
 struct WindowsX18BitfieldPlan {
     u32 rewritten_instruction{};
     u32 value_scratch{};
     u32 context_scratch{};
     bool writes_x18{};
 };
-
-[[nodiscard]] constexpr u32 ReplaceWindowsX18BitfieldRegisterField(
-    u32 raw, u32 shift, u32 reg) noexcept {
-    constexpr u32 RegisterMask = 0x1FU;
-    const u32 mask = RegisterMask << shift;
-    return (raw & ~mask) | ((reg & RegisterMask) << shift);
-}
 
 struct WindowsX18SubstitutionPlan {
     u32 rewritten_instruction;
@@ -95,7 +106,7 @@ struct WindowsX18SubstitutionPlan {
 }
 
 [[nodiscard]] constexpr u32 X18AtomicWithBaseRegister(u32 instruction, u32 reg) noexcept {
-    return (instruction & ~(0x1FU << 5)) | ((reg & 0x1FU) << 5);
+    return ReplaceRegisterField(instruction, 5, reg);
 }
 
 static_assert(X18AtomicUsesSpBase(0xC85F7FE0U));                            // LDXR X0, [SP]
@@ -230,12 +241,10 @@ BuildWindowsX18BitfieldPlan(u32 instruction) {
 
     u32 rewritten = instruction;
     if (rn == GuestX18Register) {
-        rewritten =
-            ReplaceWindowsX18BitfieldRegisterField(rewritten, 5, value_scratch);
+        rewritten = ReplaceRegisterField(rewritten, 5, value_scratch);
     }
     if (rd == GuestX18Register) {
-        rewritten =
-            ReplaceWindowsX18BitfieldRegisterField(rewritten, 0, value_scratch);
+        rewritten = ReplaceRegisterField(rewritten, 0, value_scratch);
     }
 
     return WindowsX18BitfieldPlan{
@@ -245,7 +254,6 @@ BuildWindowsX18BitfieldPlan(u32 instruction) {
         .writes_x18 = rd == GuestX18Register,
     };
 }
-#endif
 
 Patcher::Patcher() : c(m_patch_instructions), c_pre(m_patch_instructions_pre) {
     // The first word of the patch section is always a branch to the first instruction of the
@@ -255,15 +263,9 @@ Patcher::Patcher() : c(m_patch_instructions), c_pre(m_patch_instructions_pre) {
 
     // Write save context helper function.
     c.l(m_save_context);
-    WriteSaveContext();
+    WriteSaveContext(c);
     c_pre.l(m_save_context_pre);
     WriteSaveContext(c_pre);
-
-    // Write load context helper function.
-    c.l(m_load_context);
-    WriteLoadContext();
-    c_pre.l(m_load_context_pre);
-    WriteLoadContext(c_pre);
 }
 
 Patcher::~Patcher() = default;
@@ -273,44 +275,31 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
     // If we have patched modules but cannot reach the new module, then it needs its own patcher.
     const size_t image_size = program_image.size();
 
-    // Check if we need split mode for large modules. A64 max takes 128MB
-    // tests showed that, with update, some are larger. (In this case 208MB)
-    bool use_split = false;
-    if (image_size > MaxRelativeBranch) {
-        if (total_program_size > 0) {
-            return false;
-        }
-        use_split = true;
-    } else if (total_program_size + image_size > MaxRelativeBranch && total_program_size > 0) {
+    bool use_split = image_size > MaxRelativeBranch;
+    if (total_program_size != 0 && use_split) {
+        return false;
+    }
+    // rangefb: the patch area grows with every module on this patcher, so it counts too
+    const size_t fit_extra = RangeFallbackOn() ? GetSectionSize() + 4_MiB : 0;
+    if (total_program_size != 0 && total_program_size + image_size + fit_extra > MaxRelativeBranch) {
         return false;
     }
 
-    // Add a new module patch to our list
-    modules.emplace_back();
-    curr_patch = &modules.back();
-
-    // The first word of the patch section is always a branch to the first instruction of the
-    // module.
-    if (use_split) {
-        // curr_patch->m_branch_to_module_relocations.push_back({0, 0});
-        curr_patch->m_branch_to_module_relocations_pre.push_back({0, 0});
-    } else {
-        curr_patch->m_branch_to_module_relocations.push_back({0, 0});
-    }
+    const size_t initial_post_words = m_patch_instructions.size();
+    const size_t initial_pre_words = m_patch_instructions_pre.size();
 
     // Retrieve text segment data.
     const auto text = std::span{program_image}.subspan(code.offset, code.size);
     const auto text_words =
         std::span<const u32>{reinterpret_cast<const u32*>(text.data()), text.size() / sizeof(u32)};
 
-#if defined(_WIN32)
 #if NXN1X_DIAGNOSTICS
     X18AtomicPatchCounts x18_atomic_counts{};
 #endif
     u32 unplannable_x18_lse = 0;
     const auto WriteWindowsX18ExclusiveTrampoline =
         [&](ModuleDestLabel module_dest, const WindowsX18ExclusivePlan& plan,
-            oaknut::VectorCodeGenerator& cg) {
+            oaknut::VectorCodeGenerator& cg, bool use_brk_return = false) {
             constexpr u32 FullSaveFrameSize = 0x130;
             constexpr u32 VolatileVectorOffset = 0x90;
             constexpr u32 ScratchPairOffset = 0x110;
@@ -390,7 +379,10 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             cg.LDP(value_reg, context_reg, SP, ScratchPairOffset);
             cg.ADD(SP, SP, FullSaveFrameSize);
 
-            if (&cg == &c_pre) {
+            if (use_brk_return) {
+                curr_patch->m_windows_brk_to_module.push_back({cg.offset(), module_dest, &cg == &c_pre});
+                cg.dw(X18SitePatcher::BreakpointInstruction);
+            } else if (&cg == &c_pre) {
                 this->BranchToModulePre(module_dest);
             } else {
                 this->BranchToModule(module_dest);
@@ -408,7 +400,7 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
     // BuildWindowsX18ExclusivePairPlan).
     const auto WriteWindowsX18ExclusivePairTrampoline =
         [&](ModuleDestLabel module_dest, const WindowsX18ExclusivePairPlan& plan,
-            oaknut::VectorCodeGenerator& cg) {
+            oaknut::VectorCodeGenerator& cg, bool use_brk_return = false) {
             constexpr u32 FullSaveFrameSize = 0x130;
             constexpr u32 VolatileVectorOffset = 0x90;
             constexpr u32 ScratchPairOffset = 0x110;
@@ -475,7 +467,10 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             cg.LDP(value_reg, context_reg, SP, ScratchPairOffset);
             cg.ADD(SP, SP, FullSaveFrameSize);
 
-            if (&cg == &c_pre) {
+            if (use_brk_return) {
+                curr_patch->m_windows_brk_to_module.push_back({cg.offset(), module_dest, &cg == &c_pre});
+                cg.dw(X18SitePatcher::BreakpointInstruction);
+            } else if (&cg == &c_pre) {
                 this->BranchToModulePre(module_dest);
             } else {
                 this->BranchToModule(module_dest);
@@ -488,7 +483,7 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
 
     const auto WriteWindowsX18LseTrampoline =
         [&](ModuleDestLabel module_dest, const WindowsX18LsePlan& plan,
-            oaknut::VectorCodeGenerator& cg) {
+            oaknut::VectorCodeGenerator& cg, bool use_brk_return = false) {
             constexpr u32 FullSaveFrameSize = 0x130;
             constexpr u32 VolatileVectorOffset = 0x90;
             constexpr u32 ScratchPairOffset = 0x110;
@@ -583,7 +578,10 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             }
             cg.ADD(SP, SP, FullSaveFrameSize);
 
-            if (&cg == &c_pre) {
+            if (use_brk_return) {
+                curr_patch->m_windows_brk_to_module.push_back({cg.offset(), module_dest, &cg == &c_pre});
+                cg.dw(X18SitePatcher::BreakpointInstruction);
+            } else if (&cg == &c_pre) {
                 this->BranchToModulePre(module_dest);
             } else {
                 this->BranchToModule(module_dest);
@@ -888,10 +886,8 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
 
     const auto WriteWindowsX18DirectTrampoline =
         [&](ModuleDestLabel instruction_pc, ModuleDestLabel module_dest, u32 instruction,
-            oaknut::VectorCodeGenerator& cg, oaknut::Label& save_ctx,
-            oaknut::Label& load_ctx) {
+            oaknut::VectorCodeGenerator& cg, oaknut::Label& save_ctx) {
             const bool is_pre = (&cg == &c_pre);
-            (void)load_ctx;
 
             constexpr u32 BlrBase = 0xD63F0000U;
             constexpr size_t WindowsTebStackBaseOffset = 0x08;
@@ -1021,318 +1017,519 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
             cg.dx(static_cast<u64>(reinterpret_cast<uintptr_t>(
                 &WindowsNceExecuteDirectX18)));
         };
+
+    enum class PatchTarget : u8 {
+        Pre,
+        Post,
+        Fallback,
+    };
+
+    // rangefb: a module is planned again (up to 4 times) when a branch of it is out of range, with the
+    // front area's reach cut by the excess
+    size_t pre_max_offset = MaxRelativeBranch - TrampolineRangeHeadroom;
+    int final_attempt = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        final_attempt = attempt;
+        m_patch_instructions.resize(initial_post_words);
+        m_patch_instructions_pre.resize(initial_pre_words);
+        if (attempt == 0) {
+            modules.emplace_back();
+        } else {
+            modules.back() = ModulePatch{};
+        }
+        curr_patch = &modules.back();
+        curr_patch->image_size = image_size;
+#if NXN1X_DIAGNOSTICS
+        x18_atomic_counts = {};
 #endif
+        unplannable_x18_lse = 0;
 
-    // Loop through instructions, patching as needed.
-    for (u32 i = ModuleCodeIndex; i < static_cast<u32>(text_words.size()); i++) {
-        const u32 inst = text_words[i];
+        // The first word of the patch section is always a branch to the first instruction of the
+        // module.
+        if (use_split) {
+            curr_patch->m_branch_to_module_relocations_pre.push_back({0, 0});
+        } else {
+            curr_patch->m_branch_to_module_relocations.push_back({0, 0});
+        }
 
-        const auto AddRelocations = [&](bool& pre_buffer) {
+        // Loop through instructions, patching as needed.
+        for (u32 i = ModuleCodeIndex; i < static_cast<u32>(text_words.size()); i++) {
+            const u32 inst = text_words[i];
+
             const uintptr_t this_offset = i * sizeof(u32);
             const uintptr_t next_offset = this_offset + sizeof(u32);
 
-            pre_buffer = use_split && (this_offset < MaxRelativeBranch);
-
-            // Relocate to pre- or post-patch
-            if (pre_buffer) {
-                this->BranchToPatchPre(this_offset);
-            } else {
-                this->BranchToPatch(this_offset);
-            }
-
-            // Relocate from patch to next instruction.
-            return next_offset;
-        };
-
-        // NVN path: a definition taken over (EntryHook). The jump on to the gate entry, then (when it can move) the original start
-        if (!hooks.empty()) {
-            const u32 this_offset = i * static_cast<u32>(sizeof(u32));
-            const auto hook = std::ranges::find(hooks, this_offset, &EntryHook::text_offset);
-            if (hook != hooks.end()) {
-                bool pre_buffer = false;
-                const auto next_offset = AddRelocations(pre_buffer);
-                auto& cg = pre_buffer ? c_pre : c;
-                if ((cg.offset() & 7) != 0) {
-                    cg.NOP(); // the literal 8-byte aligned (patch sections start on a page)
+            // rangefb: the patch area whose branches reach [min_target, max_target]; Fallback when none does.
+            // An optional x18 site (one the BRK fallback can take) leaves the last 16 MB of an area to the others
+            const auto SelectTarget = [&](uintptr_t min_target, uintptr_t max_target, bool optional_x18) -> PatchTarget {
+                if (!RangeFallbackOn()) {
+                    return use_split && this_offset < MaxRelativeBranch ? PatchTarget::Pre : PatchTarget::Post;
                 }
-                oaknut::Label target;
-                cg.LDR(X16, target);
-                cg.BR(X16);
-                cg.l(target);
-                cg.dx(hook->target);
-                if (hook->orig_out != nullptr && EntryHookCanMoveInstruction(inst)) {
-                    curr_patch->m_hook_starts.push_back({cg.offset(), pre_buffer, hook->orig_out});
-                    cg.dw(inst);
-                    if (pre_buffer) {
-                        this->BranchToModulePre(next_offset);
-                    } else {
-                        this->BranchToModule(next_offset);
+                if (!use_split) {
+                    if (optional_x18 && static_cast<size_t>(c.offset()) >= MaxPatchBufferOptionalBytes) {
+                        return PatchTarget::Fallback;
                     }
+                    return PatchTarget::Post;
                 }
-                continue;
-            }
-        }
-
-        // SVC
-        if (auto svc = SVC{inst}; svc.Verify()) {
-            bool pre_buffer = false;
-            auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteSvcTrampoline(ret, svc.GetValue(), c_pre, m_save_context_pre, m_load_context_pre);
-            } else {
-                WriteSvcTrampoline(ret, svc.GetValue(), c, m_save_context, m_load_context);
-            }
-            continue;
-        }
-
-        // MRS Xn, TPIDR_EL0
-        // MRS Xn, TPIDRRO_EL0
-        if (auto mrs = MRS{inst};
-            mrs.Verify() && (mrs.GetSystemReg() == TpidrroEl0 || mrs.GetSystemReg() == TpidrEl0)) {
-            const auto src_reg = mrs.GetSystemReg() == TpidrroEl0 ? oaknut::SystemReg::TPIDRRO_EL0
-                                                                  : oaknut::SystemReg::TPIDR_EL0;
-            const auto dest_reg = oaknut::XReg{static_cast<int>(mrs.GetRt())};
-            bool pre_buffer = false;
-            auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteMrsHandler(ret, dest_reg, src_reg, c_pre);
-            } else {
-                WriteMrsHandler(ret, dest_reg, src_reg, c);
-            }
-            continue;
-        }
-
-#if defined(_WIN32)
-        // Windows ARM64 does not expose CTR_EL0 to user mode. Match Dynarmic's guest-visible
-        // CTR_EL0 value instead of executing the guest MRS natively and taking STATUS_ILLEGAL_INSTRUCTION.
-        if (auto mrs = MRS{inst}; mrs.Verify() && mrs.GetSystemReg() == CtrEl0) {
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteCtrEl0Handler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
-            } else {
-                WriteCtrEl0Handler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
-            }
-            continue;
-        }
-#endif
-
-#if defined(_WIN32)
-        // Windows ARM64 does not permit guest DC CIVAC in user mode. Eden's current Dynarmic
-        // configuration leaves hook_data_cache_operations disabled, so ordinary data-cache
-        // maintenance instructions have no emulator-visible side effect there. Match that guest
-        // contract by skipping only the observed DC CIVAC instruction on Windows NCE.
-        if (DCCIVAC{inst}.Verify()) {
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                BranchToModulePre(ret);
-            } else {
-                BranchToModule(ret);
-            }
-            continue;
-        }
-#endif
-
-        // Both guest counters advance at the frequency reported by guest CNTFRQ_EL0.
-        if (auto mrs = MRS{inst}; mrs.Verify() &&
-            (mrs.GetSystemReg() == CntpctEl0 || mrs.GetSystemReg() == CntvctEl0)) {
-            bool pre_buffer = false;
-            auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteCntpctHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
-            } else {
-                WriteCntpctHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
-            }
-            continue;
-        }
-
-        // MRS Xn, CNTFRQ_EL0
-        if (auto mrs = MRS{inst}; mrs.Verify() && mrs.GetSystemReg() == CntfrqEl0) {
-            bool pre_buffer = false;
-            auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteCntfrqHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
-            } else {
-                WriteCntfrqHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
-            }
-            continue;
-        }
-
-        // MSR TPIDR_EL0, Xn
-        if (auto msr = MSR{inst}; msr.Verify() && msr.GetSystemReg() == TpidrEl0) {
-            bool pre_buffer = false;
-            auto ret = AddRelocations(pre_buffer);
-             if (pre_buffer) {
-                WriteMsrHandler(ret, oaknut::XReg{static_cast<int>(msr.GetRt())}, c_pre);
-            } else {
-                WriteMsrHandler(ret, oaknut::XReg{static_cast<int>(msr.GetRt())}, c);
-            }
-            continue;
-        }
-
-#if defined(_WIN32)
-        if (const bool is_cb = (inst & 0x7E000000U) == 0x34000000U,
-                       is_tb = (inst & 0x7E000000U) == 0x36000000U;
-            (is_cb || is_tb) && (inst & 0x1FU) == GuestX18Register) {
-            const uintptr_t this_offset = i * sizeof(u32);
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteWindowsX18CondBranchTrampoline(this_offset, ret, inst, c_pre);
-            } else {
-                WriteWindowsX18CondBranchTrampoline(this_offset, ret, inst, c);
-            }
-            continue;
-        }
-
-        // P2A: eliminate the expensive BRK/VEH/host-return/NtContinue cycle for the directly
-        // observed ordinary-x18 bitfield family. The generated helper keeps physical x18 as TEB,
-        // substitutes virtual guest x18 through a scratch register, executes the original
-        // instruction natively, and branches straight back to the following guest instruction.
-        if (const auto plan = BuildWindowsX18BitfieldPlan(inst)) {
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteWindowsX18BitfieldTrampoline(ret, inst, *plan, c_pre);
-            } else {
-                WriteWindowsX18BitfieldTrampoline(ret, inst, *plan, c);
-            }
-            continue;
-        }
-
-        // Intercept the bounded single-instruction LSE families before Eden's broad Exclusive
-        // signature. CASP overlaps Exclusive::Verify(); allowing it to fall through would set its
-        // release bit via AsOrdered() and silently change guest ordering semantics.
-        if (IsWindowsLseInstruction(inst)) {
-            if (WindowsLseTouchesRegister(inst, GuestX18Register)) {
-                const auto plan = BuildWindowsX18LsePlan(inst);
-                if (!plan) {
-                    // No bounded rewrite exists. The only reachable case is CASP with an odd
-                    // register pair (windows_x18_lse.h, WindowsCaspPairIsArchitecturallyBounded),
-                    // an encoding the CPU does not execute: it is data inside .text. Leave the
-                    // word as it is and record it. Returning false here would read as "out of
-                    // branch range" and nso.cpp's while (!PatchText) loop would retry it forever.
-                    if (unplannable_x18_lse++ < 8) {
-                        LOG_WARNING(Core_ARM,
-                                    "NCE x18 LSE without a bounded rewrite at text+{:#x} ({:#010x}): left as data",
-                                    i * sizeof(u32), inst);
-                    }
-                    continue;
+                const size_t pre_off = static_cast<size_t>(c_pre.offset());
+                const size_t post_off = static_cast<size_t>(c.offset());
+                const bool pre_buf_ok = pre_off + TrampolineRangeHeadroom < MaxRelativeBranch &&
+                                        (!optional_x18 || pre_off < MaxPatchBufferOptionalBytes);
+                if (pre_buf_ok && max_target <= pre_max_offset) {
+                    return PatchTarget::Pre;
                 }
+                const bool post_buf_ok = post_off + TrampolineRangeHeadroom < MaxRelativeBranch &&
+                                         (!optional_x18 || post_off < MaxPatchBufferOptionalBytes);
+                const ptrdiff_t post_dist = static_cast<ptrdiff_t>(image_size) + static_cast<ptrdiff_t>(post_off) +
+                                            static_cast<ptrdiff_t>(TrampolineRangeHeadroom) -
+                                            static_cast<ptrdiff_t>(min_target);
+                if (post_buf_ok && post_dist >= 0 && post_dist <= MaxRelativeBranchOffset) {
+                    return PatchTarget::Post;
+                }
+                return PatchTarget::Fallback;
+            };
 
-                bool pre_buffer = false;
-                const auto ret = AddRelocations(pre_buffer);
+            const auto AddRelocations = [&](PatchTarget target, bool& pre_buffer) {
+                pre_buffer = target == PatchTarget::Pre;
                 if (pre_buffer) {
-                    WriteWindowsX18LseTrampoline(ret, *plan, c_pre);
+                    this->BranchToPatchPre(this_offset);
                 } else {
-                    WriteWindowsX18LseTrampoline(ret, *plan, c);
+                    this->BranchToPatch(this_offset);
                 }
-            }
-            // Non-x18 LSE instructions already execute correctly as native single instructions.
-            // Continue here so CASP never reaches the legacy broad-exclusive AsOrdered pass.
-            continue;
-        }
-#endif
+                return next_offset;
+            };
 
-        if (auto exclusive = Exclusive{inst}; exclusive.Verify()) {
-#if defined(_WIN32)
-            if (i + 1 < static_cast<u32>(text_words.size())) {
-                if (const auto pair =
-                        BuildWindowsX18ExclusivePairPlan(exclusive, Exclusive{text_words[i + 1]})) {
+            // NVN path: a definition taken over (EntryHook). The jump on to the gate entry, then (when it can move) the original start
+            if (!hooks.empty()) {
+                const auto hook = std::ranges::find(hooks, static_cast<u32>(this_offset), &EntryHook::text_offset);
+                if (hook != hooks.end()) {
+                    const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                    if (target == PatchTarget::Fallback) {
+                        curr_patch->m_windows_brk_absolute.push_back({this_offset, hook->target});
+                        if (hook->orig_out != nullptr && EntryHookCanMoveInstruction(inst)) {
+                            curr_patch->m_hook_starts.push_back({c.offset(), false, hook->orig_out});
+                            c.dw(inst);
+                            curr_patch->m_windows_brk_to_module.push_back({c.offset(), next_offset, false});
+                            c.dw(X18SitePatcher::BreakpointInstruction);
+                        }
+                        continue;
+                    }
                     bool pre_buffer = false;
-                    const auto ret = AddRelocations(pre_buffer);
-                    // Resume after the store. The store still gets its own patch on the next
-                    // iteration for code that branches to it directly.
-                    if (pre_buffer) {
-                        WriteWindowsX18ExclusivePairTrampoline(ret + sizeof(u32), *pair, c_pre);
-                    } else {
-                        WriteWindowsX18ExclusivePairTrampoline(ret + sizeof(u32), *pair, c);
+                    AddRelocations(target, pre_buffer);
+                    auto& cg = pre_buffer ? c_pre : c;
+                    if ((cg.offset() & 7) != 0) {
+                        cg.NOP(); // the literal 8-byte aligned (patch sections start on a page)
+                    }
+                    oaknut::Label hook_target;
+                    cg.LDR(X16, hook_target);
+                    cg.BR(X16);
+                    cg.l(hook_target);
+                    cg.dx(hook->target);
+                    if (hook->orig_out != nullptr && EntryHookCanMoveInstruction(inst)) {
+                        curr_patch->m_hook_starts.push_back({cg.offset(), pre_buffer, hook->orig_out});
+                        cg.dw(inst);
+                        if (pre_buffer) {
+                            this->BranchToModulePre(next_offset);
+                        } else {
+                            this->BranchToModule(next_offset);
+                        }
                     }
                     continue;
                 }
             }
-            if (const auto plan = BuildWindowsX18ExclusivePlan(exclusive)) {
+
+            // SVC
+            if (auto svc = SVC{inst}; svc.Verify()) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
                 bool pre_buffer = false;
-                const auto ret = AddRelocations(pre_buffer);
+                auto ret = AddRelocations(target, pre_buffer);
                 if (pre_buffer) {
-                    WriteWindowsX18ExclusiveTrampoline(ret, *plan, c_pre);
+                    WriteSvcTrampoline(ret, svc.GetValue(), c_pre, m_save_context_pre);
                 } else {
-                    WriteWindowsX18ExclusiveTrampoline(ret, *plan, c);
+                    WriteSvcTrampoline(ret, svc.GetValue(), c, m_save_context);
                 }
                 continue;
             }
-#endif
-            curr_patch->m_exclusives.push_back(i);
+
+            // MRS Xn, TPIDR_EL0
+            // MRS Xn, TPIDRRO_EL0
+            if (auto mrs = MRS{inst};
+                mrs.Verify() && (mrs.GetSystemReg() == TpidrroEl0 || mrs.GetSystemReg() == TpidrEl0)) {
+                const auto src_reg = mrs.GetSystemReg() == TpidrroEl0 ? oaknut::SystemReg::TPIDRRO_EL0
+                                                                      : oaknut::SystemReg::TPIDR_EL0;
+                const auto dest_reg = oaknut::XReg{static_cast<int>(mrs.GetRt())};
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
+                bool pre_buffer = false;
+                auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteMrsHandler(ret, dest_reg, src_reg, c_pre);
+                } else {
+                    WriteMrsHandler(ret, dest_reg, src_reg, c);
+                }
+                continue;
+            }
+
+            // Windows ARM64 does not expose CTR_EL0 to user mode. Match Dynarmic's guest-visible
+            // CTR_EL0 value instead of executing the guest MRS natively and taking STATUS_ILLEGAL_INSTRUCTION.
+            if (auto mrs = MRS{inst}; mrs.Verify() && mrs.GetSystemReg() == CtrEl0) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteCtrEl0Handler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
+                } else {
+                    WriteCtrEl0Handler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
+                }
+                continue;
+            }
+
+            // Windows ARM64 does not permit guest DC CIVAC in user mode. Eden's current Dynarmic
+            // configuration leaves hook_data_cache_operations disabled, so ordinary data-cache
+            // maintenance instructions have no emulator-visible side effect there. Match that guest
+            // contract by skipping only the observed DC CIVAC instruction on Windows NCE.
+            if (DCCIVAC{inst}.Verify()) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_nop_patches.push_back(this_offset);
+                    continue;
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    BranchToModulePre(ret);
+                } else {
+                    BranchToModule(ret);
+                }
+                continue;
+            }
+
+            // Both guest counters advance at the frequency reported by guest CNTFRQ_EL0.
+            if (auto mrs = MRS{inst}; mrs.Verify() &&
+                (mrs.GetSystemReg() == CntpctEl0 || mrs.GetSystemReg() == CntvctEl0)) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
+                bool pre_buffer = false;
+                auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteCntpctHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
+                } else {
+                    WriteCntpctHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
+                }
+                continue;
+            }
+
+            // MRS Xn, CNTFRQ_EL0
+            if (auto mrs = MRS{inst}; mrs.Verify() && mrs.GetSystemReg() == CntfrqEl0) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
+                bool pre_buffer = false;
+                auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteCntfrqHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c_pre);
+                } else {
+                    WriteCntfrqHandler(ret, oaknut::XReg{static_cast<int>(mrs.GetRt())}, c);
+                }
+                continue;
+            }
+
+            // MSR TPIDR_EL0, Xn
+            if (auto msr = MSR{inst}; msr.Verify() && msr.GetSystemReg() == TpidrEl0) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                if (target == PatchTarget::Fallback) {
+                    curr_patch->m_windows_brk_fallbacks.push_back({this_offset, inst});
+                    continue;
+                }
+                bool pre_buffer = false;
+                auto ret = AddRelocations(target, pre_buffer);
+                 if (pre_buffer) {
+                    WriteMsrHandler(ret, oaknut::XReg{static_cast<int>(msr.GetRt())}, c_pre);
+                } else {
+                    WriteMsrHandler(ret, oaknut::XReg{static_cast<int>(msr.GetRt())}, c);
+                }
+                continue;
+            }
+
+            if (const bool is_cb = (inst & 0x7E000000U) == 0x34000000U,
+                           is_tb = (inst & 0x7E000000U) == 0x36000000U;
+                (is_cb || is_tb) && (inst & 0x1FU) == GuestX18Register) {
+                const s64 imm = is_tb
+                    ? static_cast<s64>(static_cast<s32>(((inst >> 5) & 0x3FFFU) << 18) >> 18)
+                    : static_cast<s64>(static_cast<s32>(((inst >> 5) & 0x7FFFFU) << 13) >> 13);
+                const s64 signed_target = static_cast<s64>(this_offset) + imm * static_cast<s64>(sizeof(u32));
+                const uintptr_t branch_target = signed_target < 0 ? 0 : static_cast<uintptr_t>(signed_target);
+                const PatchTarget target = SelectTarget((std::min)(this_offset, branch_target),
+                                                        (std::max)(next_offset, branch_target), true);
+                if (target == PatchTarget::Fallback) {
+                    continue;   // the x18 site patcher traps it with BRK #0xF000
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteWindowsX18CondBranchTrampoline(this_offset, ret, inst, c_pre);
+                } else {
+                    WriteWindowsX18CondBranchTrampoline(this_offset, ret, inst, c);
+                }
+                continue;
+            }
+
+            // P2A: eliminate the expensive BRK/VEH/host-return/NtContinue cycle for the directly
+            // observed ordinary-x18 bitfield family. The generated helper keeps physical x18 as TEB,
+            // substitutes virtual guest x18 through a scratch register, executes the original
+            // instruction natively, and branches straight back to the following guest instruction.
+            if (const auto plan = BuildWindowsX18BitfieldPlan(inst)) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, true);
+                if (target == PatchTarget::Fallback) {
+                    // the x18 site patcher traps it with BRK #0xF000
+                    continue;
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteWindowsX18BitfieldTrampoline(ret, inst, *plan, c_pre);
+                } else {
+                    WriteWindowsX18BitfieldTrampoline(ret, inst, *plan, c);
+                }
+                continue;
+            }
+
+            // Intercept the bounded single-instruction LSE families before Eden's broad Exclusive
+            // signature. CASP overlaps Exclusive::Verify(); allowing it to fall through would set its
+            // release bit via AsOrdered() and silently change guest ordering semantics.
+            if (IsWindowsLseInstruction(inst)) {
+                if (WindowsLseTouchesRegister(inst, GuestX18Register)) {
+                    const auto plan = BuildWindowsX18LsePlan(inst);
+                    if (!plan) {
+                        // No bounded rewrite exists. The only reachable case is CASP with an odd
+                        // register pair (windows_x18_lse.h, WindowsCaspPairIsArchitecturallyBounded),
+                        // an encoding the CPU does not execute: it is data inside .text. Leave the
+                        // word as it is and record it. Returning false here would read as "out of
+                        // branch range" and nso.cpp's while (!PatchText) loop would retry it forever.
+                        if (unplannable_x18_lse++ < 8) {
+                            LOG_WARNING(Core_ARM,
+                                        "NCE x18 LSE without a bounded rewrite at text+{:#x} ({:#010x}): left as data",
+                                        i * sizeof(u32), inst);
+                        }
+                        continue;
+                    }
+
+                    const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                    if (target == PatchTarget::Fallback) {
+                        curr_patch->m_windows_brk_to_patch.push_back({this_offset, c.offset(), false});
+                        WriteWindowsX18LseTrampoline(next_offset, *plan, c, true);
+                        continue;
+                    }
+                    bool pre_buffer = false;
+                    const auto ret = AddRelocations(target, pre_buffer);
+                    if (pre_buffer) {
+                        WriteWindowsX18LseTrampoline(ret, *plan, c_pre);
+                    } else {
+                        WriteWindowsX18LseTrampoline(ret, *plan, c);
+                    }
+                }
+                // Non-x18 LSE instructions already execute correctly as native single instructions.
+                // Continue here so CASP never reaches the legacy broad-exclusive AsOrdered pass.
+                continue;
+            }
+
+            if (auto exclusive = Exclusive{inst}; exclusive.Verify()) {
+                if (i + 1 < static_cast<u32>(text_words.size())) {
+                    if (const auto pair =
+                            BuildWindowsX18ExclusivePairPlan(exclusive, Exclusive{text_words[i + 1]})) {
+                        const uintptr_t pair_ret = next_offset + sizeof(u32);
+                        const PatchTarget target = SelectTarget(this_offset, pair_ret, false);
+                        if (target == PatchTarget::Fallback) {
+                            curr_patch->m_windows_brk_to_patch.push_back({this_offset, c.offset(), false});
+                            WriteWindowsX18ExclusivePairTrampoline(pair_ret, *pair, c, true);
+                            continue;
+                        }
+                        bool pre_buffer = false;
+                        const auto ret = AddRelocations(target, pre_buffer);
+                        // Resume after the store. The store still gets its own patch on the next
+                        // iteration for code that branches to it directly.
+                        if (pre_buffer) {
+                            WriteWindowsX18ExclusivePairTrampoline(ret + sizeof(u32), *pair, c_pre);
+                        } else {
+                            WriteWindowsX18ExclusivePairTrampoline(ret + sizeof(u32), *pair, c);
+                        }
+                        continue;
+                    }
+                }
+                if (const auto plan = BuildWindowsX18ExclusivePlan(exclusive)) {
+                    const PatchTarget target = SelectTarget(this_offset, next_offset, false);
+                    if (target == PatchTarget::Fallback) {
+                        curr_patch->m_windows_brk_to_patch.push_back({this_offset, c.offset(), false});
+                        WriteWindowsX18ExclusiveTrampoline(next_offset, *plan, c, true);
+                        continue;
+                    }
+                    bool pre_buffer = false;
+                    const auto ret = AddRelocations(target, pre_buffer);
+                    if (pre_buffer) {
+                        WriteWindowsX18ExclusiveTrampoline(ret, *plan, c_pre);
+                    } else {
+                        WriteWindowsX18ExclusiveTrampoline(ret, *plan, c);
+                    }
+                    continue;
+                }
+                curr_patch->m_exclusives.push_back(i);
+            }
+
+            // Native register substitution for linear x18 instructions; the Dynarmic single-step direct
+            // trampoline below remains the fallback for forms that cannot be validated.
+            if (const auto plan = BuildWindowsX18SubstitutionPlan(inst)) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, true);
+                if (target == PatchTarget::Fallback) {
+                    // the x18 site patcher traps it with BRK #0xF000
+                    continue;
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteWindowsX18SubstitutionTrampoline(ret, inst, *plan, c_pre);
+                } else {
+                    WriteWindowsX18SubstitutionTrampoline(ret, inst, *plan, c);
+                }
+                continue;
+            }
+
+            // P3A: keep decoder-supported linear/non-SP ordinary x18 inside the current guest epoch.
+            // Branch/terminal/SP-changing forms remain on the established BRK fallback.
+            if (X18Fallback::CanUseDirectTrampoline(inst)) {
+                const PatchTarget target = SelectTarget(this_offset, next_offset, true);
+                if (target == PatchTarget::Fallback) {
+                    // the x18 site patcher traps it with BRK #0xF000
+                    continue;
+                }
+                bool pre_buffer = false;
+                const auto ret = AddRelocations(target, pre_buffer);
+                if (pre_buffer) {
+                    WriteWindowsX18DirectTrampoline(this_offset, ret, inst, c_pre, m_save_context_pre);
+                } else {
+                    WriteWindowsX18DirectTrampoline(this_offset, ret, inst, c, m_save_context);
+                }
+                continue;
+            }
         }
 
-#if defined(_WIN32)
-        // Native register substitution for linear x18 instructions; the Dynarmic single-step direct
-        // trampoline below remains the fallback for forms that cannot be validated.
-        if (const auto plan = BuildWindowsX18SubstitutionPlan(inst)) {
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteWindowsX18SubstitutionTrampoline(ret, inst, *plan, c_pre);
-            } else {
-                WriteWindowsX18SubstitutionTrampoline(ret, inst, *plan, c);
+        if (!RangeFallbackOn()) {
+            break;
+        }
+        // Every relative branch of the modules on this patcher must fit ARM64's +-128 MB
+        if (!use_split) {
+            bool post_ok = true;
+            size_t rem_size = total_program_size + image_size;
+            for (size_t mi = 0; mi < modules.size() && post_ok; ++mi) {
+                const auto& mp = modules[mi];
+                for (const auto& rel : mp.m_branch_to_patch_relocations) {
+                    const ptrdiff_t d = static_cast<ptrdiff_t>(rem_size) -
+                                        static_cast<ptrdiff_t>(rel.module_offset) + rel.patch_offset;
+                    if (!IsRelativeBranchInRange(d)) {
+                        post_ok = false;
+                        break;
+                    }
+                }
+                for (const auto& rel : mp.m_branch_to_module_relocations) {
+                    const ptrdiff_t d = static_cast<ptrdiff_t>(rel.module_offset) -
+                                        static_cast<ptrdiff_t>(rem_size) - rel.patch_offset;
+                    if (!IsRelativeBranchInRange(d)) {
+                        post_ok = false;
+                        break;
+                    }
+                }
+                rem_size -= mp.image_size;
             }
+            if (post_ok) {
+                break;
+            }
+            if (modules.size() > 1) {
+                // A patcher of its own for this module, so the earlier modules stay in range
+                m_patch_instructions.resize(initial_post_words);
+                m_patch_instructions_pre.resize(initial_pre_words);
+                modules.pop_back();
+                curr_patch = &modules.back();
+                return false;
+            }
+            // One module whose patch area outgrew the range: split it
+            use_split = true;
             continue;
         }
+        const size_t pre_patch_size = GetPreSectionSize();
+        ptrdiff_t max_excess = 0;
+        for (const auto& rel : curr_patch->m_branch_to_pre_patch_relocations) {
+            const ptrdiff_t d = rel.patch_offset - static_cast<ptrdiff_t>(pre_patch_size) -
+                                static_cast<ptrdiff_t>(rel.module_offset);
+            if (d < MinRelativeBranchOffset) {
+                max_excess = (std::max)(max_excess, MinRelativeBranchOffset - d);
+            }
+        }
+        for (const auto& rel : curr_patch->m_branch_to_module_relocations_pre) {
+            const ptrdiff_t d = static_cast<ptrdiff_t>(pre_patch_size) +
+                                static_cast<ptrdiff_t>(rel.module_offset) - rel.patch_offset;
+            if (d > MaxRelativeBranchOffset) {
+                max_excess = (std::max)(max_excess, d - MaxRelativeBranchOffset);
+            }
+        }
+        if (max_excess == 0) {
+            break;
+        }
+        const size_t shrink = static_cast<size_t>(max_excess) + 64_KiB;
+        pre_max_offset = attempt < 2 && pre_max_offset > shrink ? pre_max_offset - shrink : 0;
+    }
 
-        // P3A: keep decoder-supported linear/non-SP ordinary x18 inside the current guest epoch.
-        // Branch/terminal/SP-changing forms remain on the established BRK fallback.
-        if (X18Fallback::CanUseDirectTrampoline(inst)) {
-            const uintptr_t this_offset = i * sizeof(u32);
-            bool pre_buffer = false;
-            const auto ret = AddRelocations(pre_buffer);
-            if (pre_buffer) {
-                WriteWindowsX18DirectTrampoline(this_offset, ret, inst, c_pre,
-                                                m_save_context_pre, m_load_context_pre);
-            } else {
-                WriteWindowsX18DirectTrampoline(this_offset, ret, inst, c,
-                                                m_save_context, m_load_context);
-            }
-            continue;
-        }
-#endif
+    if (use_split) {
+        LOG_INFO(Core_ARM,
+                 "NCE split patch: image {:#x} text {:#x}, front area {:#x}, back area {:#x}; sites front {} back {}, "
+                 "trapped (BRK) system {} redirect {} hook {} nop {}; plans {}",
+                 image_size, code.size, GetPreSectionSize(), GetSectionSize(),
+                 curr_patch->m_branch_to_pre_patch_relocations.size(), curr_patch->m_branch_to_patch_relocations.size(),
+                 curr_patch->m_windows_brk_fallbacks.size(), curr_patch->m_windows_brk_to_patch.size(),
+                 curr_patch->m_windows_brk_absolute.size(), curr_patch->m_windows_nop_patches.size(), final_attempt + 1);
     }
 
 #if NXN1X_DIAGNOSTICS
-#if defined(_WIN32)
     // One line per patched module, also when it has no x18 atomic: the line proves NCE patching ran.
     LOG_INFO(Render_Vulkan, "X18_ATOMIC_PATCH exclusive={} lse={} sp_base={} pair={} text_bytes={:#x}",
              x18_atomic_counts.exclusive, x18_atomic_counts.lse, x18_atomic_counts.sp_base,
              x18_atomic_counts.pair,
              code.size);
 #endif
-#endif
-#if defined(_WIN32)
     if (unplannable_x18_lse != 0) {
         LOG_WARNING(Core_ARM, "NCE x18 LSE left as data: {} word(s) in text_bytes={:#x}",
                     unplannable_x18_lse, code.size);
     }
-#endif
 
     // Determine patching mode for the final relocation step
     total_program_size += image_size;
-    if (use_split) {
-        this->mode = PatchMode::Split;
-    } else {
-        this->mode = image_size > MaxRelativeBranch ? PatchMode::PreText : PatchMode::PostData;
-    }
+    mode = use_split ? PatchMode::Split : PatchMode::PostData;
+
     return true;
 }
 
-bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code, std::vector<u8>& program_image, EntryTrampolines* out_trampolines
-#if defined(_WIN32)
-                              , WindowsPatchRecoveryTable* out_recovery
-#endif
-                              ) {
+bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code,
+                              std::vector<u8>& program_image, EntryTrampolines* out_trampolines,
+                              WindowsPatchRecoveryTable* out_recovery) {
     const size_t patch_size = GetSectionSize();
     const size_t pre_patch_size = GetPreSectionSize();
 
-    const size_t image_size = (mode == PatchMode::Split) ? program_image.size() - pre_patch_size : program_image.size();
+    const size_t image_size =
+        mode == PatchMode::Split ? program_image.size() - pre_patch_size : program_image.size();
 
     // Retrieve text segment data.
     const auto text = std::span{program_image}.subspan(code.offset, code.size);
@@ -1341,11 +1538,7 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
 
     const auto ApplyBranchToPatchRelocation = [&](u32* target, const Relocation& rel) {
         oaknut::CodeGenerator rc{target};
-        if (mode == PatchMode::PreText) {
-            rc.B(rel.patch_offset - patch_size - rel.module_offset);
-        } else {
-            rc.B(total_program_size - rel.module_offset + rel.patch_offset);
-        }
+        rc.B(total_program_size - rel.module_offset + rel.patch_offset);
     };
 
     const auto ApplyBranchToPatchRelocationPre = [&](u32* target, const Relocation& rel) {
@@ -1360,11 +1553,7 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
 
     const auto ApplyBranchToModuleRelocation = [&](u32* target, const Relocation& rel) {
         oaknut::CodeGenerator rc{target};
-        if (mode == PatchMode::PreText) {
-            rc.B(patch_size - rel.patch_offset + rel.module_offset);
-        } else {
-            rc.B(rel.module_offset - total_program_size - rel.patch_offset);
-        }
+        rc.B(rel.module_offset - total_program_size - rel.patch_offset);
     };
 
     const auto ApplyBranchToModuleRelocationPre = [&](u32* target, const Relocation& rel) {
@@ -1378,17 +1567,10 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
     };
 
     const auto RebasePatch = [&](ptrdiff_t patch_offset) {
-        if (mode == PatchMode::PreText) {
-            return GetInteger(load_base) + patch_offset;
-        } else {
-            return GetInteger(load_base) + total_program_size + patch_offset;
-        }
+        return GetInteger(load_base) + total_program_size + patch_offset;
     };
 
     const auto RebasePc = [&](uintptr_t module_offset) {
-        if (mode == PatchMode::PreText) {
-            return GetInteger(load_base) + patch_size + module_offset;
-        }
         if (mode == PatchMode::Split) {
             return GetInteger(load_base) + pre_patch_size + module_offset;
         }
@@ -1441,14 +1623,6 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
                                      GetInteger(load_base) + pre_patch_size + image_size + rel.patch_offset});
         }
 
-        if (!m_patch_instructions_pre.empty()) {
-            u32 insn = m_patch_instructions_pre[0];
-            if ((insn & 0xFC000000) == 0x14000000) {
-                s32 imm26 = insn & 0x3FFFFFF;
-                // Sign extend
-                if (imm26 & 0x2000000) imm26 |= 0xFC000000;
-            }
-        }
     } else {
         for (const Relocation& rel : patch.m_branch_to_patch_relocations) {
             ApplyBranchToPatchRelocation(text_words.data() + rel.module_offset / sizeof(u32), rel);
@@ -1478,7 +1652,41 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
             : RebasePatch(start.patch_offset);
     }
 
-#if defined(_WIN32)
+    // rangefb: the sites no patch area reaches trap with BRK #0xF000; the handler emulates the system
+    // instruction or SVC (MetadataKey), or goes on at the recorded address (RedirectKey)
+    {
+        constexpr u32 Arm64Nop = 0xD503201FU;
+        for (const uintptr_t module_offset : patch.m_windows_nop_patches) {
+            text_words[module_offset / sizeof(u32)] = Arm64Nop;
+        }
+        for (const auto& fb : patch.m_windows_brk_fallbacks) {
+            text_words[fb.module_offset / sizeof(u32)] = X18SitePatcher::BreakpointInstruction;
+            out_trampolines->insert_or_assign(X18SitePatcher::MetadataKey(RebasePc(fb.module_offset)),
+                                              X18SitePatcher::MetadataValue(fb.instruction, false));
+        }
+        const auto RebasePatchSection = [&](ptrdiff_t patch_offset, bool pre_buffer) -> u64 {
+            if (mode == PatchMode::Split) {
+                return GetInteger(load_base) + (pre_buffer ? 0 : pre_patch_size + image_size) +
+                       static_cast<u64>(patch_offset);
+            }
+            return RebasePatch(patch_offset);
+        };
+        for (const auto& redir : patch.m_windows_brk_to_patch) {
+            text_words[redir.module_offset / sizeof(u32)] = X18SitePatcher::BreakpointInstruction;
+            out_trampolines->insert_or_assign(X18SitePatcher::RedirectKey(RebasePc(redir.module_offset)),
+                                              RebasePatchSection(redir.patch_offset, redir.pre_buffer));
+        }
+        for (const auto& redir : patch.m_windows_brk_to_module) {
+            out_trampolines->insert_or_assign(
+                X18SitePatcher::RedirectKey(RebasePatchSection(redir.patch_offset, redir.pre_buffer)),
+                RebasePc(redir.module_offset));
+        }
+        for (const auto& redir : patch.m_windows_brk_absolute) {
+            text_words[redir.module_offset / sizeof(u32)] = X18SitePatcher::BreakpointInstruction;
+            out_trampolines->insert_or_assign(X18SitePatcher::RedirectKey(RebasePc(redir.module_offset)), redir.target);
+        }
+    }
+
     // Export recipes only after branch relocation, and before total_program_size is decremented.
     // Split pre/post have different bases; ordinary PostData shares a section across modules.
     if (out_recovery != nullptr) {
@@ -1504,9 +1712,7 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
             (void)out_recovery->AppendForLoad(std::move(recipe));
         }
     }
-#endif
 
-#if defined(_WIN32)
     // Cross-thread breaks may arrive while generated patch helpers temporarily own guest-stack
     // scratch frames/registers. Record the complete generated-code regions as tagged process
     // metadata so the Windows host can defer architectural capture until execution returns to a
@@ -1519,7 +1725,6 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
     } else {
         WindowsPatchCodeMetadata::RegisterRange(*out_trampolines, RebasePatch(0), patch_size);
     }
-#endif
 
     // Cortex-A57 seems to treat all exclusives as ordered, but newer processors do not.
     // Convert to ordered to preserve this assumption.
@@ -1534,24 +1739,14 @@ bool Patcher::RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::Co
 
     // Only copy to the program image of the last module
     if (m_relocate_module_index == modules.size()) {
-        if (this->mode == PatchMode::PreText) {
-            ASSERT(image_size == total_program_size);
-            std::memcpy(program_image.data(), m_patch_instructions.data(),
-                        m_patch_instructions.size() * sizeof(u32));
-        } else if (this->mode == PatchMode::Split) {
-            const size_t current_size = program_image.size();
-            program_image.resize(current_size + patch_size);
-            // Copy pre-patch buffer to the beginning
+        const size_t post_offset = program_image.size();
+        program_image.resize(post_offset + patch_size);
+        if (mode == PatchMode::Split) {
             std::memcpy(program_image.data(), m_patch_instructions_pre.data(),
                         m_patch_instructions_pre.size() * sizeof(u32));
-            // Same for post-patch buffer to the end
-            std::memcpy(program_image.data() + current_size, m_patch_instructions.data(),
-                        m_patch_instructions.size() * sizeof(u32));
-        } else {
-            program_image.resize(image_size + patch_size);
-            std::memcpy(program_image.data() + image_size, m_patch_instructions.data(),
-                        m_patch_instructions.size() * sizeof(u32));
         }
+        std::memcpy(program_image.data() + post_offset, m_patch_instructions.data(),
+                    m_patch_instructions.size() * sizeof(u32));
         return true;
     }
 
@@ -1566,67 +1761,14 @@ size_t Patcher::GetPreSectionSize() const noexcept {
     return Common::AlignUp(m_patch_instructions_pre.size() * sizeof(u32), Core::Memory::YUZU_PAGESIZE);
 }
 
-void Patcher::WriteLoadContext(oaknut::VectorCodeGenerator& cg) {
-    // This function was called, which modifies X30, so use that as a scratch register.
-    // SP contains the guest X30, so save our return X30 to SP + 8, since we have allocated 16 bytes
-    // of stack.
-    cg.STR(X30, SP, 8);
-#if defined(_WIN32)
-    WriteWindowsCurrentNceParametersLookup(cg, X30);
-#else
-    cg.MRS(X30, oaknut::SystemReg::TPIDR_EL0);
-#endif
-    cg.LDR(X30, X30, offsetof(NativeExecutionParameters, native_context));
-
-    // Load system registers.
-    cg.LDR(W0, X30, offsetof(GuestContext, fpsr));
-    cg.MSR(oaknut::SystemReg::FPSR, X0);
-    cg.LDR(W0, X30, offsetof(GuestContext, fpcr));
-    cg.MSR(oaknut::SystemReg::FPCR, X0);
-    cg.LDR(W0, X30, offsetof(GuestContext, nzcv));
-    cg.MSR(oaknut::SystemReg::NZCV, X0);
-
-    // Load all vector registers.
-    static constexpr size_t VEC_OFF = offsetof(GuestContext, vector_registers);
-    for (int i = 0; i <= 30; i += 2) {
-        cg.LDP(oaknut::QReg{i}, oaknut::QReg{i + 1}, X30, VEC_OFF + 16 * i);
-    }
-
-#if defined(_WIN32)
-    // Restore guest GPRs without assigning architectural x18 to the Windows TEB register.
-    for (int i = 0; i <= 16; i += 2) {
-        cg.LDP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
-    }
-    for (int i = 19; i <= 27; i += 2) {
-        cg.LDP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
-    }
-    cg.LDR(X29, X30, 8 * 29);
-#else
-    // Load all general-purpose registers except X30.
-    for (int i = 0; i <= 28; i += 2) {
-        cg.LDP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
-    }
-#endif
-
-    // Reload our return X30 from the stack and return.
-    // The patch code will reload the guest X30 for us.
-    cg.LDR(X30, SP, 8);
-    cg.RET();
-}
-
 void Patcher::WriteSaveContext(oaknut::VectorCodeGenerator& cg) {
     // This function was called, which modifies X30, so use that as a scratch register.
     // SP contains the guest X30, so save our X30 to SP + 8, since we have allocated 16 bytes of
     // stack.
     cg.STR(X30, SP, 8);
-#if defined(_WIN32)
     WriteWindowsCurrentNceParametersLookup(cg, X30);
-#else
-    cg.MRS(X30, oaknut::SystemReg::TPIDR_EL0);
-#endif
     cg.LDR(X30, X30, offsetof(NativeExecutionParameters, native_context));
 
-#if defined(_WIN32)
     // Save guest GPRs without copying the physical Windows x18/TEB value into virtual guest x18.
     for (int i = 0; i <= 16; i += 2) {
         cg.STP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
@@ -1635,12 +1777,6 @@ void Patcher::WriteSaveContext(oaknut::VectorCodeGenerator& cg) {
         cg.STP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
     }
     cg.STR(X29, X30, 8 * 29);
-#else
-    // Store all general-purpose registers except X30.
-    for (int i = 0; i <= 28; i += 2) {
-        cg.STP(oaknut::XReg{i}, oaknut::XReg{i + 1}, X30, 8 * i);
-    }
-#endif
 
     // Store all vector registers.
     static constexpr size_t VEC_OFF = offsetof(GuestContext, vector_registers);
@@ -1660,7 +1796,6 @@ void Patcher::WriteSaveContext(oaknut::VectorCodeGenerator& cg) {
     cg.STR(W0, X30, offsetof(GuestContext, fpcr));
     cg.MRS(X0, oaknut::SystemReg::NZCV);
     cg.STR(W0, X30, offsetof(GuestContext, nzcv));
-#if defined(_WIN32)
     // Keep the canonical architectural NZCV bits coherent across the Windows SVC round trip.
     // Windows native re-entry and scheduler context exchange consume GuestContext::pstate, while
     // x18 fallback consumes GuestContext::nzcv. Preserve non-NZCV PSTATE bits and mirror the live
@@ -1670,7 +1805,6 @@ void Patcher::WriteSaveContext(oaknut::VectorCodeGenerator& cg) {
     cg.AND(W0, W0, NzcvMask);
     cg.ORR(W1, W1, W0);
     cg.STR(W1, X30, offsetof(GuestContext, pstate));
-#endif
     cg.LDR(X0, SP, POST_INDEXED, 16);
 
     // Reload our return X30 from the stack, and return.
@@ -1679,14 +1813,9 @@ void Patcher::WriteSaveContext(oaknut::VectorCodeGenerator& cg) {
 }
 
 void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
-                                 oaknut::VectorCodeGenerator& cg, oaknut::Label& save_ctx,
-                                 oaknut::Label& load_ctx) {
+                                 oaknut::VectorCodeGenerator& cg, oaknut::Label& save_ctx) {
     // Determine if we're writing to the pre-patch buffer.
     const bool is_pre = (&cg == &c_pre);
-#if defined(_WIN32)
-    // Windows re-entry uses WindowsNceEnterGuest instead of the Linux load-context trampoline.
-    (void)load_ctx;
-#endif
 
     // We are about to start saving state, so we need to lock the context.
     this->LockContext(cg);
@@ -1699,11 +1828,7 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
 
     // Now that we've saved all guest registers, ordinary scratch registers are available.
     oaknut::Label pc_after_svc;
-#if defined(_WIN32)
     WriteWindowsCurrentNceParametersLookup(cg, X1);
-#else
-    cg.MRS(X1, oaknut::SystemReg::TPIDR_EL0);
-#endif
     cg.LDR(X1, X1, offsetof(NativeExecutionParameters, native_context));
     cg.LDR(X2, pc_after_svc);
     cg.STR(X2, X1, offsetof(GuestContext, pc));
@@ -1728,7 +1853,6 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
     // STP/LDP have limited ranges, so all offsets below are from HostContext.
     cg.ADD(X1, X1, offsetof(GuestContext, host_ctx));
 
-#if defined(_WIN32)
     // D2: x1 points at GuestContext::host_ctx. Restore the complete host TEB interval before the
     // host SP becomes active. The pair store and MOV SP form a leaf transition: no call/probe or
     // stack access is permitted between them.
@@ -1746,13 +1870,6 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
     cg.LDR(X2, X1, offsetof(HostContext, host_sp));
     cg.STP(X3, X4, X18, WindowsTebStackBaseOffset);
     cg.MOV(SP, X2);
-#else
-    // Reload host TPIDR_EL0 and SP on the Linux/Android path.
-    static_assert(offsetof(HostContext, host_sp) + 8 == offsetof(HostContext, host_tpidr_el0));
-    cg.LDP(X2, X3, X1, offsetof(HostContext, host_sp));
-    cg.MOV(SP, X2);
-    cg.MSR(oaknut::SystemReg::TPIDR_EL0, X3);
-#endif
 
     // Load callee-saved host registers and return to host.
     static constexpr size_t HOST_REGS_OFF = offsetof(HostContext, host_saved_regs);
@@ -1777,7 +1894,6 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
         curr_patch->m_trampolines.push_back({cg.offset(), module_dest});
     }
 
-#if defined(_WIN32)
     // WindowsNceEnterGuest has already restored guest x0-x15, x19-x30, SIMD/status and guest SP.
     // It intentionally carries GuestContext in x17 and the selected trampoline in x16. Unlock the
     // scheduler-owned NCE context, restore the two guest scratch registers, then use a direct branch
@@ -1790,36 +1906,6 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
         this->BranchToModulePre(module_dest);
     else
         this->BranchToModule(module_dest);
-#else
-    // Linux/Android host called this location. Save the return address so the existing assembly
-    // entry path can unwind the stack properly when jumping back.
-    cg.MRS(X2, oaknut::SystemReg::TPIDR_EL0);
-    cg.LDR(X2, X2, offsetof(NativeExecutionParameters, native_context));
-    cg.ADD(X0, X2, offsetof(GuestContext, host_ctx));
-    cg.STR(X30, X0, offsetof(HostContext, host_saved_regs) + 11 * sizeof(u64));
-
-    // Reload all guest registers except X30 and PC.
-    // The function also expects 16 bytes of stack already allocated.
-    cg.STR(X30, SP, PRE_INDEXED, -16);
-    cg.BL(load_ctx);
-    cg.LDR(X30, SP, POST_INDEXED, 16);
-
-    // Use X1 as a scratch register to restore X30.
-    cg.STR(X1, SP, PRE_INDEXED, -16);
-    cg.MRS(X1, oaknut::SystemReg::TPIDR_EL0);
-    cg.LDR(X1, X1, offsetof(NativeExecutionParameters, native_context));
-    cg.LDR(X30, X1, offsetof(GuestContext, cpu_registers) + sizeof(u64) * 30);
-    cg.LDR(X1, SP, POST_INDEXED, 16);
-
-    // Unlock the context.
-    this->UnlockContext(cg);
-
-    // Jump back to the instruction after the emulated SVC.
-    if (is_pre)
-        this->BranchToModulePre(module_dest);
-    else
-        this->BranchToModule(module_dest);
-#endif
 
     // Store PC after call.
     cg.l(pc_after_svc);
@@ -1831,7 +1917,6 @@ void Patcher::WriteSvcTrampoline(ModuleDestLabel module_dest, u32 svc_id,
 
 void Patcher::WriteMrsHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg,
                               oaknut::SystemReg src_reg, oaknut::VectorCodeGenerator& cg) {
-#if defined(_WIN32)
     if (dest_reg.index() == GuestX18Register) {
         // Architectural x18 is virtual state on Windows. Never write the TEB platform register.
         cg.STP(X0, X1, SP, PRE_INDEXED, -16);
@@ -1897,15 +1982,6 @@ void Patcher::WriteMrsHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg
         curr_patch->m_windows_recovery.push_back({recipe, &cg == &c_pre});
         return;
     }
-#else
-    // Retrieve emulated TLS register from GuestContext.
-    cg.MRS(dest_reg, oaknut::SystemReg::TPIDR_EL0);
-    if (src_reg == oaknut::SystemReg::TPIDRRO_EL0) {
-        cg.LDR(dest_reg, dest_reg, offsetof(NativeExecutionParameters, tpidrro_el0));
-    } else {
-        cg.LDR(dest_reg, dest_reg, offsetof(NativeExecutionParameters, tpidr_el0));
-    }
-#endif
 
     // Jump back to the instruction after the emulated MRS.
     if (&cg == &c_pre)
@@ -1918,7 +1994,6 @@ void Patcher::WriteMsrHandler(ModuleDestLabel module_dest, oaknut::XReg src_reg,
     const auto scratch_reg = src_reg.index() == 0 ? X1 : X0;
     cg.STR(scratch_reg, SP, PRE_INDEXED, -16);
 
-#if defined(_WIN32)
     WriteWindowsCurrentNceParametersLookup(cg, scratch_reg);
     if (src_reg.index() == GuestX18Register) {
         // Source x18 is the virtual guest value, never the live physical Windows TEB register.
@@ -1932,11 +2007,6 @@ void Patcher::WriteMsrHandler(ModuleDestLabel module_dest, oaknut::XReg src_reg,
     } else {
         cg.STR(src_reg, scratch_reg, offsetof(NativeExecutionParameters, tpidr_el0));
     }
-#else
-    // Save guest value to NativeExecutionParameters::tpidr_el0.
-    cg.MRS(scratch_reg, oaknut::SystemReg::TPIDR_EL0);
-    cg.STR(src_reg, scratch_reg, offsetof(NativeExecutionParameters, tpidr_el0));
-#endif
 
     // Restore scratch register.
     cg.LDR(scratch_reg, SP, POST_INDEXED, 16);
@@ -1953,7 +2023,6 @@ void Patcher::WriteCtrEl0Handler(ModuleDestLabel module_dest, oaknut::XReg dest_
     // Keep NCE fallback state coherent with Dynarmic::A64::UserConfig::ctr_el0.
     static constexpr u64 GuestCtrEl0 = 0x8444C004;
 
-#if defined(_WIN32)
     if (dest_reg.index() == GuestX18Register) {
         // Architectural x18 is virtual guest state on Windows; never overwrite the live TEB.
         cg.STP(X0, X1, SP, PRE_INDEXED, -16);
@@ -1966,11 +2035,6 @@ void Patcher::WriteCtrEl0Handler(ModuleDestLabel module_dest, oaknut::XReg dest_
     } else if (dest_reg.index() != 31) {
         cg.MOV(dest_reg, GuestCtrEl0);
     }
-#else
-    if (dest_reg.index() != 31) {
-        cg.MOV(dest_reg, GuestCtrEl0);
-    }
-#endif
 
     if (&cg == &c_pre)
         this->BranchToModulePre(module_dest);
@@ -1991,7 +2055,6 @@ void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
     // CNTFRQ_EL0 answers the boot's guest counter rate (see WriteCntpctHandler), 19.2 MHz for Switch 1 as before
     const u64 cntfrq = Common::g_wall_clock.GetGuestCNTFRQ();
     LogNceCounter();
-#if defined(_WIN32)
     if (dest_reg.index() == GuestX18Register) {
         // P3D: X18 is the Windows TEB platform register. CNTFRQ_EL0 -> X18 must update the
         // virtual guest register in GuestContext instead of clobbering the live TEB pointer.
@@ -2005,9 +2068,6 @@ void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
     } else {
         cg.MOV(dest_reg, cntfrq);
     }
-#else
-    cg.MOV(dest_reg, cntfrq);
-#endif
 
     // Jump back to the instruction after the emulated MRS.
     if (&cg == &c_pre)
@@ -2017,23 +2077,18 @@ void Patcher::WriteCntfrqHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
 }
 
 void Patcher::WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_reg, oaknut::VectorCodeGenerator& cg) {
-#if defined(HAS_NCE)
     // The guest counter's rate is the one the boot set (core.cpp: 31.25 MHz for Switch 2 titles, whose SDK converts cntpct_el0 ticks with it; 19.2 MHz for
     // Switch 1). A clock of its own here kept 19.2 MHz for every title: a Switch 2 game measured each tick span 1.63 times too short and ran as in slow
     // motion (HWAoI 11-15 run 4; host_nx2 dm/host/hle_os.c:57-60, Donkey Kong Bananza held at 20 fps). g_wall_clock is the same WallClock(false, 1) as that
     // clock was, so the factor has the same fixed-point form; read at patch time, after the boot's SetGuestCNTFRQ
     const auto& clock = Common::g_wall_clock;
     LogNceCounter();
-#else
-    static Common::WallClock clock(true, 1);
-#endif
     const auto factor = clock.GetGuestCNTFRQFactor();
     const auto raw_factor = std::bit_cast<std::array<u64, 2>>(factor);
 
     oaknut::Label factorlo;
     oaknut::Label factorhi;
 
-#if defined(_WIN32)
     if (dest_reg.index() == GuestX18Register) {
         // P3D: compute the guest counter in ordinary scratch registers, then commit it to the
         // virtual guest x18 slot. Physical x18 must remain the Windows TEB pointer throughout.
@@ -2054,7 +2109,6 @@ void Patcher::WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
         cg.LDP(X2, X3, SP, POST_INDEXED, 16);
         cg.LDP(X0, X1, SP, POST_INDEXED, 16);
     } else
-#endif
     {
         const auto use_x2_x3 = dest_reg.index() == 0 || dest_reg.index() == 1;
         oaknut::XReg scratch0 = use_x2_x3 ? X2 : X0;
@@ -2085,27 +2139,12 @@ void Patcher::WriteCntpctHandler(ModuleDestLabel module_dest, oaknut::XReg dest_
 // ms) was left taken, and the thread spun here forever (12388: its SVC trampoline, no other thread involved). The spinner now takes it over,
 // counts it and goes on; the usual exit path releases it. NZCV untouched (TBZ). DM_S39=0 at boot: the old unbounded spin
 std::atomic<u64> g_s39_nce_steals{0};
+std::atomic<u64> g_s39_last_pc{0};   // s39: the patch-area address of the last take-over
 static bool S39On() {
     static const bool on = [] {
         const char* e = std::getenv("DM_S39");
         const bool v = !(e != nullptr && *e != 0 && std::atoi(e) == 0);
-        // the take-overs are logged by the NCE break-rescue watch thread on Windows (windows_cross_thread_break.h WatchLoop); elsewhere by a thread of
-        // its own in diagnostic builds
-#if NXN1X_DIAGNOSTICS && !defined(_WIN32)
-        if (v) {
-            std::thread([] {
-                u64 seen = 0;
-                for (;;) {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                    const u64 n = g_s39_nce_steals.load(std::memory_order_relaxed);
-                    if (n != seen) {
-                        LOG_WARNING(Core_ARM, "s39: NCE LockContext took over a parameter lock left taken ({} so far): it had waited ~8M tries", n);
-                        seen = n;
-                    }
-                }
-            }).detach();
-        }
-#endif
+        // The cross-thread break watchdog reports takeovers counted by g_s39_nce_steals.
         if (!v) {
             LOG_WARNING(Core_ARM, "s39: off (DM_S39=0): NCE LockContext spins are unbounded");
         }
@@ -2128,11 +2167,7 @@ void Patcher::LockContext(oaknut::VectorCodeGenerator& cg) {
     // Reload lock pointer.
     cg.l(retry);
     cg.CLREX();
-#if defined(_WIN32)
     WriteWindowsCurrentNceParametersLookup(cg, X0);
-#else
-    cg.MRS(X0, oaknut::SystemReg::TPIDR_EL0);
-#endif
     cg.ADD(X0, X0, offsetof(NativeExecutionParameters, lock));
 
     static_assert(SpinLockLocked == 0);
@@ -2159,6 +2194,12 @@ void Patcher::LockContext(oaknut::VectorCodeGenerator& cg) {
         cg.LDR(X2, X3);
         cg.ADD(X2, X2, 1);
         cg.STR(X2, X3);
+        // s39 diagnostic (RE4 11-28, 16 take-overs while its movie waited 2 minutes): where in the patch area it happened
+        oaknut::Label here;
+        cg.l(here);
+        cg.ADR(X2, here);
+        cg.MOV(X3, reinterpret_cast<u64>(&g_s39_last_pc));
+        cg.STR(X2, X3);
         cg.l(done);
         cg.LDP(X2, X3, SP, POST_INDEXED, 16);
     }
@@ -2167,29 +2208,6 @@ void Patcher::LockContext(oaknut::VectorCodeGenerator& cg) {
     cg.LDP(X0, X1, SP, POST_INDEXED, 16);
 }
 
-void Patcher::UnlockContext(oaknut::VectorCodeGenerator& cg) {
-    // Save scratches.
-    cg.STP(X0, X1, SP, PRE_INDEXED, -16);
-
-    // Load lock pointer.
-#if defined(_WIN32)
-    WriteWindowsCurrentNceParametersLookup(cg, X0);
-#else
-    cg.MRS(X0, oaknut::SystemReg::TPIDR_EL0);
-#endif
-    cg.ADD(X0, X0, offsetof(NativeExecutionParameters, lock));
-
-    // Load SpinLockUnlocked.
-    cg.MOV(W1, SpinLockUnlocked);
-
-    // Store value with release ordering.
-    cg.STLR(W1, X0);
-
-    // Load scratches.
-    cg.LDP(X0, X1, SP, POST_INDEXED, 16);
-}
-
-#if defined(_WIN32)
 void Patcher::UnlockContextFromGuestContext(oaknut::VectorCodeGenerator& cg) {
     // The Windows post-SVC trampoline enters with its owning GuestContext in X17. Use the
     // NativeExecutionParameters pointer captured by that context's RunThread epoch rather than
@@ -2201,5 +2219,4 @@ void Patcher::UnlockContextFromGuestContext(oaknut::VectorCodeGenerator& cg) {
     cg.STLR(W1, X0);
     cg.LDP(X0, X1, SP, POST_INDEXED, 16);
 }
-#endif
 } // namespace Core::NCE

@@ -1,0 +1,962 @@
+종류	그룹 기준	확인 범위	저장소 경로	시작 행	끝 행	함수·조건·설정	확인 내용
+백업	소스 트리 백업	빌드 대조	host/dm/windows/gfx_vk_core.c.pre_fix1			gfx_vk_core.c.pre_fix1	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/core/nvn/nvn_layer.cpp.pre_fix1			nvn_layer.cpp.pre_fix1	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp.bak-before-casloop			spirv_emit_context.cpp.bak-before-casloop	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/gpu.cpp.bak-before-b108			gpu.cpp.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/nvn_bridge_device.cpp.pre_fix1			nvn_bridge_device.cpp.pre_fix1	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/renderer_vulkan.cpp.bak-before-b108			renderer_vulkan.cpp.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/vk_lsfg_arm64.cpp.bak-before-b108			vk_lsfg_arm64.cpp.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp.bak-before-xc3diag			vk_pipeline_cache.cpp.bak-before-xc3diag	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/vk_present_manager.cpp.bak-before-b108			vk_present_manager.cpp.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/renderer_vulkan/vk_present_manager.h.bak-before-b108			vk_present_manager.h.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/texture_cache/texture_cache.h.bak-before-b108			texture_cache.h.bak-before-b108	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/texture_cache/texture_cache.h.bak-before-feedback-trace			texture_cache.h.bak-before-feedback-trace	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/texture_cache/texture_cache.h.bak-feedback-trace-C716D98B			texture_cache.h.bak-feedback-trace-C716D98B	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/vulkan_common/vulkan_device.cpp.bak-before-b108-timeline			vulkan_device.cpp.bak-before-b108-timeline	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+백업	소스 트리 백업	빌드 대조	source/src/video_core/vulkan_common/vulkan_library.cpp.bak-before-b109			vulkan_library.cpp.bak-before-b109	Git 추적 파일. Windows Release 컴파일 명령과 소스 CMake 목록에 파일명 없음.
+플랫폼	Android 앱	빌드 대조	source/src/android/app/build.gradle.kts	15	15	"id(""com.android.application"")"	Android 앱, 리소스, Gradle 및 JNI를 포함해 이 디렉터리에 Git 추적 파일 555개.
+플랫폼	Android 앱	빌드 대조	source/src/CMakeLists.txt	298	298	add_subdirectory(android/app/src/main/jni)	JNI 대상은 ANDROID일 때 추가. 현재 Windows Release에서 이 앱 디렉터리의 번역 단위 0개.
+플랫폼	Android 공용 코드	빌드 대조	source/src/common/CMakeLists.txt	175	175	PUBLIC fs/fs_android.cpp	Android용 파일시스템과 애플릿을 추가하는 조건부 빌드 목록.
+플랫폼	Android 빌드	빌드 대조	source/CMakeLists.txt	257	257	option(YUZU_DOWNLOAD_ANDROID_VVL	Android Vulkan 검증 레이어 다운로드 옵션.
+플랫폼	Linux 배포	빌드 대조	source/CMakeLists.txt	747	747	"install(FILES ""dist/dev.eden_emu.eden.desktop"""	freedesktop 데스크톱 항목 설치.
+플랫폼	Linux 배포	빌드 대조	source/CMakeLists.txt	762	762	"install(FILES ""dist/72-eden-input.rules"""	Linux 입력 장치용 udev 규칙 설치.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1281	1281	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1301	1301	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1320	1320	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1338	1338	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1346	1346	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.cpp	1482	1482	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/loader/nso.cpp	113	113	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/loader/nso.cpp	741	741	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/loader/nso.cpp	779	779	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+NCE 모드	PreText	제어 흐름 대조	source/src/core/arm/nce/patcher.h	24	24	PreText	PatchText에서 128 MiB 초과는 Split 또는 재시도, 나머지는 PostData. 이 모드를 선택하는 다른 대입 없음.
+함수	source/src/qt_common/config/qt_config.cpp:85	자동 후보	source/src/qt_common/config/qt_config.cpp	85	137	QtConfig::ReadQtPlayerValues	
+함수	source/src/qt_common/config/qt_config.cpp:85	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	96	148	SdlConfig::ReadSdlPlayerValues	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:249	본문 대조	source/src/yuzu/configuration/configure_input_player.cpp	249	290	ConfigureInputPlayer::AnalogToText	같은 방향과 파라미터를 텍스트로 변환. 통합 시 각각 호출하는 ButtonToText 동작 확인 필요.
+함수	source/src/yuzu/configuration/configure_input_player.cpp:249	본문 대조	source/src/yuzu/configuration/configure_ringcon.cpp	460	501	ConfigureRingController::AnalogToText	같은 방향과 파라미터를 텍스트로 변환. 통합 시 각각 호출하는 ButtonToText 동작 확인 필요.
+함수	source/src/qt_common/config/qt_config.cpp:377	자동 후보	source/src/qt_common/config/qt_config.cpp	377	406	QtConfig::SaveQtPlayerValues	
+함수	source/src/qt_common/config/qt_config.cpp:377	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	208	237	SdlConfig::SaveSdlPlayerValues	
+함수	host/dm/nxn1x/nvnh_posix.c:62	자동 후보	host/dm/nxn1x/nvnh_posix.c	62	84	mmap	
+함수	host/dm/nxn1x/nvnh_posix.c:62	자동 후보	host/dm/windows/compat/posix_win.c	64	86	mmap	
+함수	source/src/core/file_sys/fssystem/fssystem_hierarchical_sha256_storage.cpp:12	자동 후보	source/src/core/file_sys/fssystem/fssystem_hierarchical_sha256_storage.cpp	12	54	HierarchicalSha256Storage::Initialize	
+함수	source/src/core/file_sys/fssystem/fssystem_hierarchical_sha256_storage.cpp:12	자동 후보	source/src/core/file_sys/fssystem/fssystem_hierarchical_sha3_storage.cpp	13	48	HierarchicalSha3Storage::Initialize	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:1426	자동 후보	source/src/video_core/renderer_opengl/gl_rasterizer.cpp	1426	1454	AccelerateDMA::DmaBufferImageCopy	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:1426	자동 후보	source/src/video_core/renderer_vulkan/vk_rasterizer.cpp	1695	1723	AccelerateDMA::DmaBufferImageCopy	
+함수	source/src/qt_common/config/qt_config.cpp:150	자동 후보	source/src/qt_common/config/qt_config.cpp	150	174	QtConfig::ReadDebugControlValues	
+함수	source/src/qt_common/config/qt_config.cpp:150	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	150	171	SdlConfig::ReadDebugControlValues	
+함수	host/dm/nxn1x/nvnh_posix.c:103	자동 후보	host/dm/nxn1x/nvnh_posix.c	103	119	munmap	
+함수	host/dm/nxn1x/nvnh_posix.c:103	자동 후보	host/dm/windows/compat/posix_win.c	105	121	munmap	
+함수	host/dm/nxn1x/nvnh_posix.c:48	자동 후보	host/dm/nxn1x/nvnh_posix.c	48	61	mmap_file	
+함수	host/dm/nxn1x/nvnh_posix.c:48	자동 후보	host/dm/windows/compat/posix_win.c	50	63	mmap_file	
+함수	source/src/audio_core/renderer/effect/delay.cpp:8	자동 후보	source/src/audio_core/renderer/effect/delay.cpp	8	38	DelayInfo::Update	
+함수	source/src/audio_core/renderer/effect/delay.cpp:8	자동 후보	source/src/audio_core/renderer/effect/delay.cpp	41	71	DelayInfo::Update	
+함수	source/src/audio_core/renderer/effect/delay.cpp:8	자동 후보	source/src/audio_core/renderer/effect/i3dl2.cpp	8	38	I3dl2ReverbInfo::Update	
+함수	source/src/audio_core/renderer/effect/delay.cpp:8	자동 후보	source/src/audio_core/renderer/effect/i3dl2.cpp	41	71	I3dl2ReverbInfo::Update	
+함수	source/src/audio_core/renderer/effect/delay.cpp:8	자동 후보	source/src/audio_core/renderer/effect/reverb.cpp	8	38	ReverbInfo::Update	
+함수	source/src/qt_common/config/qt_config.cpp:408	자동 후보	source/src/qt_common/config/qt_config.cpp	408	423	QtConfig::SaveDebugControlValues	
+함수	source/src/qt_common/config/qt_config.cpp:408	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	239	254	SdlConfig::SaveDebugControlValues	
+함수	host/dm/nxn1x/nvnh_posix.c:166	자동 후보	host/dm/nxn1x/nvnh_posix.c	166	178	dlsym	
+함수	host/dm/nxn1x/nvnh_posix.c:166	자동 후보	host/dm/windows/compat/posix_win.c	622	634	dlsym	
+함수	host/dm/nxn1x/nvnh_posix.c:191	자동 후보	host/dm/nxn1x/nvnh_posix.c	191	198	getrusage	
+함수	host/dm/nxn1x/nvnh_posix.c:191	자동 후보	host/dm/windows/compat/posix_win.c	647	654	getrusage	
+함수	source/src/hid_core/hid_core.cpp:38	자동 후보	source/src/hid_core/hid_core.cpp	38	65	HIDCore::GetEmulatedController	
+함수	source/src/hid_core/hid_core.cpp:38	자동 후보	source/src/hid_core/hid_core.cpp	67	94	HIDCore::GetEmulatedController	
+함수	source/src/audio_core/renderer/effect/light_limiter.cpp:8	자동 후보	source/src/audio_core/renderer/effect/light_limiter.cpp	8	26	LightLimiterInfo::Update	
+함수	source/src/audio_core/renderer/effect/light_limiter.cpp:8	자동 후보	source/src/audio_core/renderer/effect/light_limiter.cpp	29	47	LightLimiterInfo::Update	
+함수	source/src/core/hle/service/set/settings_server.cpp:187	자동 후보	source/src/core/hle/service/set/settings_server.cpp	187	207	ISettingsServer::GetKeyCodeMap	
+함수	source/src/core/hle/service/set/settings_server.cpp:187	자동 후보	source/src/core/hle/service/set/settings_server.cpp	217	237	ISettingsServer::GetKeyCodeMap2	
+함수	source/src/shader_recompiler/backend/glsl/var_alloc.cpp:238	자동 후보	source/src/shader_recompiler/backend/glsl/var_alloc.cpp	238	271	VarAlloc::GetUseTracker	
+함수	source/src/shader_recompiler/backend/glsl/var_alloc.cpp:238	자동 후보	source/src/shader_recompiler/backend/glsl/var_alloc.cpp	273	306	VarAlloc::GetUseTracker	
+함수	source/src/core/hle/service/acc/acc.cpp:1189	자동 후보	source/src/core/hle/service/acc/acc.cpp	1189	1210	Module::Interface::TrySelectUserWithoutInteractionDeprecated	
+함수	source/src/core/hle/service/acc/acc.cpp:1189	자동 후보	source/src/core/hle/service/acc/acc.cpp	1212	1233	Module::Interface::TrySelectUserWithoutInteraction	
+함수	host/dm/nxn1x/nvnh_posix.c:86	자동 후보	host/dm/nxn1x/nvnh_posix.c	86	97	each_region	
+함수	host/dm/nxn1x/nvnh_posix.c:86	자동 후보	host/dm/windows/compat/posix_win.c	88	99	each_region	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:175	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	175	191	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:175	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	194	210	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:175	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	213	229	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:175	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	232	248	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:251	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	251	267	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:251	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	270	286	CommandProcessingTimeEstimatorVersion2::Estimate	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:148	자동 후보	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp	148	159	Invoke	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:148	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl.cpp	61	72	Invoke	
+함수	host/dm/nxn1x/nvnh_posix.c:200	자동 후보	host/dm/nxn1x/nvnh_posix.c	200	205	setpriority	
+함수	host/dm/nxn1x/nvnh_posix.c:200	자동 후보	host/dm/windows/compat/posix_win.c	672	677	setpriority	
+함수	source/src/video_core/renderer_vulkan/blit_image.cpp:456	본문 대조	source/src/video_core/renderer_vulkan/blit_image.cpp	456	479	TransitionImageLayout	두 Vulkan 경로가 같은 색상 이미지 배리어와 파이프라인 단계를 설정.
+함수	source/src/video_core/renderer_vulkan/blit_image.cpp:456	본문 대조	source/src/video_core/renderer_vulkan/present/util.cpp	51	74	TransitionImageLayout	두 Vulkan 경로가 같은 색상 이미지 배리어와 파이프라인 단계를 설정.
+함수	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp:290	자동 후보	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp	290	305	MakeAndUpdateIndices	
+함수	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp:290	자동 후보	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp	330	345	MakeAndUpdateIndices	
+함수	host/dm/nxn1x/nvnh_posix.c:135	자동 후보	host/dm/nxn1x/nvnh_posix.c	135	145	sysconf	
+함수	host/dm/nxn1x/nvnh_posix.c:135	자동 후보	host/dm/windows/compat/posix_win.c	425	435	sysconf	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:610	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	610	629	IHidSystemServer::EnableAppletToGetSixAxisSensor	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:610	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	652	671	IHidSystemServer::EnableAppletToGetTouchScreen	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:498	자동 후보	source/src/video_core/renderer_opengl/gl_rasterizer.cpp	498	513	RasterizerOpenGL::MustFlushRegion	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:498	자동 후보	source/src/video_core/renderer_vulkan/vk_rasterizer.cpp	1253	1268	RasterizerVulkan::MustFlushRegion	
+함수	source/src/audio_core/in/audio_in_system.cpp:129	자동 후보	source/src/audio_core/in/audio_in_system.cpp	129	148	System::AppendBuffer	
+함수	source/src/audio_core/in/audio_in_system.cpp:129	자동 후보	source/src/audio_core/out/audio_out_system.cpp	131	150	System::AppendBuffer	
+함수	host/dm/nxn1x/nvnh_posix.c:181	자동 후보	host/dm/nxn1x/nvnh_posix.c	181	187	dladdr	
+함수	host/dm/nxn1x/nvnh_posix.c:181	자동 후보	host/dm/windows/compat/posix_win.c	637	643	dladdr	
+함수	source/src/audio_core/renderer/effect/biquad_filter.cpp:11	자동 후보	source/src/audio_core/renderer/effect/biquad_filter.cpp	11	22	BiquadFilterInfo::Update	
+함수	source/src/audio_core/renderer/effect/biquad_filter.cpp:11	자동 후보	source/src/audio_core/renderer/effect/buffer_mixer.cpp	8	19	BufferMixerInfo::Update	
+함수	source/src/audio_core/renderer/effect/biquad_filter.cpp:11	자동 후보	source/src/audio_core/renderer/effect/compressor.cpp	11	22	CompressorInfo::Update	
+함수	source/src/audio_core/renderer/effect/biquad_filter.cpp:25	자동 후보	source/src/audio_core/renderer/effect/biquad_filter.cpp	25	36	BiquadFilterInfo::Update	
+함수	source/src/audio_core/renderer/effect/biquad_filter.cpp:25	자동 후보	source/src/audio_core/renderer/effect/buffer_mixer.cpp	22	33	BufferMixerInfo::Update	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp:200	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp	200	211	Store32	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp:200	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_load_swizzled.cpp	179	190	Store32	
+함수	source/src/core/file_sys/registered_cache.cpp:1304	자동 후보	source/src/core/file_sys/registered_cache.cpp	1304	1318	ManualContentProvider::ListUpdateVersions	
+함수	source/src/core/file_sys/registered_cache.cpp:1304	자동 후보	source/src/core/file_sys/registered_cache.cpp	1473	1487	ExternalContentProvider::ListUpdateVersions	
+함수	source/src/hid_core/resources/npad/npad.cpp:1158	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1158	1170	NPad::GetControllerFromNpadIdType	
+함수	source/src/hid_core/resources/npad/npad.cpp:1158	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1173	1185	NPad::GetControllerFromNpadIdType	
+함수	host/dm/nxn1x/nvnh_posix.c:120	자동 후보	host/dm/nxn1x/nvnh_posix.c	120	125	protect_piece	
+함수	host/dm/nxn1x/nvnh_posix.c:120	자동 후보	host/dm/windows/compat/posix_win.c	122	127	protect_piece	
+함수	source/src/common/android/multiplayer/multiplayer.cpp:432	자동 후보	source/src/common/android/multiplayer/multiplayer.cpp	432	445	AndroidMultiplayer::CreateVerifyBackend	
+함수	source/src/common/android/multiplayer/multiplayer.cpp:432	자동 후보	source/src/yuzu/multiplayer/host_room.cpp	99	112	HostRoomWindow::CreateVerifyBackend	
+함수	source/src/video_core/texture_cache/texture_cache_base.h:279	자동 후보	source/src/video_core/texture_cache/texture_cache_base.h	279	291	ForEachCPUPage	
+함수	source/src/video_core/texture_cache/texture_cache_base.h:279	자동 후보	source/src/video_core/texture_cache/texture_cache_base.h	294	306	ForEachGPUPage	
+함수	source/src/yuzu/game/carousel.cpp:39	자동 후보	source/src/yuzu/game/carousel.cpp	39	53	GameCarousel::ApplyFilter	
+함수	source/src/yuzu/game/carousel.cpp:39	자동 후보	source/src/yuzu/game/game_grid.cpp	41	55	GameGrid::ApplyFilter	
+함수	source/src/yuzu/applets/qt_profile_select.cpp:41	자동 후보	source/src/yuzu/applets/qt_profile_select.cpp	41	51	GetIcon	
+함수	source/src/yuzu/applets/qt_profile_select.cpp:41	자동 후보	source/src/yuzu/configuration/configure_profile_manager.cpp	64	74	GetIcon	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:164	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	164	178	SetAnalogParam	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:164	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	103	117	SetAnalogParam	
+함수	source/src/audio_core/in/audio_in_system.cpp:115	자동 후보	source/src/audio_core/in/audio_in_system.cpp	115	127	System::Stop	
+함수	source/src/audio_core/in/audio_in_system.cpp:115	자동 후보	source/src/audio_core/out/audio_out_system.cpp	117	129	System::Stop	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_button_handler.cpp:78	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_button_handler.cpp	78	85	NpadAbstractButtonHandler::UpdateAllButtonLifo	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_button_handler.cpp:78	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_button_handler.cpp	87	94	NpadAbstractButtonHandler::UpdateCoreBatteryState	
+함수	source/src/audio_core/renderer/command/effect/i3dl2_reverb.cpp:200	자동 후보	source/src/audio_core/renderer/command/effect/i3dl2_reverb.cpp	200	206	ApplyI3dl2ReverbEffectBypass	
+함수	source/src/audio_core/renderer/command/effect/i3dl2_reverb.cpp:200	자동 후보	source/src/audio_core/renderer/command/effect/reverb.cpp	246	252	ApplyReverbEffectBypass	
+함수	source/src/video_core/nvn/nvn_pipeline_key.cpp:237	자동 후보	source/src/video_core/nvn/nvn_pipeline_key.cpp	237	247	RefreshXfbState	
+함수	source/src/video_core/nvn/nvn_pipeline_key.cpp:237	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	161	171	SetXfbState	
+함수	source/src/video_core/nvn/nvn_pipeline_key.cpp:237	자동 후보	source/src/video_core/renderer_vulkan/fixed_pipeline_state.cpp	91	101	RefreshXfbState	
+함수	host/dm/nxn1x/nvnh_posix.c:150	자동 후보	host/dm/nxn1x/nvnh_posix.c	150	154	setenv	
+함수	host/dm/nxn1x/nvnh_posix.c:150	자동 후보	host/dm/windows/compat/posix_win.c	557	561	setenv	
+함수	source/src/qt_common/config/qt_config.cpp:139	자동 후보	source/src/qt_common/config/qt_config.cpp	139	148	QtConfig::ReadHidbusValues	
+함수	source/src/qt_common/config/qt_config.cpp:139	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	173	182	SdlConfig::ReadHidbusValues	
+함수	host/dm/nxn1x/nvnh_posix.c:126	자동 후보	host/dm/nxn1x/nvnh_posix.c	126	132	mprotect	
+함수	host/dm/nxn1x/nvnh_posix.c:126	자동 후보	host/dm/windows/compat/posix_win.c	128	134	mprotect	
+함수	source/src/input_common/drivers/joycon.cpp:804	자동 후보	source/src/input_common/drivers/joycon.cpp	804	816	Joycons::GetUIName	
+함수	source/src/input_common/drivers/joycon.cpp:804	자동 후보	source/src/input_common/drivers/udp_client.cpp	550	562	UDPClient::GetUIName	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:42	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	42	55	GetKeyName	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:42	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	32	45	GetKeyName	
+함수	host/dm/gfx/nvn/nvn_mtl.m:3025	자동 후보	host/dm/gfx/nvn/nvn_mtl.m	3025	3030	mem_any	
+함수	host/dm/gfx/nvn/nvn_mtl.m:3025	자동 후보	host/dm/windows/gfx_vk_tex.c	2562	2567	mem_any	
+함수	source/src/audio_core/renderer/effect/effect_info_base.h:255	자동 후보	source/src/audio_core/renderer/effect/effect_info_base.h	255	267	StoreStatus	
+함수	source/src/audio_core/renderer/effect/effect_info_base.h:255	자동 후보	source/src/audio_core/renderer/effect/effect_info_base.h	275	287	StoreStatus	
+함수	source/src/core/hle/service/hid/irs.h:138	자동 후보	source/src/core/hle/service/hid/irs.h	138	145	GetProcessor	
+함수	source/src/core/hle/service/hid/irs.h:138	자동 후보	source/src/core/hle/service/hid/irs.h	148	155	GetProcessor	
+함수	source/src/yuzu/applets/qt_controller.cpp:670	자동 후보	source/src/yuzu/applets/qt_controller.cpp	670	682	QtControllerSelectorDialog::UpdateDockedState	
+함수	source/src/yuzu/applets/qt_controller.cpp:670	자동 후보	source/src/yuzu/configuration/configure_input.cpp	287	299	ConfigureInput::UpdateDockedState	
+함수	source/src/core/hle/service/friend/friend.cpp:215	자동 후보	source/src/core/hle/service/friend/friend.cpp	215	224	CheckFriendListAvailability	
+함수	source/src/core/hle/service/friend/friend.cpp:215	자동 후보	source/src/core/hle/service/friend/friend.cpp	235	244	CheckBlockedUserListAvailability	
+함수	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:411	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	411	426	ShaderCache::BuiltPipeline	
+함수	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:411	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	1140	1155	PipelineCache::BuiltPipeline	
+함수	host/dm/nxn1x/nvnh_posix.c:159	자동 후보	host/dm/nxn1x/nvnh_posix.c	159	165	dlopen	
+함수	host/dm/nxn1x/nvnh_posix.c:159	자동 후보	host/dm/windows/compat/posix_win.c	615	621	dlopen	
+함수	source/src/audio_core/sink/cubeb_sink.cpp:301	자동 후보	source/src/audio_core/sink/cubeb_sink.cpp	301	309	CubebSink::CloseStream	
+함수	source/src/audio_core/sink/cubeb_sink.cpp:301	자동 후보	source/src/audio_core/sink/sdl3_sink.cpp	265	273	SDLSink::CloseStream	
+함수	source/src/hid_core/resources/vibration/n64_vibration_device.cpp:95	자동 후보	source/src/hid_core/resources/vibration/n64_vibration_device.cpp	95	109	NpadN64VibrationDevice::SendVibrationNotificationPattern	
+함수	source/src/hid_core/resources/vibration/n64_vibration_device.cpp:95	자동 후보	source/src/hid_core/resources/vibration/vibration_device.cpp	110	126	NpadVibrationDevice::SendVibrationNotificationPattern	
+함수	source/src/video_core/renderer_opengl/gl_compute_pipeline.cpp:278	자동 후보	source/src/video_core/renderer_opengl/gl_compute_pipeline.cpp	278	285	ComputePipeline::WaitForBuild	
+함수	source/src/video_core/renderer_opengl/gl_compute_pipeline.cpp:278	자동 후보	source/src/video_core/renderer_opengl/gl_graphics_pipeline.cpp	643	650	GraphicsPipeline::WaitForBuild	
+함수	source/src/frontend_common/config.cpp:902	자동 후보	source/src/frontend_common/config.cpp	902	908	Config::WriteBooleanSetting	
+함수	source/src/frontend_common/config.cpp:902	자동 후보	source/src/frontend_common/config.cpp	912	918	Config::WriteDoubleSetting	
+함수	source/src/frontend_common/config.cpp:902	자동 후보	source/src/frontend_common/config.h	179	185	WriteIntegerSetting	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:44	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	44	50	EmitConvertS16F16	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:44	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	52	58	EmitConvertS16F32	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:44	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	60	66	EmitConvertS16F64	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:96	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	96	102	EmitConvertU16F16	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:96	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	104	110	EmitConvertU16F32	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:96	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	112	118	EmitConvertU16F64	
+함수	host/dm/nxn1x/nvnh_posix.c:30	자동 후보	host/dm/nxn1x/nvnh_posix.c	30	39	win_prot	
+함수	host/dm/nxn1x/nvnh_posix.c:30	자동 후보	host/dm/windows/compat/posix_win.c	32	41	win_prot	
+함수	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp:100	자동 후보	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp	100	117	OpusDecodeObject::Shutdown	
+함수	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp:100	자동 후보	source/src/audio_core/adsp/apps/opus/opus_multistream_decode_object.cpp	113	130	OpusMultiStreamDecodeObject::Shutdown	
+함수	host/dm/host/hle_codec_video.c:461	자동 후보	host/dm/host/hle_codec_video.c	461	463	HLE_FORCE	
+함수	host/dm/host/hle_codec_video.c:461	자동 후보	host/dm/host/hle_codec_video.c	481	483	HLE_FORCE	
+함수	source/src/qt_common/config/qt_config.cpp:425	자동 후보	source/src/qt_common/config/qt_config.cpp	425	430	QtConfig::SaveHidbusValues	
+함수	source/src/qt_common/config/qt_config.cpp:425	자동 후보	source/src/yuzu_cmd/sdl_config.cpp	256	261	SdlConfig::SaveHidbusValues	
+함수	source/src/core/device_memory_manager.inc:341	자동 후보	source/src/core/device_memory_manager.inc	341	348	GetSpan	
+함수	source/src/core/device_memory_manager.inc:341	자동 후보	source/src/core/device_memory_manager.inc	351	358	GetSpan	
+함수	source/src/input_common/input_poller.cpp:57	자동 후보	source/src/input_common/input_poller.cpp	57	67	OnChange	
+함수	source/src/input_common/input_poller.cpp:57	자동 후보	source/src/input_common/input_poller.cpp	120	130	OnChange	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp:253	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp	253	260	TranslatorVisitor::TEXS	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp:253	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gather_swizzled.cpp	121	128	TranslatorVisitor::TLD4S	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch_swizzled.cpp:253	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_load_swizzled.cpp	232	239	TranslatorVisitor::TLDS	
+함수	source/src/core/hle/service/audio/audio_in.cpp:105	자동 후보	source/src/core/hle/service/audio/audio_in.cpp	105	115	IAudioIn::GetReleasedAudioInBuffersAuto	
+함수	source/src/core/hle/service/audio/audio_in.cpp:105	자동 후보	source/src/core/hle/service/audio/audio_out.cpp	99	109	IAudioOut::GetReleasedAudioOutBuffersAuto	
+함수	source/src/core/hle/service/hid/irs.cpp:80	자동 후보	source/src/core/hle/service/hid/irs.cpp	80	91	IRS::StopImageProcessor	
+함수	source/src/core/hle/service/hid/irs.cpp:80	자동 후보	source/src/core/hle/service/hid/irs.cpp	328	340	IRS::StopImageProcessorAsync	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:1542	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	1542	1550	ConfigureInputPlayer::mousePressEvent	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:1542	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	374	382	ConfigureRingController::mousePressEvent	
+함수	host/dm/host/hle_offline.c:128	자동 후보	host/dm/host/hle_offline.c	128	130	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:128	자동 후보	host/dm/host/hle_offline.c	132	134	HLE_FORCE	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:11	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	11	17	ExtractU16	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp:11	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_convert.cpp	276	282	EmitConvertU16U32	
+함수	source/src/yuzu/bootmanager.cpp:566	자동 후보	source/src/yuzu/bootmanager.cpp	566	571	GRenderWindow::wheelEvent	
+함수	source/src/yuzu/bootmanager.cpp:566	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	1552	1557	ConfigureInputPlayer::wheelEvent	
+함수	source/src/yuzu/game/carousel.cpp:100	자동 후보	source/src/yuzu/game/carousel.cpp	100	107	GameCarousel::indexAt	
+함수	source/src/yuzu/game/carousel.cpp:100	자동 후보	source/src/yuzu/game/game_grid.cpp	104	111	GameGrid::indexAt	
+함수	host/dm/windows/gfx_null_win.c:21	자동 후보	host/dm/windows/gfx_null_win.c	21	21	gpu_ticks	
+함수	host/dm/windows/gfx_null_win.c:21	자동 후보	host/dm/windows/gfx_vk_core.c	5464	5464	gpu_ticks	
+함수	source/src/hid_core/resources/npad/npad_resource.cpp:573	자동 후보	source/src/hid_core/resources/npad/npad_resource.cpp	573	584	NPadResource::SetNpadAnalogStickUseCenterClamp	
+함수	source/src/hid_core/resources/npad/npad_resource.cpp:573	자동 후보	source/src/hid_core/resources/npad/npad_resource.cpp	688	699	NPadResource::SetNpadSystemExtStateEnabled	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:195	자동 후보	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp	195	204	Precolor	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:195	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl.cpp	108	117	Precolor	
+함수	source/src/core/memory.cpp:443	자동 후보	source/src/core/memory.cpp	443	450	StoreDataCache	
+함수	source/src/core/memory.cpp:443	자동 후보	source/src/core/memory.cpp	452	459	FlushDataCache	
+함수	source/src/hid_core/resources/applet_resource.cpp:190	자동 후보	source/src/hid_core/resources/applet_resource.cpp	190	198	AppletResource::GetIndexFromAruid	
+함수	source/src/hid_core/resources/applet_resource.cpp:190	자동 후보	source/src/hid_core/resources/npad/npad_resource.cpp	190	198	NPadResource::GetIndexFromAruid	
+함수	host/dm/nxn1x/nvnh_posix.c:190	자동 후보	host/dm/nxn1x/nvnh_posix.c	190	190	tv_of	
+함수	host/dm/nxn1x/nvnh_posix.c:190	자동 후보	host/dm/windows/compat/posix_win.c	646	646	tv_of	
+함수	source/src/audio_core/in/audio_in_system.cpp:171	자동 후보	source/src/audio_core/in/audio_in_system.cpp	171	183	System::FlushAudioInBuffers	
+함수	source/src/audio_core/in/audio_in_system.cpp:171	자동 후보	source/src/audio_core/out/audio_out_system.cpp	172	184	System::FlushAudioOutBuffers	
+함수	source/src/core/hle/service/caps/caps_ss.cpp:39	자동 후보	source/src/core/hle/service/caps/caps_ss.cpp	39	47	IScreenShotService::SaveScreenShotEx0	
+함수	source/src/core/hle/service/caps/caps_ss.cpp:39	자동 후보	source/src/core/hle/service/caps/caps_su.cpp	46	54	IScreenShotApplicationService::SaveScreenShotEx0	
+함수	source/src/yuzu/applets/qt_profile_select.cpp:34	자동 후보	source/src/yuzu/applets/qt_profile_select.cpp	34	39	GetImagePath	
+함수	source/src/yuzu/applets/qt_profile_select.cpp:34	자동 후보	source/src/yuzu/configuration/configure_profile_manager.cpp	39	44	GetImagePath	
+함수	source/src/yuzu/applets/qt_profile_select.cpp:34	자동 후보	source/src/yuzu/configuration/system/new_user_dialog.cpp	36	41	NewUserDialog::GetImagePath	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:1559	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	1559	1567	ConfigureInputPlayer::keyPressEvent	
+함수	source/src/yuzu/configuration/configure_input_player.cpp:1559	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	384	392	ConfigureRingController::keyPressEvent	
+함수	source/src/audio_core/renderer/effect/compressor.cpp:24	자동 후보	source/src/audio_core/renderer/effect/compressor.cpp	24	33	CompressorInfo::UpdateForCommandGeneration	
+함수	source/src/audio_core/renderer/effect/compressor.cpp:24	자동 후보	source/src/audio_core/renderer/effect/delay.cpp	73	82	DelayInfo::UpdateForCommandGeneration	
+함수	source/src/audio_core/renderer/effect/compressor.cpp:24	자동 후보	source/src/audio_core/renderer/effect/i3dl2.cpp	73	82	I3dl2ReverbInfo::UpdateForCommandGeneration	
+함수	source/src/audio_core/renderer/effect/compressor.cpp:24	자동 후보	source/src/audio_core/renderer/effect/reverb.cpp	73	82	ReverbInfo::UpdateForCommandGeneration	
+함수	source/src/core/hle/kernel/k_memory_block.h:316	자동 후보	source/src/core/hle/kernel/k_memory_block.h	316	324	Compare	
+함수	source/src/core/hle/kernel/k_memory_block.h:316	자동 후보	source/src/core/hle/kernel/k_memory_region.h	39	47	Compare	
+함수	source/src/core/hle/service/bcat/news/news_data_service.cpp:79	자동 후보	source/src/core/hle/service/bcat/news/news_data_service.cpp	79	90	INewsDataService::OpenWithNewsRecordV1	
+함수	source/src/core/hle/service/bcat/news/news_data_service.cpp:79	자동 후보	source/src/core/hle/service/bcat/news/news_data_service.cpp	92	103	INewsDataService::OpenWithNewsRecord	
+함수	source/src/yuzu/applets/qt_software_keyboard.cpp:1250	자동 후보	source/src/yuzu/applets/qt_software_keyboard.cpp	1250	1258	QtSoftwareKeyboardDialog::HandleButtonPressedOnce	
+함수	source/src/yuzu/applets/qt_software_keyboard.cpp:1250	자동 후보	source/src/yuzu/util/overlay_dialog.cpp	196	204	OverlayDialog::HandleButtonPressedOnce	
+함수	source/src/hid_core/resources/six_axis/six_axis.cpp:410	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	410	417	SixAxis::GetControllerFromNpadIdType	
+함수	source/src/hid_core/resources/six_axis/six_axis.cpp:410	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	420	427	SixAxis::GetControllerFromNpadIdType	
+함수	source/src/core/debugger/gdbstub_arch.cpp:255	자동 후보	source/src/core/debugger/gdbstub_arch.cpp	255	259	GDBStubA64::ThreadStatus	
+함수	source/src/core/debugger/gdbstub_arch.cpp:255	자동 후보	source/src/core/debugger/gdbstub_arch.cpp	464	468	GDBStubA32::ThreadStatus	
+함수	source/src/core/hle/service/sockets/bsd.cpp:98	자동 후보	source/src/core/hle/service/sockets/bsd.cpp	98	103	BSD::ConnectWork::Response	
+함수	source/src/core/hle/service/sockets/bsd.cpp:98	자동 후보	source/src/core/hle/service/sockets/bsd.cpp	1251	1257	BSD::BuildErrnoResponse	
+함수	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp:152	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp	152	156	EmitWriteStorageU8	
+함수	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp:152	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp	159	163	EmitWriteStorageS8	
+함수	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp:166	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp	166	170	EmitWriteStorageU16	
+함수	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp:166	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_memory.cpp	173	177	EmitWriteStorageS16	
+함수	source/src/video_core/memory_manager.cpp:889	자동 후보	source/src/video_core/memory_manager.cpp	889	898	MemoryManager::GetSpan	
+함수	source/src/video_core/memory_manager.cpp:889	자동 후보	source/src/video_core/memory_manager.cpp	900	909	MemoryManager::GetSpan	
+함수	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:64	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	64	73	MaxwellToOutputTopology	
+함수	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:64	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	169	178	MaxwellToOutputTopology	
+함수	source/src/audio_core/audio_in_manager.cpp:59	자동 후보	source/src/audio_core/audio_in_manager.cpp	59	72	Manager::Start	
+함수	source/src/audio_core/audio_in_manager.cpp:59	자동 후보	source/src/audio_core/audio_out_manager.cpp	58	71	Manager::Start	
+함수	source/src/core/hle/kernel/k_auto_object.h:123	자동 후보	source/src/core/hle/kernel/k_auto_object.h	123	129	DynamicCast	
+함수	source/src/core/hle/kernel/k_auto_object.h:123	자동 후보	source/src/core/hle/kernel/k_auto_object.h	132	138	DynamicCast	
+함수	source/src/core/hle/kernel/message_buffer.h:501	자동 후보	source/src/core/hle/kernel/message_buffer.h	501	504	Set	
+함수	source/src/core/hle/kernel/message_buffer.h:501	자동 후보	source/src/core/hle/kernel/message_buffer.h	506	509	Set	
+함수	source/src/core/hle/kernel/message_buffer.h:501	자동 후보	source/src/core/hle/kernel/message_buffer.h	511	514	Set	
+함수	source/src/core/hle/service/apm/apm_interface.cpp:81	자동 후보	source/src/core/hle/service/apm/apm_interface.cpp	81	87	APM::OpenSession	
+함수	source/src/core/hle/service/apm/apm_interface.cpp:81	자동 후보	source/src/core/hle/service/apm/apm_interface.cpp	124	130	APM_Sys::GetPerformanceEvent	
+함수	source/src/core/hle/service/audio/hardware_opus_decoder.cpp:102	자동 후보	source/src/core/hle/service/audio/hardware_opus_decoder.cpp	102	108	IHardwareOpusDecoder::DecodeInterleavedWithPerfAndResetOld	
+함수	source/src/core/hle/service/audio/hardware_opus_decoder.cpp:102	자동 후보	source/src/core/hle/service/audio/hardware_opus_decoder.cpp	125	131	IHardwareOpusDecoder::DecodeInterleaved	
+함수	source/src/core/hle/service/audio/hardware_opus_decoder.cpp:113	자동 후보	source/src/core/hle/service/audio/hardware_opus_decoder.cpp	113	119	IHardwareOpusDecoder::DecodeInterleavedForMultiStreamWithPerfAndResetOld	
+함수	source/src/core/hle/service/audio/hardware_opus_decoder.cpp:113	자동 후보	source/src/core/hle/service/audio/hardware_opus_decoder.cpp	137	143	IHardwareOpusDecoder::DecodeInterleavedForMultiStream	
+함수	source/src/common/cgt_trace.h:267	자동 후보	source/src/common/cgt_trace.h	267	273	HandleBits	
+함수	source/src/common/cgt_trace.h:267	자동 후보	source/src/common/cgt_trace.h	1349	1355	HandleBits	
+함수	source/src/common/cgt_trace.h:267	자동 후보	source/src/video_core/engines/bind_pop.h	213	219	Bits	
+함수	source/src/hid_core/frontend/emulated_console.cpp:321	자동 후보	source/src/hid_core/frontend/emulated_console.cpp	321	326	EmulatedConsole::DeleteCallback	
+함수	source/src/hid_core/frontend/emulated_console.cpp:321	자동 후보	source/src/hid_core/frontend/emulated_devices.cpp	479	484	EmulatedDevices::DeleteCallback	
+함수	source/src/input_common/input_poller.cpp:47	자동 후보	source/src/input_common/input_poller.cpp	47	55	ForceUpdate	
+함수	source/src/input_common/input_poller.cpp:47	자동 후보	source/src/input_common/input_poller.cpp	110	118	ForceUpdate	
+함수	source/src/core/hle/service/nifm/nifm.cpp:1158	자동 후보	source/src/core/hle/service/nifm/nifm.cpp	1158	1164	CreateGeneralServiceOld	
+함수	source/src/core/hle/service/nifm/nifm.cpp:1158	자동 후보	source/src/core/hle/service/nifm/nifm.cpp	1166	1172	CreateGeneralService	
+함수	source/src/hid_core/hidbus/starlink.cpp:23	자동 후보	source/src/hid_core/hidbus/starlink.cpp	23	35	Starlink::OnUpdate	
+함수	source/src/hid_core/hidbus/starlink.cpp:23	자동 후보	source/src/hid_core/hidbus/stubbed.cpp	23	35	HidbusStubbed::OnUpdate	
+함수	host/dm/nxn1x/nvnh_posix.c:180	자동 후보	host/dm/nxn1x/nvnh_posix.c	180	180	dlerror	
+함수	host/dm/nxn1x/nvnh_posix.c:180	자동 후보	host/dm/windows/compat/posix_win.c	636	636	dlerror	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:960	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	960	968	IHidSystemServer::IsUsingCustomButtonConfig	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:960	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	970	978	IHidSystemServer::IsAnyCustomButtonConfigEnabled	
+함수	source/src/core/s49_probe.h:27	자동 후보	source/src/core/s49_probe.h	27	29	Now	
+함수	source/src/core/s49_probe.h:27	자동 후보	source/src/video_core/vulkan_common/nvn_memory_coordinator.cpp	17	20	Now	
+함수	source/src/video_core/textures/astc.cpp:48	자동 후보	source/src/video_core/textures/astc.cpp	48	54	ReadBits	
+함수	source/src/video_core/textures/astc.cpp:48	자동 후보	source/src/video_core/textures/astc.cpp	57	63	ReadBits	
+함수	host/dm/gfx/nvn/nvn_obj.h:191	자동 후보	host/dm/gfx/nvn/nvn_obj.h	191	191	draw_rec	
+함수	host/dm/gfx/nvn/nvn_obj.h:191	자동 후보	host/dm/gfx/nvn/nvn_obj.h	192	192	draw_idx_rec	
+함수	host/dm/host/hle_fpslock.c:56	자동 후보	host/dm/host/hle_fpslock.c	56	56	rd	
+함수	host/dm/host/hle_fpslock.c:56	자동 후보	host/dm/host/hle_uecvar.c	8	8	rd	
+함수	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp:67	자동 후보	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp	67	71	OpusDecodeObject::GetDecoder	
+함수	source/src/audio_core/adsp/apps/opus/opus_decode_object.cpp:67	자동 후보	source/src/audio_core/adsp/apps/opus/opus_multistream_decode_object.cpp	76	80	OpusMultiStreamDecodeObject::GetDecoder	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp:50	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp	50	54	AtomicArgs	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp:50	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv_image_atomic.cpp	19	23	AtomicArgs	
+함수	source/src/audio_core/in/audio_in_system.cpp:158	자동 후보	source/src/audio_core/in/audio_in_system.cpp	158	165	System::ReleaseBuffers	
+함수	source/src/audio_core/in/audio_in_system.cpp:158	자동 후보	source/src/audio_core/out/audio_out_system.cpp	160	166	System::ReleaseBuffers	
+함수	source/src/core/tools/freezer.cpp:154	자동 후보	source/src/core/tools/freezer.cpp	154	157	Freezer::FindEntry	
+함수	source/src/core/tools/freezer.cpp:154	자동 후보	source/src/core/tools/freezer.cpp	159	162	Freezer::FindEntry	
+함수	source/src/core/memory.cpp:356	자동 후보	source/src/core/memory.cpp	356	358	GetSpan	
+함수	source/src/core/memory.cpp:356	자동 후보	source/src/core/memory.cpp	359	361	GetSpan	
+함수	host/dm/host/front_mac.m:196	자동 후보	host/dm/host/front_mac.m	196	196	npad_name	
+함수	host/dm/host/front_mac.m:196	자동 후보	host/dm/ios/Sources/DmGamepad.m	583	583	npad_name	
+함수	host/dm/nxn1x/nvnh_posix.c:40	자동 후보	host/dm/nxn1x/nvnh_posix.c	40	44	set_errno_win	
+함수	host/dm/nxn1x/nvnh_posix.c:40	자동 후보	host/dm/windows/compat/posix_win.c	42	46	set_errno_win	
+함수	source/src/core/hle/ipc.h:115	자동 후보	source/src/core/hle/ipc.h	115	120	Address	
+함수	source/src/core/hle/ipc.h:115	자동 후보	source/src/core/hle/ipc.h	139	144	Address	
+함수	source/src/core/hle/service/acc/acc.cpp:892	자동 후보	source/src/core/hle/service/acc/acc.cpp	892	897	Module::Interface::ListAllUsers	
+함수	source/src/core/hle/service/acc/acc.cpp:892	자동 후보	source/src/core/hle/service/acc/acc.cpp	1102	1111	Module::Interface::ListQualifiedUsers	
+함수	host/dm/host/hle_offline.c:76	자동 후보	host/dm/host/hle_offline.c	76	76	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:76	자동 후보	host/dm/host/hle_offline.c	77	77	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:76	자동 후보	host/dm/host/hle_offline.c	78	78	HLE_FORCE	
+함수	host/dm/windows/compat/include/darwin_compat.h:43	자동 후보	host/dm/windows/compat/include/darwin_compat.h	43	43	clock_gettime_nsec_np	
+함수	host/dm/windows/compat/include/darwin_compat.h:43	자동 후보	host/dm/windows/compat/include/mach/mach_time.h	13	13	clock_gettime_nsec_np	
+함수	source/src/audio_core/in/audio_in.cpp:51	자동 후보	source/src/audio_core/in/audio_in.cpp	51	57	In::ReleaseAndRegisterBuffers	
+함수	source/src/audio_core/in/audio_in.cpp:51	자동 후보	source/src/audio_core/out/audio_out.cpp	51	57	Out::ReleaseAndRegisterBuffers	
+함수	source/src/core/hle/service/sockets/bsd.cpp:139	자동 후보	source/src/core/hle/service/sockets/bsd.cpp	139	144	BSD::SendWork::Response	
+함수	source/src/core/hle/service/sockets/bsd.cpp:139	자동 후보	source/src/core/hle/service/sockets/bsd.cpp	150	155	BSD::SendToWork::Response	
+함수	source/src/core/hle/service/sockets/bsd.cpp:157	자동 후보	source/src/core/hle/service/sockets/bsd.cpp	157	164	BSD::RegisterClient	
+함수	source/src/core/hle/service/sockets/bsd.cpp:157	자동 후보	source/src/core/hle/service/sockets/sfdnsres.cpp	401	408	SFDNSRES::ResolverSetOptionRequest	
+함수	source/src/video_core/engines/fermi_2d.cpp:51	자동 후보	source/src/video_core/engines/fermi_2d.cpp	51	55	Fermi2D::CallMultiMethod	
+함수	source/src/video_core/engines/fermi_2d.cpp:51	자동 후보	source/src/video_core/engines/maxwell_dma.cpp	64	68	MaxwellDMA::CallMultiMethod	
+함수	host/dm/gfx/nvn/nvn_mtl.m:2871	자동 후보	host/dm/gfx/nvn/nvn_mtl.m	2871	2871	sp_cmp	
+함수	host/dm/gfx/nvn/nvn_mtl.m:2871	자동 후보	host/dm/windows/gfx_vk_core.c	2939	2939	u64_cmp	
+함수	host/dm/windows/compat/include/compression.h:6	자동 후보	host/dm/windows/compat/include/compression.h	6	6	compression_encode_buffer	
+함수	host/dm/windows/compat/include/compression.h:6	자동 후보	host/dm/windows/compat/include/compression.h	7	7	compression_decode_buffer	
+함수	source/src/common/fs/file.cpp:204	자동 후보	source/src/common/fs/file.cpp	204	211	IOFile::IOFile	
+함수	source/src/common/fs/file.cpp:204	자동 후보	source/src/common/fs/file.cpp	213	220	IOFile::IOFile	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/core/arm/nce/diagnostics.h	17	21	SteadyClockNanoseconds	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/common/cpu_features.cpp	406	408	WallClock::GetUptime	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/common/guest_write_watch.h	108	112	NowNs	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/common/nce_read_guard.h	64	68	NowNs	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/video_core/renderer_vulkan/s67_timing.h	32	36	Now	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/video_core/renderer_vulkan/vk_hang_watch.h	24	28	NowNs	
+함수	source/src/core/arm/nce/diagnostics.h:17	자동 후보	source/src/video_core/renderer_vulkan/vk_lsfg_arm64.cpp	38	41	Now	
+함수	source/src/shader_recompiler/backend/glasm/glasm_emit_context.h:53	자동 후보	source/src/shader_recompiler/backend/glasm/glasm_emit_context.h	53	57	Add	
+함수	source/src/shader_recompiler/backend/glasm/glasm_emit_context.h:53	자동 후보	source/src/shader_recompiler/backend/glsl/glsl_emit_context.h	131	135	Add	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv.cpp:718	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv.cpp	718	724	EmitIdentity	
+함수	source/src/shader_recompiler/backend/spirv/emit_spirv.cpp:718	자동 후보	source/src/shader_recompiler/backend/spirv/emit_spirv.cpp	726	732	EmitConditionRef	
+함수	source/src/video_core/memory_manager.cpp:356	자동 후보	source/src/video_core/memory_manager.cpp	356	363	MemoryManager::GetPointer	
+함수	source/src/video_core/memory_manager.cpp:356	자동 후보	source/src/video_core/memory_manager.cpp	365	372	MemoryManager::GetPointer	
+함수	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h:65	자동 후보	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h	65	68	NowUs	
+함수	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h:65	자동 후보	source/src/video_core/renderer_vulkan/vk_master_semaphore.cpp	44	47	StallClockUs	
+함수	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h:65	자동 후보	source/src/video_core/renderer_vulkan/vk_submit_work_trace.h	30	33	NowUs	
+함수	host/dm/gfx/nvn/hle_nvn.c:817	자동 후보	host/dm/gfx/nvn/hle_nvn.c	817	817	NVN	
+함수	host/dm/gfx/nvn/hle_nvn.c:817	자동 후보	host/dm/gfx/nvn/hle_nvn.c	818	818	NVN	
+함수	host/dm/host/hle_offline.c:28	자동 후보	host/dm/host/hle_offline.c	28	28	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:28	자동 후보	host/dm/host/hle_offline.c	29	29	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:112	자동 후보	host/dm/host/hle_offline.c	112	112	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:112	자동 후보	host/dm/host/hle_offline.c	114	114	HLE_FORCE	
+함수	source/src/audio_core/audio_in_manager.cpp:74	자동 후보	source/src/audio_core/audio_in_manager.cpp	74	81	Manager::BufferReleaseAndRegister	
+함수	source/src/audio_core/audio_in_manager.cpp:74	자동 후보	source/src/audio_core/audio_out_manager.cpp	73	80	Manager::BufferReleaseAndRegister	
+함수	source/src/core/hle/service/audio/audio_in_manager.cpp:45	자동 후보	source/src/core/hle/service/audio/audio_in_manager.cpp	45	49	IAudioInManager::OpenAudioIn	
+함수	source/src/core/hle/service/audio/audio_in_manager.cpp:45	자동 후보	source/src/core/hle/service/audio/audio_in_manager.cpp	61	65	IAudioInManager::OpenAudioInAuto	
+함수	source/src/video_core/engines/bind_pop.h:463	자동 후보	source/src/video_core/engines/bind_pop.h	463	466	EnvOn	
+함수	source/src/video_core/engines/bind_pop.h:463	자동 후보	source/src/video_core/engines/cond_pop.h	86	89	EnvOn	
+함수	source/src/video_core/engines/bind_pop.h:463	자동 후보	source/src/video_core/engines/draw_pop.h	97	100	EnvOn	
+함수	source/src/video_core/renderer_vulkan/fixed_pipeline_state.cpp:381	자동 후보	source/src/video_core/renderer_vulkan/fixed_pipeline_state.cpp	381	384	FixedPipelineState::Hash	
+함수	source/src/video_core/renderer_vulkan/fixed_pipeline_state.cpp:381	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	546	549	GraphicsPipelineCacheKey::Hash	
+함수	host/dm/nxn1x/nvnh_posix.c:98	자동 후보	host/dm/nxn1x/nvnh_posix.c	98	102	unmap_piece	
+함수	host/dm/nxn1x/nvnh_posix.c:98	자동 후보	host/dm/windows/compat/posix_win.c	100	104	unmap_piece	
+함수	source/src/audio_core/in/audio_in.cpp:42	자동 후보	source/src/audio_core/in/audio_in.cpp	42	49	In::AppendBuffer	
+함수	source/src/audio_core/in/audio_in.cpp:42	자동 후보	source/src/audio_core/out/audio_out.cpp	42	49	Out::AppendBuffer	
+함수	source/src/common/string_util.h:25	자동 후보	source/src/common/string_util.h	25	27	StringFromBuffer	
+함수	source/src/common/string_util.h:25	자동 후보	source/src/common/string_util.h	28	30	StringFromBuffer	
+함수	source/src/core/hle/service/am/service/library_applet_accessor.cpp:223	자동 후보	source/src/core/hle/service/am/service/library_applet_accessor.cpp	223	230	ILibraryAppletAccessor::GetLibraryAppletInfo	
+함수	source/src/core/hle/service/am/service/library_applet_accessor.cpp:223	자동 후보	source/src/core/hle/service/am/service/library_applet_self_accessor.cpp	131	138	ILibraryAppletSelfAccessor::GetLibraryAppletInfo	
+함수	source/src/core/hle/service/am/service/library_applet_accessor.cpp:223	자동 후보	source/src/core/hle/service/am/service/library_applet_self_accessor.cpp	323	330	ILibraryAppletSelfAccessor::GetLibraryAppletInfoEx	
+함수	source/src/core/hle/service/bcat/news/news_database_service.cpp:64	자동 후보	source/src/core/hle/service/bcat/news/news_database_service.cpp	64	68	INewsDatabaseService::Count	
+함수	source/src/core/hle/service/bcat/news/news_database_service.cpp:64	자동 후보	source/src/core/hle/service/bcat/news/news_database_service.cpp	72	76	INewsDatabaseService::CountWithKey	
+함수	source/src/core/hle/service/friend/friend.cpp:272	자동 후보	source/src/core/hle/service/friend/friend.cpp	272	278	GetFriendCount	
+함수	source/src/core/hle/service/friend/friend.cpp:272	자동 후보	source/src/core/hle/service/friend/friend.cpp	280	286	GetNewlyFriendCount	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp:61	자동 후보	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp	61	66	IsTextureMsaa	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp:61	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp	27	32	IsTextureMsaa	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp:226	자동 후보	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp	226	232	PrepareSparse	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp:226	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp	138	144	PrepareSparse	
+함수	source/src/video_core/host1x/codecs/h264.cpp:303	자동 후보	source/src/video_core/host1x/codecs/h264.cpp	303	311	H264BitWriter::Flush	
+함수	source/src/video_core/host1x/codecs/h264.cpp:303	자동 후보	source/src/video_core/host1x/codecs/vp9.cpp	1005	1012	VpxBitStreamWriter::Flush	
+함수	host/dm/host/hle_net.c:73	자동 후보	host/dm/host/hle_net.c	73	73	SKF	
+함수	host/dm/host/hle_net.c:73	자동 후보	host/dm/host/hle_net.c	74	74	SKF	
+함수	host/dm/host/hle_net.c:73	자동 후보	host/dm/host/hle_net.c	109	109	SKF	
+함수	host/dm/host/hle_net.c:73	자동 후보	host/dm/host/hle_net.c	110	110	SKF	
+함수	source/src/core/hle/kernel/k_port.cpp:56	자동 후보	source/src/core/hle/kernel/k_port.cpp	56	61	KPort::EnqueueSession	
+함수	source/src/core/hle/kernel/k_port.cpp:56	자동 후보	source/src/core/hle/kernel/k_port.cpp	63	68	KPort::EnqueueSession	
+함수	source/src/core/hle/service/nfc/common/device_manager.cpp:709	자동 후보	source/src/core/hle/service/nfc/common/device_manager.cpp	709	716	DeviceManager::GetNfcDevice	
+함수	source/src/core/hle/service/nfc/common/device_manager.cpp:709	자동 후보	source/src/core/hle/service/nfc/common/device_manager.cpp	718	725	DeviceManager::GetNfcDevice	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp	37	43	NpadAbstractBatteryHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_button_handler.cpp	37	43	NpadAbstractButtonHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_ir_sensor_handler.cpp	31	37	NpadAbstractIrSensorHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_led_handler.cpp	36	42	NpadAbstractLedHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_mcu_handler.cpp	29	35	NpadAbstractMcuHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_nfc_handler.cpp	31	37	NpadAbstractNfcHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_palma_handler.cpp	32	38	NpadAbstractPalmaHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_sixaxis_handler.cpp	40	46	NpadAbstractSixAxisHandler::IncrementRefCounter	
+함수	source/src/hid_core/resources/abstracted_pad/abstract_battery_handler.cpp:37	자동 후보	source/src/hid_core/resources/abstracted_pad/abstract_vibration_handler.cpp	62	68	NpadAbstractVibrationHandler::IncrementRefCounter	
+함수	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h:148	자동 후보	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h	148	153	IsNormal	
+함수	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h:148	자동 후보	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h	437	442	IsNormal	
+함수	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h:159	자동 후보	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h	159	164	IsSubnormal	
+함수	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h:159	자동 후보	source/src/video_core/frame_gen/npu/onnxruntime/onnxruntime_float16.h	448	453	IsSubnormal	
+함수	host/dm/gfx/vk/hle_vk.m:749	자동 후보	host/dm/gfx/vk/hle_vk.m	749	751	VK	
+함수	host/dm/gfx/vk/hle_vk.m:749	자동 후보	host/dm/gfx/vk/hle_vk.m	906	908	VK	
+함수	host/dm/gfx/vk/hle_vk.m:749	자동 후보	host/dm/gfx/vk/hle_vk.m	1102	1104	VK	
+함수	host/dm/gfx/vk/hle_vk.m:749	자동 후보	host/dm/gfx/vk/hle_vk.m	1666	1668	VK	
+함수	host/dm/host/hle_offline.c:86	자동 후보	host/dm/host/hle_offline.c	86	86	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:86	자동 후보	host/dm/host/hle_offline.c	87	87	HLE_FORCE	
+함수	host/dm/windows/gfx_vk_core.c:523	자동 후보	host/dm/windows/gfx_vk_core.c	523	523	s47_ns	
+함수	host/dm/windows/gfx_vk_core.c:523	자동 후보	host/dm/windows/gfx_vk_exec.c	282	282	tnow	
+함수	host/dm/windows/gfx_vk_core.c:523	자동 후보	host/dm/windows/gfx_vk_present.c	752	752	mono_ns	
+함수	host/dm/windows/gfx_vk_core.c:523	자동 후보	host/dm/windows/gfx_vk_shader.c	514	514	r80_ns	
+함수	source/src/core/hle/kernel/svc/svc_memory.cpp:14	자동 후보	source/src/core/hle/kernel/svc/svc_memory.cpp	14	23	IsValidSetMemoryPermission	
+함수	source/src/core/hle/kernel/svc/svc_memory.cpp:14	자동 후보	source/src/core/hle/kernel/svc/svc_transfer_memory.cpp	17	26	IsValidTransferMemoryPermission	
+함수	source/src/core/hle/service/audio/audio_in.cpp:58	자동 후보	source/src/core/hle/service/audio/audio_in.cpp	58	62	IAudioIn::GetAudioInState	
+함수	source/src/core/hle/service/audio/audio_in.cpp:58	자동 후보	source/src/core/hle/service/audio/audio_out.cpp	54	58	IAudioOut::GetAudioOutState	
+함수	source/src/core/hle/service/pm/pm.cpp:121	자동 후보	source/src/core/hle/service/pm/pm.cpp	121	125	GetApplicationProcessId	
+함수	source/src/core/hle/service/pm/pm.cpp:121	자동 후보	source/src/core/hle/service/pm/pm.cpp	248	252	GetApplicationProcessIdForShell	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp:11	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp	11	14	IsetCompare	
+함수	source/src/shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp:11	자동 후보	source/src/shader_recompiler/frontend/maxwell/translate/impl/integer_set_predicate.cpp	11	14	IsetpCompare	
+함수	source/src/video_core/frame_gen/npu/nxn1x_npu.cpp:47	자동 후보	source/src/video_core/frame_gen/npu/nxn1x_npu.cpp	47	50	NowNs	
+함수	source/src/video_core/frame_gen/npu/nxn1x_npu.cpp:47	자동 후보	source/src/video_core/renderer_vulkan/vk_cemu_frame_gen.cpp	33	36	Now	
+함수	source/src/video_core/renderer_vulkan/vk_queue_lock_trace.h:93	자동 후보	source/src/video_core/renderer_vulkan/vk_queue_lock_trace.h	93	96	Now	
+함수	source/src/video_core/renderer_vulkan/vk_queue_lock_trace.h:93	자동 후보	source/src/video_core/renderer_vulkan/vk_snap_go_capture.cpp	26	26	NowUs	
+함수	host/dm/host/hle.c:30	자동 후보	host/dm/host/hle.c	30	30	name_h	
+함수	host/dm/host/hle.c:30	자동 후보	host/dm/host/loader.c	93	93	sym_hash	
+함수	host/dm/host/hle_account.c:14	자동 후보	host/dm/host/hle_account.c	14	18	HLE_FORCE	
+함수	host/dm/host/hle_account.c:14	자동 후보	host/dm/host/hle_account.c	19	23	HLE_FORCE	
+함수	host/dm/nxn1x/nvnh_posix.c:199	자동 후보	host/dm/nxn1x/nvnh_posix.c	199	199	prio_of_nice	
+함수	host/dm/nxn1x/nvnh_posix.c:199	자동 후보	host/dm/windows/compat/posix_win.c	663	663	prio_of_nice	
+함수	host/dm/windows/gfx_null_win.c:122	자동 후보	host/dm/windows/gfx_null_win.c	122	122	mtl_link_tick	
+함수	host/dm/windows/gfx_null_win.c:122	자동 후보	host/dm/windows/gfx_vk_win_glue.c	55	55	mtl_link_tick	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:91	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	91	95	IApplicationProxy::GetWindowController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:91	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	76	80	ILibraryAppletProxy::GetWindowController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:91	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	58	62	IOverlayAppletProxy::GetWindowController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:91	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	76	80	ISystemAppletProxy::GetWindowController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:98	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	98	102	IApplicationProxy::GetSelfController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:98	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	83	87	ILibraryAppletProxy::GetSelfController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:98	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	51	55	IOverlayAppletProxy::GetSelfController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:98	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	83	87	ISystemAppletProxy::GetSelfController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:112	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	112	117	IApplicationProxy::GetLibraryAppletCreator	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:112	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	97	102	ILibraryAppletProxy::GetLibraryAppletCreator	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:112	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	86	91	IOverlayAppletProxy::GetLibraryAppletCreator	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:112	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	97	102	ISystemAppletProxy::GetLibraryAppletCreator	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:120	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	120	125	ILibraryAppletProxy::GetHomeMenuFunctions	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:120	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	119	124	ISystemAppletProxy::GetHomeMenuFunctions	
+함수	source/src/hid_core/frontend/emulated_console.cpp:314	자동 후보	source/src/hid_core/frontend/emulated_console.cpp	314	319	EmulatedConsole::SetCallback	
+함수	source/src/hid_core/frontend/emulated_console.cpp:314	자동 후보	source/src/hid_core/frontend/emulated_devices.cpp	472	477	EmulatedDevices::SetCallback	
+함수	source/src/video_core/engines/fermi_2d.cpp:57	자동 후보	source/src/video_core/engines/fermi_2d.cpp	57	62	Fermi2D::ConsumeSinkImpl	
+함수	source/src/video_core/engines/fermi_2d.cpp:57	자동 후보	source/src/video_core/engines/kepler_memory.cpp	31	36	KeplerMemory::ConsumeSinkImpl	
+함수	source/src/video_core/engines/fermi_2d.cpp:57	자동 후보	source/src/video_core/engines/maxwell_dma.cpp	43	48	MaxwellDMA::ConsumeSinkImpl	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:641	자동 후보	source/src/video_core/renderer_opengl/gl_rasterizer.cpp	641	646	RasterizerOpenGL::FlushAndInvalidateRegion	
+함수	source/src/video_core/renderer_opengl/gl_rasterizer.cpp:641	자동 후보	source/src/video_core/renderer_vulkan/vk_rasterizer.cpp	1424	1429	RasterizerVulkan::FlushAndInvalidateRegion	
+함수	host/dm/gfx/vk/hle_vk.m:483	자동 후보	host/dm/gfx/vk/hle_vk.m	483	483	VK	
+함수	host/dm/gfx/vk/hle_vk.m:483	자동 후보	host/dm/gfx/vk/hle_vk.m	682	682	VKB	
+함수	host/dm/host/hle_account.c:81	자동 후보	host/dm/host/hle_account.c	81	83	HLE_FORCE	
+함수	host/dm/host/hle_account.c:81	자동 후보	host/dm/host/hle_account.c	84	86	HLE_FORCE	
+함수	host/dm/host/hle_account.c:81	자동 후보	host/dm/host/hle_account.c	87	89	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:79	자동 후보	host/dm/host/hle_offline.c	79	79	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:79	자동 후보	host/dm/host/hle_offline.c	192	192	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:108	자동 후보	host/dm/host/hle_offline.c	108	108	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:108	자동 후보	host/dm/host/hle_offline.c	110	110	HLE_FORCE	
+함수	source/src/audio_core/out/audio_out_system.cpp:23	자동 후보	source/src/audio_core/out/audio_out_system.cpp	23	28	FixStaticVectorADL	
+함수	source/src/audio_core/out/audio_out_system.cpp:23	자동 후보	source/src/video_core/texture_cache/util.h	200	205	FixSmallVectorADL	
+함수	source/src/common/bounded_threadsafe_queue.h:201	자동 후보	source/src/common/bounded_threadsafe_queue.h	201	204	TryEmplace	
+함수	source/src/common/bounded_threadsafe_queue.h:201	자동 후보	source/src/common/bounded_threadsafe_queue.h	241	244	TryEmplace	
+함수	source/src/core/hle/kernel/k_condition_variable.cpp:73	자동 후보	source/src/core/hle/kernel/k_condition_variable.cpp	73	79	CancelWait	
+함수	source/src/core/hle/kernel/k_condition_variable.cpp:73	자동 후보	source/src/core/hle/kernel/k_process.cpp	111	117	CancelWait	
+함수	source/src/core/hle/kernel/message_buffer.h:148	자동 후보	source/src/core/hle/kernel/message_buffer.h	148	152	m_has_header	
+함수	source/src/core/hle/kernel/message_buffer.h:148	자동 후보	source/src/core/hle/kernel/message_buffer.h	155	159	m_has_header	
+함수	source/src/core/hle/kernel/message_buffer.h:265	자동 후보	source/src/core/hle/kernel/message_buffer.h	265	269	GetAddress	
+함수	source/src/core/hle/kernel/message_buffer.h:265	자동 후보	source/src/core/hle/kernel/message_buffer.h	343	347	GetAddress	
+함수	source/src/core/hle/service/ipc_helpers.h:106	자동 후보	source/src/core/hle/service/ipc_helpers.h	106	109	Skip	
+함수	source/src/core/hle/service/ipc_helpers.h:106	자동 후보	source/src/core/hle/service/ipc_helpers.h	303	306	Skip	
+함수	source/src/core/hle/service/ldn/user_local_communication_service.cpp:215	자동 후보	source/src/core/hle/service/ldn/user_local_communication_service.cpp	215	220	IUserLocalCommunicationService::CreateNetwork	
+함수	source/src/core/hle/service/ldn/user_local_communication_service.cpp:215	자동 후보	source/src/core/hle/service/ldn/user_local_communication_service.cpp	224	229	IUserLocalCommunicationService::CreateNetworkPrivate	
+함수	host/dm/host/hle_movie_avc.c:28	자동 후보	host/dm/host/hle_movie_avc.c	28	28	mavc_new	
+함수	host/dm/host/hle_movie_avc.c:28	자동 후보	host/dm/windows/movie_stub_win.c	11	11	mavc_new	
+함수	host/dm/windows/gfx_null_win.c:48	자동 후보	host/dm/windows/gfx_null_win.c	48	48	mtl_pool_gpu_written	
+함수	host/dm/windows/gfx_null_win.c:48	자동 후보	host/dm/windows/gfx_vk_core.c	2100	2100	mtl_pool_gpu_written	
+함수	source/src/common/bounded_threadsafe_queue.h:207	자동 후보	source/src/common/bounded_threadsafe_queue.h	207	210	EmplaceWait	
+함수	source/src/common/bounded_threadsafe_queue.h:207	자동 후보	source/src/common/bounded_threadsafe_queue.h	247	250	EmplaceWait	
+함수	source/src/common/typed_address.h:268	자동 후보	source/src/common/typed_address.h	268	270	format	
+함수	source/src/common/typed_address.h:268	자동 후보	source/src/common/typed_address.h	279	281	format	
+함수	source/src/common/typed_address.h:268	자동 후보	source/src/common/typed_address.h	290	292	format	
+함수	source/src/core/hle/kernel/k_light_server_session.cpp:35	자동 후보	source/src/core/hle/kernel/k_light_server_session.cpp	35	41	CancelWait	
+함수	source/src/core/hle/kernel/k_light_server_session.cpp:35	자동 후보	source/src/core/hle/kernel/k_thread.cpp	104	110	CancelWait	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:70	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	70	74	IApplicationProxy::GetDisplayController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:70	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	55	59	ILibraryAppletProxy::GetDisplayController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:70	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	72	76	IOverlayAppletProxy::GetDisplayController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:70	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	55	59	ISystemAppletProxy::GetDisplayController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:77	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	77	81	IApplicationProxy::GetProcessWindingController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:77	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	62	66	ILibraryAppletProxy::GetProcessWindingController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:77	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	79	83	IOverlayAppletProxy::GetProcessWindingController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:77	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	62	66	ISystemAppletProxy::GetProcessWindingController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:105	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	105	109	IApplicationProxy::GetCommonStateGetter	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:105	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	90	94	ILibraryAppletProxy::GetCommonStateGetter	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:105	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	44	48	IOverlayAppletProxy::GetCommonStateGetter	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:105	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	90	94	ISystemAppletProxy::GetCommonStateGetter	
+함수	source/src/core/hle/service/am/service/common_state_getter.cpp:161	자동 후보	source/src/core/hle/service/am/service/common_state_getter.cpp	161	165	ICommonStateGetter::GetReaderLockAccessorEx	
+함수	source/src/core/hle/service/am/service/common_state_getter.cpp:161	자동 후보	source/src/core/hle/service/am/service/common_state_getter.cpp	168	172	ICommonStateGetter::GetWriterLockAccessorEx	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:113	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	113	117	ILibraryAppletProxy::GetAppletCommonFunctions	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:113	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	101	105	IOverlayAppletProxy::GetAppletCommonFunctions	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:113	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	112	116	ISystemAppletProxy::GetAppletCommonFunctions	
+함수	source/src/core/hle/service/audio/audio_in.cpp:117	자동 후보	source/src/core/hle/service/audio/audio_in.cpp	117	123	IAudioIn::ContainsAudioInBuffer	
+함수	source/src/core/hle/service/audio/audio_in.cpp:117	자동 후보	source/src/core/hle/service/audio/audio_out.cpp	111	117	IAudioOut::ContainsAudioOutBuffer	
+함수	source/src/core/hle/service/pctl/parental_control_service_factory.cpp:25	자동 후보	source/src/core/hle/service/pctl/parental_control_service_factory.cpp	25	30	IParentalControlServiceFactory::CreateService	
+함수	source/src/core/hle/service/pctl/parental_control_service_factory.cpp:25	자동 후보	source/src/core/hle/service/pctl/parental_control_service_factory.cpp	33	38	IParentalControlServiceFactory::CreateServiceWithoutInitialize	
+함수	source/src/core/loader/nsp.cpp:217	자동 후보	source/src/core/loader/nsp.cpp	217	224	AppLoader_NSP::ReadIcon	
+함수	source/src/core/loader/nsp.cpp:217	자동 후보	source/src/core/loader/xci.cpp	164	171	AppLoader_XCI::ReadIcon	
+함수	source/src/core/loader/nsp.cpp:226	자동 후보	source/src/core/loader/nsp.cpp	226	233	AppLoader_NSP::ReadTitle	
+함수	source/src/core/loader/nsp.cpp:226	자동 후보	source/src/core/loader/xci.cpp	173	180	AppLoader_XCI::ReadTitle	
+함수	source/src/hid_core/resources/npad/npad.cpp:1146	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1146	1149	NPad::GetControllerFromHandle	
+함수	source/src/hid_core/resources/npad/npad.cpp:1146	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1152	1155	NPad::GetControllerFromHandle	
+함수	source/src/yuzu/configuration/configure_graphics_advanced.cpp:150	자동 후보	source/src/yuzu/configuration/configure_graphics_advanced.cpp	150	155	ConfigureGraphicsAdvanced::ApplyConfiguration	
+함수	source/src/yuzu/configuration/configure_graphics_advanced.cpp:150	자동 후보	source/src/yuzu/configuration/configure_graphics_extensions.cpp	101	106	ConfigureGraphicsExtensions::ApplyConfiguration	
+함수	host/dm/host/hle_net.c:93	자동 후보	host/dm/host/hle_net.c	93	93	HLE_FORCE	
+함수	host/dm/host/hle_net.c:93	자동 후보	host/dm/host/hle_net.c	95	95	HLE_FORCE	
+함수	host/dm/host/hle_net.c:93	자동 후보	host/dm/host/hle_net.c	115	115	HLE_FORCE	
+함수	host/dm/host/hle_net.c:93	자동 후보	host/dm/host/hle_net.c	116	116	HLE_FORCE	
+함수	source/src/android/app/src/main/jni/native_config.cpp:573	자동 후보	source/src/android/app/src/main/jni/native_config.cpp	573	576	Java_org_yuzu_yuzu_1emu_utils_NativeConfig_getDefaultSaveDir	
+함수	source/src/android/app/src/main/jni/native_config.cpp:573	자동 후보	source/src/android/app/src/main/jni/native_config.cpp	583	586	Java_org_yuzu_yuzu_1emu_utils_NativeConfig_getNandDir	
+함수	source/src/core/device_memory.h:41	자동 후보	source/src/core/device_memory.h	41	44	GetPointer	
+함수	source/src/core/device_memory.h:41	자동 후보	source/src/core/device_memory.h	47	50	GetPointer	
+함수	source/src/input_common/helpers/joycon_protocol/calibration.cpp:204	자동 후보	source/src/input_common/helpers/joycon_protocol/calibration.cpp	204	212	CalibrationProtocol::ValidateValue	
+함수	source/src/input_common/helpers/joycon_protocol/calibration.cpp:204	자동 후보	source/src/input_common/helpers/joycon_protocol/calibration.cpp	214	222	CalibrationProtocol::ValidateValue	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:161	자동 후보	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp	161	170	EmitInst	
+함수	source/src/shader_recompiler/backend/glasm/emit_glasm.cpp:161	자동 후보	source/src/shader_recompiler/backend/glsl/emit_glsl.cpp	74	83	EmitInst	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_applets.cpp	24	30	ConfigureApplets::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_audio.cpp	263	269	ConfigureAudio::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_cpu.cpp	129	135	ConfigureCpu::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_cpu_debug.cpp	68	74	ConfigureCpuDebug::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_debug.cpp	154	160	ConfigureDebug::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_debug_tab.cpp	33	39	ConfigureDebugTab::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_filesystem.cpp	48	54	ConfigureFilesystem::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_general.cpp	174	180	ConfigureGeneral::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_graphics.cpp	505	511	ConfigureGraphics::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_graphics_advanced.cpp	157	163	ConfigureGraphicsAdvanced::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_graphics_extensions.cpp	108	114	ConfigureGraphicsExtensions::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_hotkeys.cpp	104	110	ConfigureHotkeys::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_input.cpp	231	237	ConfigureInput::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_input_advanced.cpp	191	197	ConfigureInputAdvanced::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	866	872	ConfigureInputPlayer::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_network.cpp	29	35	ConfigureNetwork::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_per_game_addons.cpp	283	289	ConfigurePerGameAddons::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_profile_manager.cpp	129	135	ConfigureProfileManager::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_system.cpp	104	110	ConfigureSystem::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_ui.cpp	202	208	ConfigureUi::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/configuration/configure_web.cpp	58	64	ConfigureWeb::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/game/game_list.cpp	653	659	GameList::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/game/game_list.cpp	776	782	GameListPlaceholder::changeEvent	
+함수	source/src/yuzu/configuration/configure_applets.cpp:24	자동 후보	source/src/yuzu/game/search_field.cpp	113	119	GameListSearchField::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_camera.cpp	110	116	ConfigureCamera::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_debug_controller.cpp	34	40	ConfigureDebugController::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_dialog.cpp	146	152	ConfigureDialog::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_input_profile_dialog.cpp	29	35	ConfigureInputProfileDialog::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_per_game.cpp	130	136	ConfigurePerGame::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	230	236	ConfigureRingController::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_tas.cpp	72	78	ConfigureTasDialog::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_touchscreen_advanced.cpp	22	28	ConfigureTouchscreenAdvanced::changeEvent	
+함수	source/src/yuzu/configuration/configure_camera.cpp:110	자동 후보	source/src/yuzu/configuration/configure_vibration.cpp	72	78	ConfigureVibration::changeEvent	
+함수	host/dm/host/hle_offline.c:89	자동 후보	host/dm/host/hle_offline.c	89	89	HLE_FORCE	
+함수	host/dm/host/hle_offline.c:89	자동 후보	host/dm/host/hle_offline.c	90	90	HLE_FORCE	
+함수	source/src/audio_core/renderer/effect/i3dl2.h:105	자동 후보	source/src/audio_core/renderer/effect/i3dl2.h	105	111	Write	
+함수	source/src/audio_core/renderer/effect/i3dl2.h:105	자동 후보	source/src/audio_core/renderer/effect/reverb.h	100	106	Write	
+함수	source/src/core/hle/service/acc/acc.cpp:380	자동 후보	source/src/core/hle/service/acc/acc.cpp	380	388	Unknown20	
+함수	source/src/core/hle/service/acc/acc.cpp:380	자동 후보	source/src/core/hle/service/acc/acc.cpp	390	398	Unknown21	
+함수	source/src/core/hle/service/acc/acc.cpp:380	자동 후보	source/src/core/hle/service/acc/acc.cpp	400	408	Unknown30	
+함수	source/src/core/hle/service/acc/acc.cpp:380	자동 후보	source/src/core/hle/service/acc/acc.cpp	410	418	Unknown110	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:63	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	63	67	IApplicationProxy::GetAudioController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:63	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	48	52	ILibraryAppletProxy::GetAudioController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:63	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	65	69	IOverlayAppletProxy::GetAudioController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:63	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	48	52	ISystemAppletProxy::GetAudioController	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:84	자동 후보	source/src/core/hle/service/am/service/application_proxy.cpp	84	88	IApplicationProxy::GetDebugFunctions	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:84	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	69	73	ILibraryAppletProxy::GetDebugFunctions	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:84	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	115	119	IOverlayAppletProxy::GetDebugFunctions	
+함수	source/src/core/hle/service/am/service/application_proxy.cpp:84	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	69	73	ISystemAppletProxy::GetDebugFunctions	
+함수	source/src/core/hle/service/am/service/common_state_getter.cpp:139	자동 후보	source/src/core/hle/service/am/service/common_state_getter.cpp	139	144	ICommonStateGetter::ReleaseSleepLock	
+함수	source/src/core/hle/service/am/service/common_state_getter.cpp:139	자동 후보	source/src/core/hle/service/am/service/common_state_getter.cpp	146	151	ICommonStateGetter::ReleaseSleepLockTransiently	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:128	자동 후보	source/src/core/hle/service/am/service/library_applet_proxy.cpp	128	132	ILibraryAppletProxy::GetGlobalStateController	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:128	자동 후보	source/src/core/hle/service/am/service/overlay_applet_proxy.cpp	108	112	IOverlayAppletProxy::GetGlobalStateController	
+함수	source/src/core/hle/service/am/service/library_applet_proxy.cpp:128	자동 후보	source/src/core/hle/service/am/service/system_applet_proxy.cpp	127	131	ISystemAppletProxy::GetGlobalStateController	
+함수	source/src/core/hle/service/aoc/addon_content_manager.cpp:215	자동 후보	source/src/core/hle/service/aoc/addon_content_manager.cpp	215	221	IAddOnContentManager::CreateEcPurchasedEventManager	
+함수	source/src/core/hle/service/aoc/addon_content_manager.cpp:215	자동 후보	source/src/core/hle/service/aoc/addon_content_manager.cpp	224	230	IAddOnContentManager::CreatePermanentEcPurchasedEventManager	
+함수	source/src/core/hle/service/audio/audio_in.cpp:52	자동 후보	source/src/core/hle/service/audio/audio_in.cpp	52	56	IAudioIn	
+함수	source/src/core/hle/service/audio/audio_in.cpp:52	자동 후보	source/src/core/hle/service/audio/audio_out.cpp	48	52	IAudioOut	
+함수	source/src/core/hle/service/friend/friend.cpp:190	자동 후보	source/src/core/hle/service/friend/friend.cpp	190	197	Cancel	
+함수	source/src/core/hle/service/friend/friend.cpp:190	자동 후보	source/src/core/hle/service/friend/friend.cpp	288	295	RequestSyncFriendList	
+함수	source/src/core/hle/service/friend/friend.cpp:246	자동 후보	source/src/core/hle/service/friend/friend.cpp	246	251	DeclareCloseOnlinePlaySession	
+함수	source/src/core/hle/service/friend/friend.cpp:246	자동 후보	source/src/core/hle/service/friend/friend.cpp	253	258	UpdateUserPresence	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	833	838	IHidSystemServer::InitializeFirmwareUpdate	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	840	845	IHidSystemServer::CheckFirmwareUpdateRequired	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	847	852	IHidSystemServer::SetFirmwareHotfixUpdateSkipEnabled	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	854	859	IHidSystemServer::InitializeUsbFirmwareUpdate	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	861	866	IHidSystemServer::FinalizeUsbFirmwareUpdate	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	868	873	IHidSystemServer::CheckUsbFirmwareUpdateRequired	
+함수	source/src/core/hle/service/hid/hid_system_server.cpp:833	자동 후보	source/src/core/hle/service/hid/hid_system_server.cpp	875	880	IHidSystemServer::InitializeUsbFirmwareUpdateWithoutMemory	
+함수	source/src/core/hle/service/lbl/lbl.cpp:66	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	66	71	SaveCurrentSetting	
+함수	source/src/core/hle/service/lbl/lbl.cpp:66	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	73	78	LoadCurrentSetting	
+함수	source/src/core/hle/service/lbl/lbl.cpp:214	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	214	220	SetBrightnessReflectionDelayLevel	
+함수	source/src/core/hle/service/lbl/lbl.cpp:214	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	231	237	SetCurrentBrightnessMapping	
+함수	source/src/core/hle/service/lbl/lbl.cpp:214	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	239	246	GetCurrentBrightnessMapping	
+함수	source/src/core/hle/service/lbl/lbl.cpp:214	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	248	254	SetCurrentAmbientLightSensorMapping	
+함수	source/src/core/hle/service/lbl/lbl.cpp:214	자동 후보	source/src/core/hle/service/lbl/lbl.cpp	256	263	GetCurrentAmbientLightSensorMapping	
+함수	source/src/core/hle/service/ldn/ldn.cpp:64	자동 후보	source/src/core/hle/service/ldn/ldn.cpp	64	69	CreateClientProcessMonitor	
+함수	source/src/core/hle/service/ldn/ldn.cpp:64	자동 후보	source/src/core/hle/service/ldn/ldn.cpp	95	100	CreateClientProcessMonitor	
+함수	source/src/core/hle/service/mnpp/mnpp.cpp:29	자동 후보	source/src/core/hle/service/mnpp/mnpp.cpp	29	34	Cmd0	
+함수	source/src/core/hle/service/mnpp/mnpp.cpp:29	자동 후보	source/src/core/hle/service/mnpp/mnpp.cpp	36	41	Cmd1	
+함수	source/src/core/hle/service/nifm/nifm.cpp:482	자동 후보	source/src/core/hle/service/nifm/nifm.cpp	482	487	Cancel	
+함수	source/src/core/hle/service/nifm/nifm.cpp:482	자동 후보	source/src/core/hle/service/nifm/nifm.cpp	489	494	SetConnectionConfirmationOption	
+함수	source/src/core/hle/service/nifm/nifm.cpp:482	자동 후보	source/src/core/hle/service/nifm/nifm.cpp	786	791	IGeneralService::RemoveNetworkProfile	
+함수	source/src/core/hle/service/nim/nim.cpp:612	자동 후보	source/src/core/hle/service/nim/nim.cpp	612	617	SuspendAutonomicTimeCorrection	
+함수	source/src/core/hle/service/nim/nim.cpp:612	자동 후보	source/src/core/hle/service/nim/nim.cpp	619	624	ResumeAutonomicTimeCorrection	
+함수	source/src/core/hle/service/ns/read_only_application_control_data_interface.cpp:122	자동 후보	source/src/core/hle/service/ns/read_only_application_control_data_interface.cpp	122	126	Cancel	
+함수	source/src/core/hle/service/ns/read_only_application_control_data_interface.cpp:122	자동 후보	source/src/core/hle/service/ns/read_only_application_control_data_interface.cpp	128	132	GetErrorContext	
+함수	source/src/core/hle/service/olsc/daemon_controller.cpp:95	자동 후보	source/src/core/hle/service/olsc/daemon_controller.cpp	95	100	IDaemonController::StopAutonomyTaskExecution	
+함수	source/src/core/hle/service/olsc/daemon_controller.cpp:95	자동 후보	source/src/core/hle/service/olsc/transfer_task_list_controller.cpp	65	69	ITransferTaskListController::StopNextTransferTaskExecution	
+함수	source/src/core/hle/service/olsc/transfer_task_list_controller.cpp:58	자동 후보	source/src/core/hle/service/olsc/transfer_task_list_controller.cpp	58	62	ITransferTaskListController::GetTransferTaskEndEventNativeHandleHolder	
+함수	source/src/core/hle/service/olsc/transfer_task_list_controller.cpp:58	자동 후보	source/src/core/hle/service/olsc/transfer_task_list_controller.cpp	72	76	ITransferTaskListController::GetTransferTaskStartEventNativeHandleHolder	
+함수	source/src/core/loader/kip.cpp:21	자동 후보	source/src/core/loader/kip.cpp	21	23	PageAlignSize	
+함수	source/src/core/loader/kip.cpp:21	자동 후보	source/src/core/loader/nro.cpp	152	154	PageAlignSize	
+함수	source/src/core/loader/kip.cpp:21	자동 후보	source/src/core/loader/nso.cpp	59	61	PageAlignSize	
+함수	source/src/hid_core/irsensor/clustering_processor.cpp:38	자동 후보	source/src/hid_core/irsensor/clustering_processor.cpp	38	41	ClusteringProcessor::StartProcessor	
+함수	source/src/hid_core/irsensor/clustering_processor.cpp:38	자동 후보	source/src/hid_core/irsensor/moment_processor.cpp	38	41	MomentProcessor::StartProcessor	
+함수	source/src/hid_core/resources/six_axis/six_axis.cpp:399	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	399	402	SixAxis::GetControllerFromHandle	
+함수	source/src/hid_core/resources/six_axis/six_axis.cpp:399	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	405	408	SixAxis::GetControllerFromHandle	
+switch	source/src/hid_core/resources/npad/npad_resource.cpp:283	본문 대조	source/src/hid_core/resources/npad/npad_resource.cpp	283	313	NPadResource::GetMaskedSupportedNpadStyleSet	리비전별 마스크 switch가 같음. 두 공개 함수의 앞뒤 처리는 별도.
+switch	source/src/hid_core/resources/npad/npad_resource.cpp:283	본문 대조	source/src/hid_core/resources/npad/npad_resource.cpp	333	363	NPadResource::GetAvailableStyleset	리비전별 마스크 switch가 같음. 두 공개 함수의 앞뒤 처리는 별도.
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:130	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	130	156	MakeRuntimeInfo	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:130	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	388	414	MakeRuntimeInfo	
+switch	source/src/hid_core/hid_core.cpp:39	자동 후보	source/src/hid_core/hid_core.cpp	39	64	HIDCore::GetEmulatedController	
+switch	source/src/hid_core/hid_core.cpp:39	자동 후보	source/src/hid_core/hid_core.cpp	68	93	HIDCore::GetEmulatedController	
+switch	source/src/shader_recompiler/backend/glsl/var_alloc.cpp:239	자동 후보	source/src/shader_recompiler/backend/glsl/var_alloc.cpp	239	270	VarAlloc::GetUseTracker	
+switch	source/src/shader_recompiler/backend/glsl/var_alloc.cpp:239	자동 후보	source/src/shader_recompiler/backend/glsl/var_alloc.cpp	274	305	VarAlloc::GetUseTracker	
+switch	source/src/hid_core/resources/npad/npad.cpp:1190	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1190	1207	NPad::GetSixaxisProperties	
+switch	source/src/hid_core/resources/npad/npad.cpp:1190	자동 후보	source/src/hid_core/resources/npad/npad.cpp	1213	1230	NPad::GetSixaxisProperties	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:176	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	176	190	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:176	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	195	209	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:176	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	214	228	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:176	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	233	247	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:252	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	252	266	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:252	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	271	285	CommandProcessingTimeEstimatorVersion2::Estimate	
+switch	source/src/hid_core/resources/six_axis/six_axis.cpp:355	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	355	372	SixAxis::GetSixaxisState	
+switch	source/src/hid_core/resources/six_axis/six_axis.cpp:355	자동 후보	source/src/hid_core/resources/six_axis/six_axis.cpp	378	395	SixAxis::GetSixaxisState	
+switch	source/src/core/hle/service/filesystem/fsp/fsp_srv.cpp:282	자동 후보	source/src/core/hle/service/filesystem/fsp/fsp_srv.cpp	282	305	FSP_SRV::OpenSaveDataFileSystem	
+switch	source/src/core/hle/service/filesystem/fsp/fsp_srv.cpp:282	자동 후보	source/src/core/hle/service/filesystem/fsp/fsp_srv.cpp	336	357	FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId	
+switch	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp:291	자동 후보	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp	291	304	MakeAndUpdateIndices	
+switch	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp:291	자동 후보	source/src/video_core/renderer_vulkan/vk_buffer_cache.cpp	331	344	MakeAndUpdateIndices	
+switch	host/dm/nxn1x/nvnh_posix.c:137	자동 후보	host/dm/nxn1x/nvnh_posix.c	137	144	sysconf	
+switch	host/dm/nxn1x/nvnh_posix.c:137	자동 후보	host/dm/windows/compat/posix_win.c	427	434	sysconf	
+switch	source/src/core/hle/kernel/k_page_table_base.cpp:4360	자동 후보	source/src/core/hle/kernel/k_page_table_base.cpp	4360	4376	KPageTableBase::SetupForIpcClient	
+switch	source/src/core/hle/kernel/k_page_table_base.cpp:4360	자동 후보	source/src/core/hle/kernel/k_page_table_base.cpp	4833	4849	KPageTableBase::CleanupForIpcClient	
+switch	source/src/core/memory/dmnt_cheat_vm.cpp:795	자동 후보	source/src/core/memory/dmnt_cheat_vm.cpp	795	814	DmntCheatVm::Execute	
+switch	source/src/core/memory/dmnt_cheat_vm.cpp:795	자동 후보	source/src/core/memory/dmnt_cheat_vm.cpp	1122	1141	DmntCheatVm::Execute	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1461	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1461	1474	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1461	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1546	1559	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1476	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1476	1488	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1476	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1561	1573	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1476	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1692	1704	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1476	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1788	1800	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1491	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1491	1504	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1491	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1592	1605	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1506	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1506	1518	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1506	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1607	1619	CommandProcessingTimeEstimatorVersion3::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1506	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1722	1734	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1506	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1874	1886	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1707	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1707	1720	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp:1707	자동 후보	source/src/audio_core/renderer/command/command_processing_time_estimator.cpp	1820	1833	CommandProcessingTimeEstimatorVersion5::Estimate	
+switch	source/src/video_core/macro_turing.h:143	자동 후보	source/src/video_core/macro_turing.h	143	149	Execute	
+switch	source/src/video_core/macro_turing.h:143	자동 후보	source/src/video_core/nx2_list_grid.h	671	686	DryRun	
+switch	source/src/video_core/renderer_opengl/gl_graphics_pipeline.cpp:611	자동 후보	source/src/video_core/renderer_opengl/gl_graphics_pipeline.cpp	611	620	GraphicsPipeline::GenerateTransformFeedbackState	
+switch	source/src/video_core/renderer_opengl/gl_graphics_pipeline.cpp:611	자동 후보	source/src/video_core/transform_feedback.cpp	77	86	MakeTransformFeedbackVaryings	
+switch	source/src/yuzu/configuration/configure_input_player.cpp:43	자동 후보	source/src/yuzu/configuration/configure_input_player.cpp	43	54	GetKeyName	
+switch	source/src/yuzu/configuration/configure_input_player.cpp:43	자동 후보	source/src/yuzu/configuration/configure_ringcon.cpp	33	44	GetKeyName	
+switch	source/src/yuzu/applets/qt_software_keyboard.cpp:527	자동 후보	source/src/yuzu/applets/qt_software_keyboard.cpp	527	539	QtSoftwareKeyboardDialog::keyPressEvent	
+switch	source/src/yuzu/applets/qt_software_keyboard.cpp:527	자동 후보	source/src/yuzu/applets/qt_software_keyboard.cpp	1287	1299	QtSoftwareKeyboardDialog::TranslateButtonPress	
+switch	source/src/yuzu/applets/qt_software_keyboard.cpp:542	자동 후보	source/src/yuzu/applets/qt_software_keyboard.cpp	542	554	QtSoftwareKeyboardDialog::keyPressEvent	
+switch	source/src/yuzu/applets/qt_software_keyboard.cpp:542	자동 후보	source/src/yuzu/applets/qt_software_keyboard.cpp	1346	1358	QtSoftwareKeyboardDialog::TranslateButtonPress	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:100	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	100	107	MakeRuntimeInfo	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:100	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	310	317	MakeRuntimeInfo	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:112	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	112	119	MakeRuntimeInfo	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:112	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	323	330	MakeRuntimeInfo	
+switch	source/src/qt_common/util/vk.h:21	자동 후보	source/src/qt_common/util/vk.h	21	32	VSyncSettingToMode	
+switch	source/src/qt_common/util/vk.h:21	자동 후보	source/src/video_core/renderer_vulkan/vk_swapchain.cpp	126	137	ChooseSwapPresentMode	
+switch	source/src/video_core/texture_cache/image_info.cpp:63	자동 후보	source/src/video_core/texture_cache/image_info.cpp	63	75	ImageInfo::ImageInfo	
+switch	source/src/video_core/texture_cache/image_info.cpp:63	자동 후보	source/src/video_core/texture_cache/image_view_info.cpp	45	57	(switch)	
+switch	source/src/yuzu/game/carousel.cpp:63	자동 후보	source/src/yuzu/game/carousel.cpp	63	78	GameCarousel::UpdateIconSize	
+switch	source/src/yuzu/game/carousel.cpp:63	자동 후보	source/src/yuzu/game/game_grid.cpp	64	79	GameGrid::UpdateIconSize	
+switch	host/dm/nxn1x/nvnh_posix.c:31	자동 후보	host/dm/nxn1x/nvnh_posix.c	31	38	win_prot	
+switch	host/dm/nxn1x/nvnh_posix.c:31	자동 후보	host/dm/windows/compat/posix_win.c	33	40	win_prot	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:65	자동 후보	source/src/video_core/renderer_opengl/gl_shader_cache.cpp	65	72	MaxwellToOutputTopology	
+switch	source/src/video_core/renderer_opengl/gl_shader_cache.cpp:65	자동 후보	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	170	177	MaxwellToOutputTopology	
+switch	source/src/core/internal_network/network.cpp:91	자동 후보	source/src/core/internal_network/network.cpp	91	99	TranslateFromSockAddrIn	
+switch	source/src/core/internal_network/network.cpp:91	자동 후보	source/src/core/internal_network/network.cpp	231	239	TranslateFromSockAddrIn	
+switch	source/src/core/hle/kernel/svc/svc_memory.cpp:15	자동 후보	source/src/core/hle/kernel/svc/svc_memory.cpp	15	22	IsValidSetMemoryPermission	
+switch	source/src/core/hle/kernel/svc/svc_memory.cpp:15	자동 후보	source/src/core/hle/kernel/svc/svc_transfer_memory.cpp	18	25	IsValidTransferMemoryPermission	
+switch	source/src/video_core/renderer_opengl/gl_texture_cache.cpp:184	자동 후보	source/src/video_core/renderer_opengl/gl_texture_cache.cpp	184	189	ConvertGreenRed	
+switch	source/src/video_core/renderer_opengl/gl_texture_cache.cpp:184	자동 후보	source/src/video_core/renderer_vulkan/vk_texture_cache.cpp	703	708	ConvertGreenRed	
+환경 변수	DM_AOC_DIR	복수 판독	host/dm/host/hle_fs.c	535	535	DM_AOC_DIR	getenv
+환경 변수	DM_AOC_DIR	복수 판독	host/dm/host/hle_fs.c	547	547	DM_AOC_DIR	getenv
+환경 변수	DM_AOC_DIR	복수 판독	host/dm/host/hle_fs.c	547	547	DM_AOC_DIR	getenv
+환경 변수	DM_AOC_DIR	복수 판독	host/dm/host/hle_misc.c	18	18	DM_AOC_DIR	getenv
+환경 변수	DM_AOC_DIR	복수 판독	host/dm/ios/Sources/main.m	89	89	DM_AOC_DIR	getenv
+환경 변수	DM_AUDIO	복수 판독	host/dm/host/hle_audio.c	280	280	DM_AUDIO	getenv
+환경 변수	DM_AUDIO	복수 판독	host/dm/host/web_apple.m	237	237	DM_AUDIO	getenv
+환경 변수	DM_AV1_DAV1D	복수 판독	host/dm/host/hle_movie_av1.c	21	21	DM_AV1_DAV1D	getenv
+환경 변수	DM_AV1_DAV1D	복수 판독	host/dm/host/hle_movie_av1.c	185	185	DM_AV1_DAV1D	getenv
+환경 변수	DM_BOOTPROF	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	1527	1527	DM_BOOTPROF	getenv
+환경 변수	DM_BOOTPROF	복수 판독	host/dm/host/main.c	48	48	DM_BOOTPROF	getenv
+환경 변수	DM_CHEATS_WINDOW	복수 판독	host/dm/host/front_mac.m	1368	1368	DM_CHEATS_WINDOW	getenv
+환경 변수	DM_CHEATS_WINDOW	복수 판독	host/dm/host/front_mac.m	1368	1368	DM_CHEATS_WINDOW	getenv
+환경 변수	DM_CTL	복수 판독	host/dm/host/hle_hid.c	274	274	DM_CTL	getenv
+환경 변수	DM_CTL	복수 판독	host/dm/windows/gfx_vk_exec.c	786	786	DM_CTL	getenv
+환경 변수	DM_DETCLOCK	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2356	2356	DM_DETCLOCK	getenv
+환경 변수	DM_DETCLOCK	복수 판독	host/dm/host/hle_os.c	52	52	DM_DETCLOCK	getenv
+환경 변수	DM_EMBED_TAG	복수 판독	host/dm/host/hle_jit.c	155	155	DM_EMBED_TAG	getenv
+환경 변수	DM_EMBED_TAG	복수 판독	host/dm/host/loader.c	751	751	DM_EMBED_TAG	getenv
+환경 변수	DM_EXEC_OUT	복수 판독	host/dm/host/hle_oe.c	237	237	DM_EXEC_OUT	getenv
+환경 변수	DM_EXEC_OUT	복수 판독	host/dm/ios/Sources/front_ios.m	376	376	DM_EXEC_OUT	getenv
+환경 변수	DM_FIXED_TIME	복수 판독	host/dm/host/hle_time.c	21	21	DM_FIXED_TIME	getenv
+환경 변수	DM_FIXED_TIME	복수 판독	host/dm/host/main.c	108	108	DM_FIXED_TIME	getenv
+환경 변수	DM_FOCUS_KEEP	복수 판독	host/dm/host/front_mac.m	1426	1426	DM_FOCUS_KEEP	getenv
+환경 변수	DM_FOCUS_KEEP	복수 판독	host/dm/host/front_mac.m	1426	1426	DM_FOCUS_KEEP	getenv
+환경 변수	DM_FONT_DIR	복수 판독	host/dm/host/hle_sdk16.c	76	76	DM_FONT_DIR	getenv
+환경 변수	DM_FONT_DIR	복수 판독	host/dm/host/web_apple.m	289	289	DM_FONT_DIR	getenv
+환경 변수	DM_FPS	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	11952	11952	DM_FPS	getenv
+환경 변수	DM_FPS	복수 판독	host/dm/windows/gfx_null_win.c	128	128	DM_FPS	getenv
+환경 변수	DM_FPS_TARGET	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2687	2687	DM_FPS_TARGET	getenv
+환경 변수	DM_FPS_TARGET	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2723	2723	DM_FPS_TARGET	getenv
+환경 변수	DM_FPS_TARGET	복수 판독	host/dm/host/hle_fpslock.c	233	233	DM_FPS_TARGET	getenv
+환경 변수	DM_FPS_TARGET	복수 판독	host/dm/host/loader.c	338	338	DM_FPS_TARGET	getenv
+환경 변수	DM_FSTEP_PROBE_RAMP	복수 판독	host/dm/windows/gfx_null_win.c	50	50	DM_FSTEP_PROBE_RAMP	getenv
+환경 변수	DM_FSTEP_PROBE_RAMP	복수 판독	host/dm/windows/gfx_vk_core.c	2102	2102	DM_FSTEP_PROBE_RAMP	getenv
+환경 변수	DM_GAME_ENV	복수 판독	host/dm/host/hle_os.c	127	127	DM_GAME_ENV	getenv
+환경 변수	DM_GAME_ENV	복수 판독	host/dm/host/hle_os.c	132	132	DM_GAME_ENV	getenv
+환경 변수	DM_GL_DRAWLOG	복수 판독	host/dm/gfx/gl/hle_gl.m	893	893	DM_GL_DRAWLOG	getenv
+환경 변수	DM_GL_DRAWLOG	복수 판독	host/dm/gfx/gl/hle_gl.m	972	972	DM_GL_DRAWLOG	getenv
+환경 변수	DM_GL_LOG	복수 판독	host/dm/gfx/gl/hle_gl.m	200	200	DM_GL_LOG	getenv
+환경 변수	DM_GL_LOG	복수 판독	host/dm/gfx/gl/hle_gl.m	200	200	DM_GL_LOG	getenv
+환경 변수	DM_GL_STUBS	복수 판독	host/dm/gfx/gl/hle_gl.m	2044	2044	DM_GL_STUBS	getenv
+환경 변수	DM_GL_STUBS	복수 판독	host/dm/gfx/gl/hle_gl.m	2044	2044	DM_GL_STUBS	getenv
+환경 변수	DM_GPU_CAPTURE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	1612	1612	DM_GPU_CAPTURE	getenv
+환경 변수	DM_GPU_CAPTURE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	1614	1614	DM_GPU_CAPTURE	getenv
+환경 변수	DM_GPU_CAPTURE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	6521	6521	DM_GPU_CAPTURE	getenv
+환경 변수	DM_HID_MAP	복수 판독	host/dm/host/pad_hid_mac.h	47	47	DM_HID_MAP	getenv
+환경 변수	DM_HID_MAP	복수 판독	host/dm/host/pad_hid_mac.h	56	56	DM_HID_MAP	getenv
+환경 변수	DM_KBD	복수 판독	host/dm/host/hle_swkbd.c	73	73	DM_KBD	getenv
+환경 변수	DM_KBD	복수 판독	host/dm/host/hle_swkbd.c	174	174	DM_KBD	getenv
+환경 변수	DM_LANG	복수 판독	host/dm/host/hle_oe.c	398	398	DM_LANG	getenv
+환경 변수	DM_LANG	복수 판독	host/dm/host/hle_oe.c	408	408	DM_LANG	getenv
+환경 변수	DM_LANG	복수 판독	host/dm/ios/Sources/main.m	175	175	DM_LANG	getenv
+환경 변수	DM_LANG	복수 판독	host/dm/ios/Sources/main.m	176	176	DM_LANG	getenv
+환경 변수	DM_LAUNCHER	복수 판독	host/dm/mac/launcher.c	201	201	DM_LAUNCHER	getenv
+환경 변수	DM_LAUNCHER	복수 판독	host/dm/mac/launcher.c	201	201	DM_LAUNCHER	getenv
+환경 변수	DM_METAL_HUD	복수 판독	host/dm/host/front.h	6	6	DM_METAL_HUD	getenv
+환경 변수	DM_METAL_HUD	복수 판독	host/dm/host/front_mac.m	1340	1340	DM_METAL_HUD	getenv
+환경 변수	DM_METAL_HUD	복수 판독	host/dm/host/front_mac.m	1340	1340	DM_METAL_HUD	getenv
+환경 변수	DM_METAL_HUD	복수 판독	host/dm/ios/Sources/front_ios.m	160	160	DM_METAL_HUD	getenv
+환경 변수	DM_METAL_HUD	복수 판독	host/dm/ios/Sources/front_ios.m	160	160	DM_METAL_HUD	getenv
+환경 변수	DM_MOTION	복수 판독	host/dm/host/hle_hid.c	574	574	DM_MOTION	getenv
+환경 변수	DM_MOTION	복수 판독	host/dm/host/motion_apple.h	11	11	DM_MOTION	getenv
+환경 변수	DM_MOTION	복수 판독	host/dm/host/motion_pro_mac.h	65	65	DM_MOTION	getenv
+환경 변수	DM_MOTION	복수 판독	host/dm/ios/Sources/DmGamepad.m	91	91	DM_MOTION	getenv
+환경 변수	DM_MOTION_AXES	복수 판독	host/dm/host/hle_hid.c	575	575	DM_MOTION_AXES	getenv
+환경 변수	DM_MOTION_AXES	복수 판독	host/dm/host/hle_hid.c	575	575	DM_MOTION_AXES	getenv
+환경 변수	DM_MSL_DIR	복수 판독	host/dm/gfx/gl/hle_gl.m	162	162	DM_MSL_DIR	getenv
+환경 변수	DM_MSL_DIR	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4375	4375	DM_MSL_DIR	getenv
+환경 변수	DM_MSL_DIR	복수 판독	host/dm/gfx/vk/hle_vk.m	142	142	DM_MSL_DIR	getenv
+환경 변수	DM_NVN_CBDUMP	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	8129	8129	DM_NVN_CBDUMP	getenv
+환경 변수	DM_NVN_CBDUMP	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	11063	11063	DM_NVN_CBDUMP	getenv
+환경 변수	DM_NVN_CBDUMP	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	11522	11522	DM_NVN_CBDUMP	getenv
+환경 변수	DM_NVN_CBDUMP_KEY	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	8129	8129	DM_NVN_CBDUMP_KEY	getenv
+환경 변수	DM_NVN_CBDUMP_KEY	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	11063	11063	DM_NVN_CBDUMP_KEY	getenv
+환경 변수	DM_NVN_CBLOG	복수 판독	host/dm/gfx/nvn/hle_nvn.c	1309	1309	DM_NVN_CBLOG	getenv
+환경 변수	DM_NVN_CBLOG	복수 판독	host/dm/gfx/nvn/hle_nvn.c	1467	1467	DM_NVN_CBLOG	getenv
+환경 변수	DM_NVN_CBLOG	복수 판독	host/dm/gfx/nvn/hle_nvn.c	1503	1503	DM_NVN_CBLOG	getenv
+환경 변수	DM_NVN_DEFER_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	9278	9278	DM_NVN_DEFER_AB	getenv
+환경 변수	DM_NVN_DEFER_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12443	12443	DM_NVN_DEFER_AB	getenv
+환경 변수	DM_NVN_DEFER_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12443	12443	DM_NVN_DEFER_AB	getenv
+환경 변수	DM_NVN_LOADPROBE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4108	4108	DM_NVN_LOADPROBE	getenv
+환경 변수	DM_NVN_LOADPROBE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4108	4108	DM_NVN_LOADPROBE	getenv
+환경 변수	DM_NVN_PASSDUMP_ALL	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	8105	8105	DM_NVN_PASSDUMP_ALL	getenv
+환경 변수	DM_NVN_PASSDUMP_ALL	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	11039	11039	DM_NVN_PASSDUMP_ALL	getenv
+환경 변수	DM_NVN_PASSDUMP_ALL	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12149	12149	DM_NVN_PASSDUMP_ALL	getenv
+환경 변수	DM_NVN_RT_RANGE_CHECK	복수 판독	host/dm/gfx/nvn/rt_range_check.inc	14	14	DM_NVN_RT_RANGE_CHECK	getenv
+환경 변수	DM_NVN_RT_RANGE_CHECK	복수 판독	host/dm/gfx/nvn/rt_range_check.inc	35	35	DM_NVN_RT_RANGE_CHECK	getenv
+환경 변수	DM_NVN_RT_RANGE_CHECK	복수 판독	host/dm/gfx/nvn/rt_range_check.inc	52	52	DM_NVN_RT_RANGE_CHECK	getenv
+환경 변수	DM_NVN_SHDUMP	복수 판독	host/dm/gfx/nvn/hle_nvn.c	908	908	DM_NVN_SHDUMP	getenv
+환경 변수	DM_NVN_SHDUMP	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4838	4838	DM_NVN_SHDUMP	getenv
+환경 변수	DM_NVN_SHDUMP	복수 판독	host/dm/windows/gfx_vk_exec.c	3012	3012	DM_NVN_SHDUMP	getenv
+환경 변수	DM_NVN_STORAGE_FIRST_USE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	3138	3138	DM_NVN_STORAGE_FIRST_USE	getenv
+환경 변수	DM_NVN_STORAGE_FIRST_USE	복수 판독	host/dm/windows/gfx_vk_tex.c	2569	2569	DM_NVN_STORAGE_FIRST_USE	getenv
+환경 변수	DM_NVN_TEXINFO	복수 판독	host/dm/gfx/nvn/hle_nvn.c	704	704	DM_NVN_TEXINFO	getenv
+환경 변수	DM_NVN_TEXINFO	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	3285	3285	DM_NVN_TEXINFO	getenv
+환경 변수	DM_NVN_TEXINFO	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	5115	5115	DM_NVN_TEXINFO	getenv
+환경 변수	DM_NVN_TEXRAW	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12543	12543	DM_NVN_TEXRAW	getenv
+환경 변수	DM_NVN_TEXRAW	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12546	12546	DM_NVN_TEXRAW	getenv
+환경 변수	DM_NVN_TSV	복수 판독	host/dm/gfx/nvn/hle_nvn.c	64	64	DM_NVN_TSV	getenv
+환경 변수	DM_NVN_TSV	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2393	2393	DM_NVN_TSV	getenv
+환경 변수	DM_NVN_TSV_CALLS	복수 판독	host/dm/gfx/nvn/hle_nvn.c	64	64	DM_NVN_TSV_CALLS	getenv
+환경 변수	DM_NVN_TSV_CALLS	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2392	2392	DM_NVN_TSV_CALLS	getenv
+환경 변수	DM_NVN_UDC_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	3725	3725	DM_NVN_UDC_AB	getenv
+환경 변수	DM_NVN_UDC_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12444	12444	DM_NVN_UDC_AB	getenv
+환경 변수	DM_NVN_UDC_AB	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	12444	12444	DM_NVN_UDC_AB	getenv
+환경 변수	DM_NVN_ZBLOCK	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	2464	2464	DM_NVN_ZBLOCK	getenv
+환경 변수	DM_NVN_ZBLOCK	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	2476	2476	DM_NVN_ZBLOCK	getenv
+환경 변수	DM_PAD_MERGE	복수 판독	host/dm/host/front_mac.m	411	411	DM_PAD_MERGE	getenv
+환경 변수	DM_PAD_MERGE	복수 판독	host/dm/ios/Sources/DmGamepad.m	585	585	DM_PAD_MERGE	getenv
+환경 변수	DM_PHONE_MOTION	복수 판독	host/dm/host/hle_hid.c	579	579	DM_PHONE_MOTION	getenv
+환경 변수	DM_PHONE_MOTION	복수 판독	host/dm/ios/Sources/DmGamepad.m	93	93	DM_PHONE_MOTION	getenv
+환경 변수	DM_PRESENT_LINK	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2698	2698	DM_PRESENT_LINK	getenv
+환경 변수	DM_PRESENT_LINK	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	420	420	DM_PRESENT_LINK	getenv
+환경 변수	DM_PREV_PROGRAM	복수 판독	host/dm/host/hle_hid.c	228	228	DM_PREV_PROGRAM	getenv
+환경 변수	DM_PREV_PROGRAM	복수 판독	host/dm/host/hle_oe.c	151	151	DM_PREV_PROGRAM	getenv
+환경 변수	DM_PROF_OUT	복수 판독	host/dm/host/hle_thread.c	577	577	DM_PROF_OUT	getenv
+환경 변수	DM_PROF_OUT	복수 판독	host/dm/host/hle_thread.c	623	623	DM_PROF_OUT	getenv
+환경 변수	DM_PROF_OUT	복수 판독	host/dm/host/hle_thread.c	623	623	DM_PROF_OUT	getenv
+환경 변수	DM_PSO_PREBUILD	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	7268	7268	DM_PSO_PREBUILD	getenv
+환경 변수	DM_PSO_PREBUILD	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	7278	7278	DM_PSO_PREBUILD	getenv
+환경 변수	DM_PSO_PREBUILD	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	7589	7589	DM_PSO_PREBUILD	getenv
+환경 변수	DM_PSO_PREBUILD_THREADS	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	7271	7271	DM_PSO_PREBUILD_THREADS	getenv
+환경 변수	DM_PSO_PREBUILD_THREADS	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	7271	7271	DM_PSO_PREBUILD_THREADS	getenv
+환경 변수	DM_ROMFS	복수 판독	host/dm/host/hle_web.c	42	42	DM_ROMFS	getenv
+환경 변수	DM_ROMFS	복수 판독	host/dm/host/loader.c	682	682	DM_ROMFS	getenv
+환경 변수	DM_ROMFS	복수 판독	host/dm/host/loader.c	683	683	DM_ROMFS	getenv
+환경 변수	DM_ROMFS_OVERLAY	복수 판독	host/dm/host/hle_fs.c	200	200	DM_ROMFS_OVERLAY	getenv
+환경 변수	DM_ROMFS_OVERLAY	복수 판독	host/dm/host/hle_fs.c	485	485	DM_ROMFS_OVERLAY	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4377	4377	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4377	4377	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/hle_cheats.c	1857	1857	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/hle_fs.c	115	115	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/hle_fs.c	115	115	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/hle_web.c	42	42	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/probe.c	105	105	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/host/probe.c	105	105	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_core.c	470	470	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_core.c	484	484	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_exec.c	2184	2184	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_exec.c	2425	2425	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_exec.c	3015	3015	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_exec.c	3123	3123	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_present.c	1081	1081	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_shader.c	30	30	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/gfx_vk_shader.c	167	167	DM_ROOT	getenv
+환경 변수	DM_ROOT	복수 판독	host/dm/windows/perf_overlay_win.c	276	276	DM_ROOT	getenv
+환경 변수	DM_RUMBLE	복수 판독	host/dm/host/haptics_apple.m	410	410	DM_RUMBLE	getenv
+환경 변수	DM_RUMBLE	복수 판독	host/dm/windows/front_win.c	104	104	DM_RUMBLE	getenv
+환경 변수	DM_RUMBLE_GAIN	복수 판독	host/dm/host/haptics_apple.m	406	406	DM_RUMBLE_GAIN	getenv
+환경 변수	DM_RUMBLE_GAIN	복수 판독	host/dm/windows/front_win.c	102	102	DM_RUMBLE_GAIN	getenv
+환경 변수	DM_RUMBLE_LOG	복수 판독	host/dm/host/hle_hid.c	745	745	DM_RUMBLE_LOG	getenv
+환경 변수	DM_RUMBLE_LOG	복수 판독	host/dm/host/hle_hid.c	764	764	DM_RUMBLE_LOG	getenv
+환경 변수	DM_RUMBLE_LOG	복수 판독	host/dm/host/hle_hid.c	770	770	DM_RUMBLE_LOG	getenv
+환경 변수	DM_RUMBLE_MIN	복수 판독	host/dm/host/haptics_apple.m	408	408	DM_RUMBLE_MIN	getenv
+환경 변수	DM_RUMBLE_MIN	복수 판독	host/dm/windows/front_win.c	103	103	DM_RUMBLE_MIN	getenv
+환경 변수	DM_S39	복수 판독	source/src/core/arm/nce/patcher.cpp	1894	1894	DM_S39	getenv
+환경 변수	DM_S39	복수 판독	source/src/core/nvn/nvn_gate.cpp	443	443	DM_S39	getenv
+환경 변수	DM_SAVE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4509	4509	DM_SAVE	getenv
+환경 변수	DM_SAVE	복수 판독	host/dm/host/hle_fs.c	651	651	DM_SAVE	getenv
+환경 변수	DM_SAVE	복수 판독	host/dm/host/hle_fs.c	664	664	DM_SAVE	getenv
+환경 변수	DM_SAVE	복수 판독	host/dm/mac/launcher.c	228	228	DM_SAVE	getenv
+환경 변수	DM_SAVE_SYNC	복수 판독	host/dm/host/save_sync.c	335	335	DM_SAVE_SYNC	getenv
+환경 변수	DM_SAVE_SYNC	복수 판독	host/dm/ios/Sources/CloudSaves.m	69	69	DM_SAVE_SYNC	getenv
+환경 변수	DM_SAVE_SYNC	복수 판독	host/dm/mac/launcher.c	141	141	DM_SAVE_SYNC	getenv
+환경 변수	DM_SF_TRACE	복수 판독	host/dm/host/hle_sf.c	114	114	DM_SF_TRACE	getenv
+환경 변수	DM_SF_TRACE	복수 판독	host/dm/host/hle_sf.c	114	114	DM_SF_TRACE	getenv
+환경 변수	DM_SYMCHECK	복수 판독	host/dm/host/loader.c	115	115	DM_SYMCHECK	getenv
+환경 변수	DM_SYMCHECK	복수 판독	host/dm/host/loader.c	877	877	DM_SYMCHECK	getenv
+환경 변수	DM_TOUCH_LOG	복수 판독	host/dm/host/hle_touch.c	75	75	DM_TOUCH_LOG	getenv
+환경 변수	DM_TOUCH_LOG	복수 판독	host/dm/host/hle_touch.c	170	170	DM_TOUCH_LOG	getenv
+환경 변수	DM_VK_ALPHA	복수 판독	host/dm/windows/gfx_vk_exec.c	888	888	DM_VK_ALPHA	getenv
+환경 변수	DM_VK_ALPHA	복수 판독	host/dm/windows/gfx_vk_shader.c	1069	1069	DM_VK_ALPHA	getenv
+환경 변수	DM_VK_CHECKPOINTS	복수 판독	host/dm/windows/gfx_vk_exec.c	1721	1721	DM_VK_CHECKPOINTS	getenv
+환경 변수	DM_VK_CHECKPOINTS	복수 판독	source/src/video_core/vulkan_common/vulkan_device.cpp	822	822	DM_VK_CHECKPOINTS	getenv
+환경 변수	DM_VK_COPYBACK_FULL	판독 시점 대조	host/dm/windows/gfx_vk_core.c	2967	2967	DM_VK_COPYBACK_FULL	첫 판독 결과를 저장하는 경로와 매번 읽는 경로가 함께 있음.
+환경 변수	DM_VK_COPYBACK_FULL	판독 시점 대조	host/dm/windows/gfx_vk_core.c	4467	4467	DM_VK_COPYBACK_FULL	첫 판독 결과를 저장하는 경로와 매번 읽는 경로가 함께 있음.
+환경 변수	DM_VK_COPYBACK_FULL	판독 시점 대조	host/dm/windows/gfx_vk_core.c	4472	4472	DM_VK_COPYBACK_FULL	첫 판독 결과를 저장하는 경로와 매번 읽는 경로가 함께 있음.
+환경 변수	DM_VK_COPYBACK_FULL	판독 시점 대조	host/dm/windows/gfx_vk_core.c	4484	4484	DM_VK_COPYBACK_FULL	첫 판독 결과를 저장하는 경로와 매번 읽는 경로가 함께 있음.
+환경 변수	DM_VK_COPYBACK_FULL	판독 시점 대조	host/dm/windows/gfx_vk_core.c	7433	7433	DM_VK_COPYBACK_FULL	첫 판독 결과를 저장하는 경로와 매번 읽는 경로가 함께 있음.
+환경 변수	DM_VK_FOUNDATION_F4	복수 판독	host/dm/windows/gfx_vk_tex.c	781	781	DM_VK_FOUNDATION_F4	getenv
+환경 변수	DM_VK_FOUNDATION_F4	복수 판독	source/src/video_core/vulkan_common/nvn_memory_coordinator.cpp	107	107	DM_VK_FOUNDATION_F4	getenv
+환경 변수	DM_VK_FRAME_METRICS	복수 판독	host/dm/windows/gfx_vk_core.c	7294	7294	DM_VK_FRAME_METRICS	getenv
+환경 변수	DM_VK_FRAME_METRICS	복수 판독	source/src/video_core/renderer_vulkan/nvn_streamline.cpp	637	637	DM_VK_FRAME_METRICS	getenv
+환경 변수	DM_VK_IND_KEY	복수 판독	host/dm/windows/gfx_vk_exec.c	2285	2285	DM_VK_IND_KEY	getenv
+환경 변수	DM_VK_IND_KEY	복수 판독	host/dm/windows/gfx_vk_exec.c	2297	2297	DM_VK_IND_KEY	getenv
+환경 변수	DM_VK_LOG_UPLOADS	복수 판독	host/dm/windows/gfx_vk_exec.c	331	331	DM_VK_LOG_UPLOADS	getenv
+환경 변수	DM_VK_LOG_UPLOADS	복수 판독	host/dm/windows/gfx_vk_tex.c	1607	1607	DM_VK_LOG_UPLOADS	getenv
+환경 변수	DM_VK_NAN_GUARD	복수 판독	host/dm/windows/gfx_vk_exec.c	5263	5263	DM_VK_NAN_GUARD	getenv
+환경 변수	DM_VK_NAN_GUARD	복수 판독	host/dm/windows/gfx_vk_exec.c	5263	5263	DM_VK_NAN_GUARD	getenv
+환경 변수	DM_VK_NAN_GUARD	복수 판독	source/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp	1258	1258	DM_VK_NAN_GUARD	getenv
+환경 변수	DM_VK_OOT_DLSS	복수 판독	host/dm/windows/gfx_vk_exec.c	5065	5065	DM_VK_OOT_DLSS	getenv
+환경 변수	DM_VK_OOT_DLSS	복수 판독	source/src/core/loader/nso.cpp	571	571	DM_VK_OOT_DLSS	getenv
+환경 변수	DM_VK_OOT_FLASH_FILE	복수 판독	host/dm/windows/nvn_oot_flash_log.inc	60	60	DM_VK_OOT_FLASH_FILE	_wgetenv
+환경 변수	DM_VK_OOT_FLASH_FILE	복수 판독	host/dm/windows/nvn_oot_flash_log.inc	67	67	DM_VK_OOT_FLASH_FILE	getenv
+환경 변수	DM_VK_OOT_RESFIX	복수 판독	host/dm/windows/gfx_vk_exec.c	5138	5138	DM_VK_OOT_RESFIX	getenv
+환경 변수	DM_VK_OOT_RESFIX	복수 판독	source/src/core/loader/nso.cpp	625	625	DM_VK_OOT_RESFIX	getenv
+환경 변수	DM_VK_PROF	복수 판독	host/dm/windows/gfx_vk_exec.c	6145	6145	DM_VK_PROF	getenv
+환경 변수	DM_VK_PROF	복수 판독	host/dm/windows/gfx_vk_exec.c	6159	6159	DM_VK_PROF	getenv
+환경 변수	DM_VK_REPLAYDIAG	복수 판독	host/dm/gfx/nvn/hle_nvn.c	2074	2074	DM_VK_REPLAYDIAG	getenv
+환경 변수	DM_VK_REPLAYDIAG	복수 판독	host/dm/windows/gfx_vk_exec.c	474	474	DM_VK_REPLAYDIAG	getenv
+환경 변수	DM_VK_SLOWSUB	복수 판독	host/dm/windows/gfx_vk_core.c	7309	7309	DM_VK_SLOWSUB	getenv
+환경 변수	DM_VK_SLOWSUB	복수 판독	source/src/video_core/renderer_vulkan/vk_swapchain.cpp	41	41	DM_VK_SLOWSUB	getenv
+환경 변수	DM_VK_SPV_DIR	복수 판독	host/dm/windows/gfx_vk_shader.c	933	933	DM_VK_SPV_DIR	getenv
+환경 변수	DM_VK_SPV_DIR	복수 판독	host/dm/windows/gfx_vk_shader.c	944	944	DM_VK_SPV_DIR	getenv
+환경 변수	DM_VK_VALIDATE	복수 판독	host/dm/windows/gfx_vk_core.c	325	325	DM_VK_VALIDATE	getenv
+환경 변수	DM_VK_VALIDATE	복수 판독	host/dm/windows/gfx_vk_core.c	325	325	DM_VK_VALIDATE	getenv
+환경 변수	DM_WINDOW_TOP	복수 판독	host/dm/host/front_mac.m	1350	1350	DM_WINDOW_TOP	getenv
+환경 변수	DM_WINDOW_TOP	복수 판독	host/dm/host/front_mac.m	1350	1350	DM_WINDOW_TOP	getenv
+환경 변수	DM_XV_FILE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	3823	3823	DM_XV_FILE	getenv
+환경 변수	DM_XV_FILE	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	3847	3847	DM_XV_FILE	getenv
+환경 변수	EDEN_GPU_STALL_TRACE	복수 판독	source/src/video_core/renderer_vulkan/renderer_vulkan.cpp	678	678	EDEN_GPU_STALL_TRACE	getenv
+환경 변수	EDEN_GPU_STALL_TRACE	복수 판독	source/src/video_core/renderer_vulkan/vk_master_semaphore.cpp	35	35	EDEN_GPU_STALL_TRACE	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/engines/kepler_compute.cpp	66	66	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/engines/kepler_compute.cpp	255	255	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/engines/kepler_compute.cpp	281	281	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/engines/kepler_compute.cpp	324	324	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/macro.cpp	1498	1498	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/shader_environment.cpp	824	824	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NATIVE_DRAW_DIAGNOSTICS	복수 판독	source/src/video_core/shader_environment.cpp	1040	1040	EDEN_NATIVE_DRAW_DIAGNOSTICS	getenv
+환경 변수	EDEN_NX2_EXPERIMENTAL_GEOMETRY	복수 판독	source/src/video_core/nvn/nvn_shader_env.cpp	207	207	EDEN_NX2_EXPERIMENTAL_GEOMETRY	getenv
+환경 변수	EDEN_NX2_EXPERIMENTAL_GEOMETRY	복수 판독	source/src/video_core/shader_environment.cpp	754	754	EDEN_NX2_EXPERIMENTAL_GEOMETRY	getenv
+환경 변수	EDEN_NX2_FRAME_CAPTURE	복수 판독	source/src/core/hle/service/nx2_gsv.h	2693	2693	EDEN_NX2_FRAME_CAPTURE	getenv
+환경 변수	EDEN_NX2_FRAME_CAPTURE	복수 판독	source/src/core/hle/service/nx2_gsv.h	2740	2740	EDEN_NX2_FRAME_CAPTURE	getenv
+환경 변수	EDEN_NX2_MEM_TRACE	복수 판독	source/src/core/hle/kernel/svc/svc_info.cpp	375	375	EDEN_NX2_MEM_TRACE	getenv
+환경 변수	EDEN_NX2_MEM_TRACE	복수 판독	source/src/core/hle/kernel/svc/svc_physical_memory.cpp	154	154	EDEN_NX2_MEM_TRACE	getenv
+환경 변수	EDEN_NX2_MME_DUMP	복수 판독	source/src/video_core/engines/kepler_compute.cpp	156	156	EDEN_NX2_MME_DUMP	getenv
+환경 변수	EDEN_NX2_MME_DUMP	복수 판독	source/src/video_core/engines/kepler_compute.cpp	247	247	EDEN_NX2_MME_DUMP	getenv
+환경 변수	EDEN_NX2_MME_JIT	복수 판독	source/src/video_core/engines/kepler_compute.cpp	183	183	EDEN_NX2_MME_JIT	getenv
+환경 변수	EDEN_NX2_MME_JIT	복수 판독	source/src/video_core/gpu_split.cpp	177	177	EDEN_NX2_MME_JIT	getenv
+환경 변수	EDEN_NX2_MME_JIT	복수 판독	source/src/video_core/macro.cpp	1424	1424	EDEN_NX2_MME_JIT	getenv
+환경 변수	EDEN_NX2_MME_MEMO	복수 판독	source/src/video_core/engines/kepler_compute.cpp	208	208	EDEN_NX2_MME_MEMO	getenv
+환경 변수	EDEN_NX2_MME_MEMO	복수 판독	source/src/video_core/macro.cpp	1449	1449	EDEN_NX2_MME_MEMO	getenv
+환경 변수	EDEN_NX2_PB_CHECK	복수 판독	source/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp	434	434	EDEN_NX2_PB_CHECK	getenv
+환경 변수	EDEN_NX2_PB_CHECK	복수 판독	source/src/video_core/dma_pusher.h	344	344	EDEN_NX2_PB_CHECK	getenv
+환경 변수	EDEN_NX2_SEM_WATCH	복수 판독	source/src/video_core/dma_pusher.h	340	340	EDEN_NX2_SEM_WATCH	getenv
+환경 변수	EDEN_NX2_SEM_WATCH	복수 판독	source/src/video_core/engines/kepler_compute.cpp	145	145	EDEN_NX2_SEM_WATCH	getenv
+환경 변수	EDEN_NX2_SEM_WATCH	복수 판독	source/src/video_core/engines/kepler_compute.cpp	389	389	EDEN_NX2_SEM_WATCH	getenv
+환경 변수	EDEN_NX2_SEM_WATCH	복수 판독	source/src/video_core/engines/kepler_compute.cpp	417	417	EDEN_NX2_SEM_WATCH	getenv
+환경 변수	EDEN_NX2_SEM_WATCH	복수 판독	source/src/video_core/engines/puller.cpp	392	392	EDEN_NX2_SEM_WATCH	getenv
+환경 변수	EDEN_NX2_SHADER_DUMP	복수 판독	source/src/video_core/shader_cache.cpp	150	150	EDEN_NX2_SHADER_DUMP	getenv
+환경 변수	EDEN_NX2_SHADER_DUMP	복수 판독	source/src/video_core/shader_environment.cpp	637	637	EDEN_NX2_SHADER_DUMP	getenv
+환경 변수	EDEN_NX2_SHADER_DUMP	복수 판독	source/src/video_core/shader_environment.cpp	680	680	EDEN_NX2_SHADER_DUMP	getenv
+환경 변수	EDEN_NX2_SHADER_DUMP	복수 판독	source/src/video_core/shader_environment.cpp	770	770	EDEN_NX2_SHADER_DUMP	getenv
+환경 변수	EDEN_NX2_SHADER_DUMP	복수 판독	source/src/video_core/shader_environment.cpp	883	883	EDEN_NX2_SHADER_DUMP	getenv
+환경 변수	EDEN_SHADER_RECORD	복수 판독	source/src/video_core/renderer_vulkan/shader_record.h	43	43	EDEN_SHADER_RECORD	getenv
+환경 변수	EDEN_SHADER_RECORD	복수 판독	source/src/video_core/vulkan_common/vulkan_device.cpp	103	103	EDEN_SHADER_RECORD	getenv
+환경 변수	EDEN_WFI_DEFER	복수 판독	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h	147	147	EDEN_WFI_DEFER	getenv
+환경 변수	EDEN_WFI_DEFER	복수 판독	source/src/video_core/renderer_vulkan/vk_fragment_barrier.h	166	166	EDEN_WFI_DEFER	getenv
+환경 변수	HOME	복수 판독	host/dm/gfx/nvn/nvn_mtl.m	4377	4377	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/hle_fs.c	115	115	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/hle_web.c	48	48	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/memstat.m	110	110	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/memstat.m	110	110	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/memstat.m	152	152	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/memstat.m	152	152	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/probe.c	105	105	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/host/save_sync.c	339	339	HOME	getenv
+환경 변수	HOME	복수 판독	host/dm/mac/launcher.c	184	184	HOME	getenv
+환경 변수	HOME	복수 판독	source/src/common/fs/path_util.cpp	345	345	HOME	getenv
+환경 변수	NXN1X_DLSS_AUDIT_FRAME	복수 판독	host/dm/windows/gfx_vk_exec.c	4605	4605	NXN1X_DLSS_AUDIT_FRAME	getenv
+환경 변수	NXN1X_DLSS_AUDIT_FRAME	복수 판독	host/dm/windows/gfx_vk_exec.c	4688	4688	NXN1X_DLSS_AUDIT_FRAME	getenv
+환경 변수	NXN1X_DLSS_AUDIT_FRAME	복수 판독	host/dm/windows/gfx_vk_present.c	1243	1243	NXN1X_DLSS_AUDIT_FRAME	getenv
+환경 변수	NXN1X_DRAWPROF	복수 판독	host/dm/windows/gfx_vk_exec.c	4223	4223	NXN1X_DRAWPROF	getenv
+환경 변수	NXN1X_DRAWPROF	복수 판독	host/dm/windows/gfx_vk_exec.c	7102	7102	NXN1X_DRAWPROF	getenv
+환경 변수	NXN1X_HWA_POOLDIAG	복수 판독	source/src/core/nvn/sv1.cpp	425	425	NXN1X_HWA_POOLDIAG	getenv
+환경 변수	NXN1X_HWA_POOLDIAG	복수 판독	source/src/core/nvn/sv1.cpp	562	562	NXN1X_HWA_POOLDIAG	getenv
+환경 변수	NXN1X_LSFG_BISECT	복수 판독	source/src/video_core/renderer_vulkan/renderer_vulkan.cpp	101	101	NXN1X_LSFG_BISECT	getenv
+환경 변수	NXN1X_LSFG_BISECT	복수 판독	source/src/video_core/renderer_vulkan/vk_lsfg_arm64.cpp	79	79	NXN1X_LSFG_BISECT	getenv
+환경 변수	NXN1X_S49	복수 판독	host/dm/gfx/nvn/hle_nvn.c	979	979	NXN1X_S49	getenv
+환경 변수	NXN1X_S49	복수 판독	source/src/core/hle/kernel/svc/svc_thread.cpp	98	98	NXN1X_S49	getenv
+환경 변수	NXN1X_S49	복수 판독	source/src/core/hle/kernel/svc/svc_thread.cpp	364	364	NXN1X_S49	getenv
+환경 변수	NXN1X_S49	복수 판독	source/src/core/s49_probe.h	24	24	NXN1X_S49	getenv
+환경 변수	NXN1X_VSRES_DIAG	복수 판독	host/dm/windows/gfx_vk_eden.inc	1335	1335	NXN1X_VSRES_DIAG	getenv
+환경 변수	NXN1X_VSRES_DIAG	복수 판독	host/dm/windows/gfx_vk_exec.c	7101	7101	NXN1X_VSRES_DIAG	getenv
+환경 변수	QT_QPA_PLATFORM	복수 판독	source/src/yuzu/main.cpp	196	196	QT_QPA_PLATFORM	qEnvironmentVariableIsEmpty
+환경 변수	QT_QPA_PLATFORM	복수 판독	source/src/yuzu/main_window.cpp	4506	4506	QT_QPA_PLATFORM	qgetenv
+환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_openssl.cpp	422	422	SSLKEYLOGFILE	getenv
+환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_schannel.cpp	55	55	SSLKEYLOGFILE	getenv
+환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_securetransport.cpp	67	67	SSLKEYLOGFILE	getenv

@@ -290,20 +290,12 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     // This needs to be after LoadFromMetadata so we can use the process entry point.
 #ifdef HAS_NCE
     if (Settings::IsNceEnabled()) {
-#if defined(_WIN32)
         // Preserve original ordinary guest-x18 words before generated NCE relocation rewrites.
         const auto x18_sites = Core::NCE::X18SitePatcher::Collect(program_image, code);
-#endif
         patch.RelocateAndCopy(process.GetEntryPoint(), code, program_image,
-                              &process.GetPostHandlers()
-#if defined(_WIN32)
-                                   , &process.GetWindowsPatchRecoveryForLoad()
-#endif
-                                   );
-#if defined(_WIN32)
+                              &process.GetPostHandlers(), &process.GetWindowsPatchRecoveryForLoad());
         Core::NCE::X18SitePatcher::Apply(process.GetEntryPoint(), code, program_image, x18_sites,
                                          process.GetPostHandlers());
-#endif
     }
 #endif
 

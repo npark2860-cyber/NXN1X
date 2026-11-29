@@ -280,6 +280,7 @@ GraphicsPipeline::GraphicsPipeline(
       pipeline_cache(pipeline_cache_), scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spv_modules{std::move(stages)} {
+    render_pass_cache_ptr = &render_pass_cache;   // quickpipe
     const S67::Front s67f = S67::Take();   // s67: CreateGraphicsPipeline's front-end times on this thread
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
@@ -339,7 +340,7 @@ GraphicsPipeline::GraphicsPipeline(
         const int64_t s67_run = S67::Now(); S67::g_driver_ns = -1;   // s67: the build starts on its thread
 #if defined(NXN1X_NVN_HOST)
         if(nvnh_guard_enabled() && nvnh_memory_stopped()) {
-            for(auto& module:spv_modules) module.reset();
+            NvnReleaseModules();
             std::scoped_lock lock{build_mutex}; is_built=true; build_condvar.notify_all();
             if(shader_notify) shader_notify->MarkShaderComplete();
             return;
@@ -366,9 +367,7 @@ GraphicsPipeline::GraphicsPipeline(
                          key.unique_hashes[2], key.unique_hashes[3], key.unique_hashes[4],
                          key.unique_hashes[5], static_cast<u32>(key.state.topology.Value()));
             S67::Report(key.Hash(), key.unique_hashes, static_cast<u32>(key.state.topology.Value()), s67f, s67_enq, s67_run, false);   // s67
-            for (auto& module : spv_modules) {
-                module.reset();
-            }
+            NvnReleaseModules();
             std::scoped_lock lock{build_mutex};
             is_built = true;
             build_condvar.notify_all();
@@ -387,9 +386,7 @@ GraphicsPipeline::GraphicsPipeline(
         // The modules are only needed to create the pipeline. Keeping ~15k of them alive fills
         // a size class of the Adreno driver's small-object pool (32768 entries); its allocator
         // never unlocks a full class, which eventually deadlocks a pipeline worker (TotK freeze).
-        for (auto& module : spv_modules) {
-            module.reset();
-        }
+        NvnReleaseModules();
 
         std::scoped_lock lock{build_mutex};
         is_built = true;
@@ -816,7 +813,36 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     return true;
 }
 
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+void GraphicsPipeline::NvnReleaseModules() {
+    std::scoped_lock lock{quick_mutex};
+    for (auto& module : spv_modules) {
+        module.reset();
+    }
+    modules_gone = true;
+}
+
+VkPipeline GraphicsPipeline::NvnQuickPipeline() {
+    if (IsBuilt()) {
+        return *pipeline;
+    }
+    std::scoped_lock lock{quick_mutex};
+    if (quick_pipeline) {
+        return *quick_pipeline;
+    }
+    if (modules_gone || quick_failed) {
+        return VK_NULL_HANDLE;
+    }
+    try {
+        MakePipeline(render_pass_cache_ptr->Get(MakeRenderPassKey(key.state, device)), true);
+    } catch (const vk::Exception& exception) {
+        quick_failed = true;
+        LOG_WARNING(Render_Vulkan, "quickpipe: the quick pipeline failed ({}): its draw waits for the full one", exception.what());
+        return VK_NULL_HANDLE;
+    }
+    return *quick_pipeline;
+}
+
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool quick) {
     FixedPipelineState::DynamicState dynamic{};
     if (!key.state.extended_dynamic_state) {
         dynamic = key.state.dynamic_state;
@@ -1232,9 +1258,12 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     if (uses_descriptor_buffer) {
         flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     }
+    if (quick) {   // quickpipe: no optimizer and no pipeline cache (the full build stores the optimized one)
+        flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    }
 
     const int64_t s67_d0 = S67::Now();   // s67: the driver call alone
-    pipeline = device.GetLogical().CreateGraphicsPipeline({
+    (quick ? quick_pipeline : pipeline) = device.GetLogical().CreateGraphicsPipeline({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
         .flags = flags,
@@ -1254,8 +1283,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .subpass = 0,
         .basePipelineHandle = nullptr,
         .basePipelineIndex = 0,
-    }, *pipeline_cache);
-    S67::g_driver_ns = S67::Now() - s67_d0;   // s67
+    }, quick ? VK_NULL_HANDLE : *pipeline_cache);
+    if (!quick) {
+        S67::g_driver_ns = S67::Now() - s67_d0;   // s67
+    }
 
     // Log graphics pipeline creation
     if (GPU::Logging::IsActive()) {

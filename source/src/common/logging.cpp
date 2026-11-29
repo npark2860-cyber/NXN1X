@@ -13,9 +13,6 @@
 #include <regex>
 #include <thread>
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
 #ifdef _WIN32
 #include <windows.h> // For OutputDebugStringW
 #else
@@ -259,7 +256,6 @@ struct FileBackend final : public Backend {
             return;
 
         auto message = FormatLogMessage(entry);
-#ifndef __ANDROID__
         if (Settings::values.censor_username.GetValue()) {
             // This must be a static otherwise it would get checked on EVERY
             // instance of logging an entry...
@@ -275,7 +271,6 @@ struct FileBackend final : public Backend {
             if (!username.empty())
                 boost::replace_all(message, username, "user");
         }
-#endif
         bytes_written += file->WriteSpan(std::span<const char>{message.begin(), message.end()});
 
         // Option to log each line rather than 4k buffers
@@ -342,29 +337,6 @@ struct DebuggerBackend final : public Backend {
     void Flush() noexcept override {}
 };
 #endif
-#ifdef __ANDROID__
-/// @brief Backend that writes to the Android logcat
-struct LogcatBackend : public Backend {
-    explicit LogcatBackend() noexcept = default;
-    ~LogcatBackend() noexcept override = default;
-    void Write(const Entry& entry) noexcept override {
-        android_LogPriority android_log_priority = [&]() {
-            switch (entry.log_level) {
-            case Level::Debug: return ANDROID_LOG_DEBUG;
-            case Level::Info: return ANDROID_LOG_INFO;
-            case Level::Warning: return ANDROID_LOG_WARN;
-            case Level::Error: return ANDROID_LOG_ERROR;
-            case Level::Critical: return ANDROID_LOG_FATAL;
-            case Level::Count:
-            case Level::Trace: return ANDROID_LOG_VERBOSE;
-            }
-        }();
-        auto const df = GetDirectFormatArgs(entry);
-        __android_log_print(android_log_priority, "YuzuNative", CCB_PRINTF_FMT, df.time_seconds, df.time_fractional, df.class_name, df.level_name, entry.filename, entry.line_num, entry.function, entry.message);
-    }
-    void Flush() noexcept override {}
-};
-#endif
 
 /// @brief Static state as a singleton.
 struct Impl {
@@ -382,9 +354,6 @@ struct Impl {
 #ifdef _WIN32
         lambda(static_cast<Backend&>(debugger_backend));
 #endif
-#ifdef __ANDROID__
-        lambda(static_cast<Backend&>(lc_backend));
-#endif
     }
 
     Filter filter;
@@ -395,9 +364,6 @@ struct Impl {
 #endif
 #ifdef _WIN32
     DebuggerBackend debugger_backend{};
-#endif
-#ifdef __ANDROID__
-    LogcatBackend lc_backend{};
 #endif
     std::chrono::steady_clock::time_point time_origin{std::chrono::steady_clock::now()};
 };

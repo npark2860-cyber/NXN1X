@@ -222,6 +222,10 @@ enum class Attribute : u64 {
     SRIR_ATTRIBUTE_ELEM(FixedFncTexture9R, 230) \
     SRIR_ATTRIBUTE_ELEM(FixedFncTexture9Q, 231) \
     SRIR_ATTRIBUTE_ELEM(ViewportMask, 232) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordU, 238) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordV, 239) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordNoPerspU, 240) \
+    SRIR_ATTRIBUTE_ELEM(BaryCoordNoPerspV, 241) \
     SRIR_ATTRIBUTE_ELEM(FrontFace, 255) \
     /* Implementation attributes */ \
     SRIR_ATTRIBUTE_ELEM(BaseInstance, 256) \

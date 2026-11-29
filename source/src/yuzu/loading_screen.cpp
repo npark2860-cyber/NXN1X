@@ -4,120 +4,146 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <limits>
 #include <QBuffer>
-#include <QByteArray>
+#include <QFontDatabase>
 #include <QGraphicsOpacityEffect>
-#include <QIODevice>
 #include <QImage>
-#include <QPainter>
-#include <QPixmap>
 #include <QPropertyAnimation>
-#include <QStyleOption>
-#include <ankerl/unordered_dense.h>
+#include <QResizeEvent>
+#include <QStyle>
+#include <QTime>
 #include "core/frontend/framebuffer_layout.h"
 #include "core/loader/loader.h"
 #include "ui_loading_screen.h"
 #include "video_core/rasterizer_interface.h"
 #include "yuzu/loading_screen.h"
+#include "yuzu/util/util.h"
 
-// Mingw seems to not have QMovie at all. If QMovie is missing then use a single frame instead of an
-// showing the full animation
-#if !YUZU_QT_MOVIE_MISSING
+#ifndef YUZU_QT_MOVIE_MISSING
 #include <QMovie>
 #endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
-constexpr char PROGRESSBAR_STYLE_PREPARE[] = R"(
-QProgressBar {}
-QProgressBar::chunk {})";
+namespace {
 
-constexpr char PROGRESSBAR_STYLE_BUILD[] = R"(
-QProgressBar {
-  background-color: black;
-  border: 2px solid white;
-  border-radius: 4px;
-  padding: 2px;
+bool MotionEnabled(const QWidget* widget) {
+#ifdef Q_OS_WIN
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && !enabled) {
+        return false;
+    }
+#endif
+    return widget->style()->styleHint(QStyle::SH_Widget_Animate, nullptr, widget) &&
+           widget->style()->styleHint(QStyle::SH_Widget_Animation_Duration, nullptr, widget) > 0;
 }
-QProgressBar::chunk {
-  background-color: #ff3c28;
-  width: 1px;
-})";
 
-constexpr char PROGRESSBAR_STYLE_COMPLETE[] = R"(
-QProgressBar {
-  background-color: #0ab9e6;
-  border: 2px solid white;
-  border-radius: 4px;
-  padding: 2px;
+QSize CornerArtSize(QSize size) {
+    constexpr QSize bounds{120, 42};
+    return size.width() > bounds.width() || size.height() > bounds.height()
+               ? size.scaled(bounds, Qt::KeepAspectRatio)
+               : size;
 }
-QProgressBar::chunk {
-  background-color: #ff3c28;
-})";
+
+void SetCornerArt(QLabel* label, const std::vector<u8>& buffer) {
+    const QPixmap pixmap = QPixmap::fromImage(QImage::fromData(QByteArrayView(buffer)));
+    if (!pixmap.isNull()) {
+        label->setPixmap(pixmap.scaled(CornerArtSize(pixmap.size()), Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation));
+        label->show();
+    }
+}
+
+} // namespace
 
 LoadingScreen::LoadingScreen(QWidget* parent)
     : QWidget(parent), ui(std::make_unique<Ui::LoadingScreen>()),
       previous_stage(VideoCore::LoadCallbackStage::Complete) {
     ui->setupUi(this);
+    setAttribute(Qt::WA_StyledBackground);
     setMinimumSize(Layout::MinimumSize::Width, Layout::MinimumSize::Height);
+    auto policy = ui->progress_bar->sizePolicy();
+    policy.setRetainSizeWhenHidden(true);
+    ui->progress_bar->setSizePolicy(policy);
 
-    // Create a fade out effect to hide this loading screen widget.
-    // When fading opacity, it will fade to the parent widgets background color, which is why we
-    // create an internal widget named fade_widget that we use the effect on, while keeping the
-    // loading screen widget's background color black. This way we can create a fade to black effect
+    // Composite the scene only during the short handoff to the first game frame.
     opacity_effect = new QGraphicsOpacityEffect(this);
     opacity_effect->setOpacity(1);
+    opacity_effect->setEnabled(false);
     ui->fade_parent->setGraphicsEffect(opacity_effect);
     fadeout_animation = std::make_unique<QPropertyAnimation>(opacity_effect, "opacity");
-    fadeout_animation->setDuration(500);
-    fadeout_animation->setStartValue(1);
-    fadeout_animation->setEndValue(0);
-    fadeout_animation->setEasingCurve(QEasingCurve::OutBack);
-
-    // After the fade completes, hide the widget and reset the opacity
-    connect(fadeout_animation.get(), &QPropertyAnimation::finished, [this] {
+    fadeout_animation->setStartValue(1.0);
+    fadeout_animation->setEndValue(0.0);
+    fadeout_animation->setEasingCurve(QEasingCurve::InQuad);
+    connect(fadeout_animation.get(), &QPropertyAnimation::finished, this, [this] {
         hide();
-        opacity_effect->setOpacity(1);
         emit Hidden();
     });
     connect(this, &LoadingScreen::LoadProgress, this, &LoadingScreen::OnLoadProgress,
             Qt::QueuedConnection);
     qRegisterMetaType<VideoCore::LoadCallbackStage>();
-
-    stage_translations = {
-        {VideoCore::LoadCallbackStage::Prepare, tr("Loading...")},
-        {VideoCore::LoadCallbackStage::Build, tr("Loading Shaders %1 / %2")},
-        {VideoCore::LoadCallbackStage::Complete, tr("Launching...")},
-    };
-    progressbar_style = {
-        {VideoCore::LoadCallbackStage::Prepare, PROGRESSBAR_STYLE_PREPARE},
-        {VideoCore::LoadCallbackStage::Build, PROGRESSBAR_STYLE_BUILD},
-        {VideoCore::LoadCallbackStage::Complete, PROGRESSBAR_STYLE_COMPLETE},
-    };
 }
 
 LoadingScreen::~LoadingScreen() = default;
 
+void LoadingScreen::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    constexpr int status_gap = 16;
+    const int top = LoadingArtwork::WordmarkBottom(event->size()) + status_gap;
+    ui->scene_layout->setRowStretch(0, top);
+    ui->scene_layout->setRowStretch(1, std::max(1, event->size().height() - top));
+}
+
 void LoadingScreen::Prepare(Loader::AppLoader& loader) {
+    Clear();
+    static const QStringList status_families = [] {
+        // The Std family covers Latin and numbers. Supply the matching Korean glyphs locally.
+        QStringList families{GetPretendardFamily()};
+        const int id =
+            QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/LoadingHangul-Medium.otf"));
+        if (id >= 0) {
+            families.append(QFontDatabase::applicationFontFamilies(id));
+        }
+        return families;
+    }();
+    QFont status_font{status_families};
+    status_font.setWeight(QFont::Medium);
+    status_font.setPixelSize(14);
+    ui->stage->setFont(status_font);
+    status_font.setPixelSize(12);
+    ui->value->setFont(status_font);
+    animate = MotionEnabled(this);
+    ui->artwork->Begin(animate);
     std::vector<u8> buffer;
-    if (loader.ReadBanner(buffer) == Loader::ResultStatus::Success) {
-#ifdef YUZU_QT_MOVIE_MISSING
-        QPixmap map;
-        map.loadFromData(buffer.data(), buffer.size());
-        ui->banner->setPixmap(map);
-#else
-        backing_mem = std::make_unique<QByteArray>(reinterpret_cast<char*>(buffer.data()),
-                                                   static_cast<int>(buffer.size()));
-        backing_buf = std::make_unique<QBuffer>(backing_mem.get());
-        backing_buf->open(QIODevice::ReadOnly);
-        animation = std::make_unique<QMovie>(backing_buf.get(), QByteArray());
-        animation->start();
-        ui->banner->setMovie(animation.get());
+    if (loader.ReadBanner(buffer) == Loader::ResultStatus::Success && !buffer.empty()) {
+#ifndef YUZU_QT_MOVIE_MISSING
+        if (animate) {
+            backing_buf = std::make_unique<QBuffer>();
+            backing_buf->setData(reinterpret_cast<const char*>(buffer.data()),
+                                 static_cast<qsizetype>(buffer.size()));
+            backing_buf->open(QIODevice::ReadOnly);
+            animation = std::make_unique<QMovie>(backing_buf.get());
+            if (animation->jumpToFrame(0)) {
+                animation->setScaledSize(CornerArtSize(animation->currentPixmap().size()));
+                ui->banner->setMovie(animation.get());
+                ui->banner->show();
+                animation->start();
+            }
+        }
 #endif
-        buffer.clear();
+        if (ui->banner->isHidden()) {
+            SetCornerArt(ui->banner, buffer);
+        }
     }
-    if (loader.ReadLogo(buffer) == Loader::ResultStatus::Success) {
-        QPixmap map;
-        map.loadFromData(buffer.data(), static_cast<uint>(buffer.size()));
-        ui->logo->setPixmap(map);
+    buffer.clear();
+    if (loader.ReadLogo(buffer) == Loader::ResultStatus::Success && !buffer.empty()) {
+        SetCornerArt(ui->logo, buffer);
     }
 
     slow_shader_compile_start = false;
@@ -125,81 +151,72 @@ void LoadingScreen::Prepare(Loader::AppLoader& loader) {
 }
 
 void LoadingScreen::OnLoadComplete() {
-    fadeout_animation->start(QPropertyAnimation::KeepWhenStopped);
+    opacity_effect->setEnabled(animate);
+    fadeout_animation->setDuration(animate ? 180 : 0);
+    fadeout_animation->start();
 }
 
 void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size_t value,
                                    std::size_t total) {
+    using Stage = VideoCore::LoadCallbackStage;
     using namespace std::chrono;
     const auto now = steady_clock::now();
-    // reset the timer if the stage changes
     if (stage != previous_stage) {
-        ui->progress_bar->setStyleSheet(QString::fromUtf8(progressbar_style[stage]));
-        // Hide the progress bar during the prepare stage
-        if (stage == VideoCore::LoadCallbackStage::Prepare) {
-            ui->progress_bar->hide();
-        } else {
-            ui->progress_bar->show();
-        }
-        previous_stage = stage;
-        // reset back to fast shader compiling since the stage changed
         slow_shader_compile_start = false;
+        previous_time = now;
+        previous_stage = stage;
     }
-    // update the max of the progress bar if the number of shaders change
-    if (total != previous_total) {
-        ui->progress_bar->setMaximum(static_cast<int>(total));
-        previous_total = total;
-    }
-    // Reset the progress bar ranges if compilation is done
-    if (stage == VideoCore::LoadCallbackStage::Complete) {
+
+    const bool has_count = (stage == Stage::Build || stage == Stage::Warm) && total > 0;
+    QString estimate;
+    if (has_count) {
+        value = std::min(value, total);
+        ui->stage->setText(tr("Loading Shaders %1 / %2").arg(value).arg(total));
+        const int maximum =
+            static_cast<int>(std::min<std::size_t>(total, std::numeric_limits<int>::max()));
+        ui->progress_bar->setRange(0, maximum);
+        ui->progress_bar->setValue(
+            total == static_cast<std::size_t>(maximum)
+                ? static_cast<int>(value)
+                : static_cast<int>(static_cast<double>(value) / total * maximum));
+
+        if (now - previous_time > milliseconds{50} || slow_shader_compile_start) {
+            if (!slow_shader_compile_start || value < slow_shader_first_value) {
+                slow_shader_start = now;
+                slow_shader_first_value = value;
+                slow_shader_compile_start = true;
+            }
+            const auto elapsed = now - slow_shader_start;
+            if (elapsed > seconds{1} && value > slow_shader_first_value && value < total) {
+                const double remaining = duration<double>(elapsed).count() * (total - value) /
+                                         (value - slow_shader_first_value);
+                const int seconds_left = static_cast<int>(std::min(remaining + 1, 86399.0));
+                estimate = tr("Estimated Time %1")
+                               .arg(QTime(0, 0)
+                                        .addSecs(seconds_left)
+                                        .toString(seconds_left >= 3600 ? QStringLiteral("hh:mm:ss")
+                                                                       : QStringLiteral("mm:ss")));
+            }
+        }
+    } else {
+        ui->stage->setText(stage == Stage::Complete ? tr("Launching...") : tr("Loading..."));
         ui->progress_bar->setRange(0, 0);
     }
-
-    QString estimate;
-    // If there's a drastic slowdown in the rate, then display an estimate
-    if (now - previous_time > milliseconds{50} || slow_shader_compile_start) {
-        if (!slow_shader_compile_start) {
-            slow_shader_start = steady_clock::now();
-            slow_shader_compile_start = true;
-            slow_shader_first_value = value;
-        }
-        // only calculate an estimate time after a second has passed since stage change
-        const auto diff = duration_cast<milliseconds>(now - slow_shader_start);
-        if (diff > seconds{1}) {
-            const auto eta_mseconds =
-                static_cast<long>(static_cast<double>(total - slow_shader_first_value) /
-                                  (value - slow_shader_first_value) * diff.count());
-            estimate =
-                tr("Estimated Time %1")
-                    .arg(QTime(0, 0, 0, 0)
-                             .addMSecs(std::max<long>(eta_mseconds - diff.count() + 1000, 1000))
-                             .toString(QStringLiteral("mm:ss")));
-        }
-    }
-
-    // update labels and progress bar
-    if (stage == VideoCore::LoadCallbackStage::Build) {
-        ui->stage->setText(stage_translations[stage].arg(value).arg(total));
-    } else {
-        ui->stage->setText(stage_translations[stage]);
-    }
+    ui->progress_bar->setVisible(has_count || animate);
     ui->value->setText(estimate);
-    ui->progress_bar->setValue(static_cast<int>(value));
     previous_time = now;
 }
 
-void LoadingScreen::paintEvent(QPaintEvent* event) {
-    QStyleOption opt;
-    opt.initFrom(this);
-    QPainter p(this);
-    style()->drawPrimitive(QStyle::PE_Widget, &opt, &p, this);
-    QWidget::paintEvent(event);
-}
-
 void LoadingScreen::Clear() {
+    fadeout_animation->stop();
+    opacity_effect->setEnabled(false);
+    opacity_effect->setOpacity(1);
+    ui->logo->clear();
+    ui->logo->hide();
+    ui->banner->clear();
+    ui->banner->hide();
 #ifndef YUZU_QT_MOVIE_MISSING
     animation.reset();
     backing_buf.reset();
-    backing_mem.reset();
 #endif
 }

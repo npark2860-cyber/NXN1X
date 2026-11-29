@@ -101,8 +101,9 @@ WatchFaultKinds GetWatchFaultKinds();
 // is told first (nvn_dirty prep_write, as the native host does before its own read() into guest memory), which unprotects and stamps the
 // pages. Without it a copied pool's GPU copy and the uploaded textures keep the old bytes
 void BeforeGuestWrite(u64 address, u64 size);
-// F2 provenance only for scalar/exclusive host stores; does not change protection.
-void ObserveGuestWrite(u64 address, u64 size);
+// Acquire a submitted writer before a normal host-mediated guest store or CAS.
+// Protection changes and fault retries are separate from actual store operations.
+void AcquireGuestWrite(u64 address, u64 size);
 // s23: the game's memory (its process's page table), from the loader; kept only on NVN boots. The layer imports memory pools for the GPU through
 // NXN1X's backing alias of the pool's pages (what the page table points to), not at the game's addresses: the driver locks the range it imports,
 // and NXN1X must still be able to unmap and split the game's views when the game remaps its memory (Xenoblade 3 froze leaving its title)

@@ -169,23 +169,6 @@ if(NOT WIN32)
     target_sources(common PRIVATE signal_chain.cpp signal_chain.h)
 endif()
 
-if(ANDROID)
-    target_sources(
-        common
-        PUBLIC fs/fs_android.cpp
-        fs/fs_android.h
-        android/android_common.cpp
-        android/android_common.h
-        android/id_cache.cpp
-        android/id_cache.h
-        android/multiplayer/multiplayer.cpp
-        android/multiplayer/multiplayer.h
-        android/applets/software_keyboard.cpp
-        android/applets/software_keyboard.h
-        android/applets/web_browser.cpp
-        android/applets/web_browser.h)
-endif()
-
 if(ARCHITECTURE_x86_64)
     target_sources(
         common
@@ -262,11 +245,6 @@ target_link_libraries(common PRIVATE lz4::lz4 zstd::zstd)
 # Please refer to src/common/demangle.cpp
 if (WIN32)
     target_link_libraries(common PRIVATE LLVM::Demangle)
-endif()
-
-if(ANDROID)
-    # For ASharedMemory_create
-    target_link_libraries(common PRIVATE android)
 endif()
 
 target_compile_definitions(common PUBLIC NXN1X_DIAGNOSTICS=$<BOOL:${NXN1X_DIAGNOSTICS}>)

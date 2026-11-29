@@ -48,6 +48,58 @@ std::optional<NvdecCommon::VideoCodec> CodecFromMime(std::string_view mime) {
     return std::nullopt;
 }
 
+bool HasAnnexBStartCode(std::span<const u8> data) {
+    return (data.size() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
+           (data.size() >= 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+}
+
+std::vector<u8> NormalizeH264Extradata(std::span<const u8> data) {
+    if (data.empty()) {
+        return {};
+    }
+    if (HasAnnexBStartCode(data)) {
+        return {data.begin(), data.end()};
+    }
+    // Convert avcC configuration record to Annex-B SPS/PPS so FFmpeg stays in Annex-B packet mode,
+    // matching H264PacketConverter on frame packets.
+    if (data.size() >= 7 && data[0] == 1 && (data[4] & 0xFC) == 0xFC && (data[5] & 0xE0) == 0xE0) {
+        std::vector<u8> out;
+        constexpr std::array<u8, 4> start_code{0, 0, 0, 1};
+        size_t pos = 5;
+        const u8 num_sps = data[pos++] & 0x1F;
+        for (u8 i = 0; i < num_sps && pos + 2 <= data.size(); ++i) {
+            const u16 len = static_cast<u16>((data[pos] << 8) | data[pos + 1]);
+            pos += 2;
+            if (pos + len > data.size()) {
+                return {data.begin(), data.end()};
+            }
+            out.insert(out.end(), start_code.begin(), start_code.end());
+            out.insert(out.end(), data.begin() + pos, data.begin() + pos + len);
+            pos += len;
+        }
+        if (pos < data.size()) {
+            const u8 num_pps = data[pos++];
+            for (u8 i = 0; i < num_pps && pos + 2 <= data.size(); ++i) {
+                const u16 len = static_cast<u16>((data[pos] << 8) | data[pos + 1]);
+                pos += 2;
+                if (pos + len > data.size()) {
+                    break;
+                }
+                out.insert(out.end(), start_code.begin(), start_code.end());
+                out.insert(out.end(), data.begin() + pos, data.begin() + pos + len);
+                pos += len;
+            }
+        }
+        if (!out.empty()) {
+            return out;
+        }
+    }
+    std::vector<u8> out(data.begin(), data.end());
+    H264PacketConverter converter;
+    converter.Convert(out);
+    return out;
+}
+
 } // namespace
 
 bool IsH264Stream(std::span<const u8> data) {
@@ -91,6 +143,10 @@ bool IsH264Stream(std::span<const u8> data) {
 
 struct Nx2VideoDecoder::Impl {
     std::string name;
+    std::vector<u8> raw_extradata;
+    std::vector<u8> extradata;
+    bool is_h264{};
+    bool prepend_extradata{};
     std::optional<FFmpeg::Decoder> decoder;
     std::optional<FFmpeg::HardwareContext> hardware;
     std::optional<FFmpeg::DecoderContext> context;
@@ -101,6 +157,7 @@ struct Nx2VideoDecoder::Impl {
     /// lose theirs and take the earliest one instead.
     std::multiset<u64> pending_pts;
     std::vector<u8> packet; ///< FFmpeg reads up to AV_INPUT_BUFFER_PADDING_SIZE past the data
+    std::vector<u8> scratch;
 
     ~Impl() {
         sws_freeContext(scaler);
@@ -129,14 +186,19 @@ struct Nx2VideoDecoder::Impl {
     }
 };
 
-Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime) : impl{std::make_unique<Impl>()} {
+Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime, std::span<const u8> extradata)
+    : impl{std::make_unique<Impl>()} {
     impl->name = std::string{mime};
+    impl->raw_extradata.assign(extradata.begin(), extradata.end());
     const auto start = std::chrono::steady_clock::now();
     const auto codec = CodecFromMime(mime);
     if (!codec) {
         LOG_ERROR(HW_GPU, "nx2 video: no decoder for codec \"{}\"", mime);
         return;
     }
+    impl->is_h264 = (*codec == NvdecCommon::VideoCodec::H264);
+    impl->extradata = impl->is_h264 ? NormalizeH264Extradata(extradata) : impl->raw_extradata;
+    impl->prepend_extradata = impl->is_h264 && !impl->extradata.empty();
     impl->decoder.emplace(*codec);
     if (impl->decoder->GetCodec() == nullptr) {
         LOG_ERROR(HW_GPU, "nx2 video: FFmpeg has no decoder for \"{}\"", mime);
@@ -150,7 +212,7 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime) : impl{std::make_unique<
         impl->hardware.emplace();
         impl->hardware->InitializeForDecoder(*impl->context, *impl->decoder);
     }
-    impl->open = impl->context->OpenContext(*impl->decoder);
+    impl->open = impl->context->OpenContext(*impl->decoder, impl->extradata);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
                         .count();
@@ -159,14 +221,16 @@ Nx2VideoDecoder::Nx2VideoDecoder(std::string_view mime) : impl{std::make_unique<
     } else if (context->hw_device_ctx) {
         const auto* device =
             reinterpret_cast<const AVHWDeviceContext*>(context->hw_device_ctx->data);
-        LOG_INFO(HW_GPU, "nx2 video: \"{}\" decodes on the GPU ({}) with {}, opened in {} ms", mime,
-                 av_hwdevice_get_type_name(device->type), decoder_name, ms);
+        LOG_INFO(HW_GPU, "nx2 video: \"{}\" decodes on the GPU ({}) with {} (extradata {}B), opened in {} ms",
+                 mime, av_hwdevice_get_type_name(device->type), decoder_name,
+                 impl->extradata.size(), ms);
     } else {
         LOG_INFO(HW_GPU,
-                 "nx2 video: \"{}\" decodes on the CPU with {}, {} threads ({}), opened in {} ms",
+                 "nx2 video: \"{}\" decodes on the CPU with {}, {} threads ({}, extradata {}B), opened in {} ms",
                  mime, decoder_name,
                  context->thread_count ? std::to_string(context->thread_count) : "default",
-                 gpu ? "no usable GPU decoder" : "NVDEC emulation is CPU", ms);
+                 gpu ? "no usable GPU decoder" : "NVDEC emulation is CPU",
+                 impl->extradata.size(), ms);
     }
 }
 
@@ -180,19 +244,31 @@ const std::string& Nx2VideoDecoder::Name() const {
     return impl->name;
 }
 
+const std::vector<u8>& Nx2VideoDecoder::Extradata() const {
+    return impl->raw_extradata;
+}
+
 void Nx2VideoDecoder::Decode(std::span<const u8> data, u64 pts, std::vector<Nx2Picture>& pictures) {
     if (!impl->open || data.empty()) {
         return;
     }
-    impl->packet.assign(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-    std::memcpy(impl->packet.data(), data.data(), data.size());
+    impl->scratch.assign(data.begin(), data.end());
 
     // Convert MP4/avcC length-prefixed NALUs to Annex-B start codes for FFmpeg if needed.
-    if (impl->name.find("avc") != std::string::npos || impl->name.find("264") != std::string::npos) {
-        impl->h264_packets.Convert(std::span<u8>{impl->packet.data(), data.size()});
+    if (impl->is_h264) {
+        impl->h264_packets.Convert(std::span<u8>{impl->scratch.data(), impl->scratch.size()});
     }
 
-    FFmpeg::Packet packet{std::span<const u8>{impl->packet.data(), data.size()}};
+    const size_t prefix_len = impl->prepend_extradata ? impl->extradata.size() : 0;
+    const size_t total_len = prefix_len + impl->scratch.size();
+    impl->packet.assign(total_len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    if (prefix_len > 0) {
+        std::memcpy(impl->packet.data(), impl->extradata.data(), prefix_len);
+        impl->prepend_extradata = false;
+    }
+    std::memcpy(impl->packet.data() + prefix_len, impl->scratch.data(), impl->scratch.size());
+
+    FFmpeg::Packet packet{std::span<const u8>{impl->packet.data(), total_len}};
     packet.GetPacket()->pts = static_cast<s64>(pts);
     // Hidden VP9 frames never come out: keep the set from growing over a long movie.
     if (impl->pending_pts.size() >= 64) {
@@ -218,6 +294,7 @@ void Nx2VideoDecoder::Reset() {
     }
     impl->pending_pts.clear();
     impl->h264_packets.Reset();
+    impl->prepend_extradata = impl->is_h264 && !impl->extradata.empty();
 }
 
 bool Nx2VideoDecoder::Render(const Nx2Picture& picture, Nx2PictureFormat format, u32 width,

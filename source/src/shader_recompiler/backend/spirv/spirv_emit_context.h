@@ -47,6 +47,7 @@ struct TextureDefinition {
 
 struct TextureBufferDefinition {
     Id id;
+    Id pointer_type;
     u32 count;
 };
 
@@ -157,6 +158,8 @@ struct InputGenericInfo {
     /// Declared component range (packed varyings declare fewer than 4 components).
     u32 first_element{0};
     u32 num_components{4};
+    bool is_per_vertex{false};
+    Interpolation interpolation{Interpolation::Smooth};
 };
 
 struct GenericElementInfo {
@@ -305,6 +308,8 @@ public:
     Id front_face{};
     Id point_coord{};
     Id tess_coord{};
+    Id bary_coord{};
+    Id bary_coord_nopersp{};
     Id clip_distances{};
     Id layer{};
     Id viewport_index{};
@@ -438,6 +443,7 @@ public:
     u32 mesh_map_bytes{};
     u32 mesh_primitive_base{}; ///< first word of the per-primitive groups
     std::vector<MeshLineTarget> mesh_vertex_targets;
+    std::vector<std::pair<Id, u32>> mesh_vertex_defaults;
     std::vector<MeshLineTarget> mesh_primitive_targets;
     std::array<Id, 2> mesh_outputs_marker{};
     std::array<Id, 4> mesh_tasks_marker{};

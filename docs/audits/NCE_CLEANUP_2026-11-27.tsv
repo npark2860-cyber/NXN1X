@@ -1,0 +1,104 @@
+그룹	종류	기존 이름 또는 조건	이전 파일	이전 행	현재 위치	판단 근거
+N01	함수	Sample	source/src/core/arm/nce/nce_write_step.h	86	source/src/core/arm/nce/diagnostics.h:13	0과 첫 4회, 이후 2의 거듭제곱에서 기록
+N01	함수	Sample	source/src/core/arm/nce/x18_host_fpcr.h	76	source/src/core/arm/nce/diagnostics.h:13	0과 첫 4회, 이후 2의 거듭제곱에서 기록
+N02	함수·식	inline s64 SteadyNanos	source/src/core/arm/nce/windows_nce_stats.h	99	source/src/core/arm/nce/diagnostics.h:17	동일한 steady_clock 원점과 나노초 단위
+N02	함수·식	inline s64 SteadyNs	source/src/core/arm/nce/windows_cross_thread_break.h	254	source/src/core/arm/nce/diagnostics.h:17	동일한 steady_clock 원점과 나노초 단위
+N02	함수·식	const s64 now_ns = std::chrono::duration_cast	source/src/core/arm/nce/arm_nce_windows.cpp	2440	source/src/core/arm/nce/diagnostics.h:17	동일한 steady_clock 원점과 나노초 단위
+N03	명령어 필드	static constexpr u32 ReplaceRegisterField	source/src/core/arm/nce/instructions.h	235	source/src/core/arm/nce/instructions.h:14	선택한 5비트 레지스터 필드만 치환
+N03	명령어 필드	constexpr u32 ReplaceWindowsX18BitfieldRegisterField	source/src/core/arm/nce/patcher.cpp	75	source/src/core/arm/nce/instructions.h:14	선택한 5비트 레지스터 필드만 치환
+N03	명령어 필드	constexpr u32 ReplaceWindowsLseRegisterField	source/src/core/arm/nce/windows_x18_lse.h	39	source/src/core/arm/nce/instructions.h:14	선택한 5비트 레지스터 필드만 치환
+N03	명령어 필드	X18AtomicWithBaseRegister의 치환식	source/src/core/arm/nce/patcher.cpp	98	source/src/core/arm/nce/instructions.h:14	선택한 5비트 레지스터 필드만 치환
+N04	명령어 판별	CASP	source/src/core/arm/nce/x18_classifier.cpp	52	source/src/core/arm/nce/instructions.h:21	같은 마스크를 공유하며 호출부가 선택과 제외를 결정
+N04	명령어 판별	CASP	source/src/core/arm/nce/windows_x18_exclusive.h	31	source/src/core/arm/nce/instructions.h:21	같은 마스크를 공유하며 호출부가 선택과 제외를 결정
+N04	명령어 판별	CASP	source/src/core/arm/nce/windows_x18_lse.h	54	source/src/core/arm/nce/instructions.h:21	같은 마스크를 공유하며 호출부가 선택과 제외를 결정
+N05	분기	CASP / 기타 LSE에서 같은 Rs·Rt 치환	source/src/core/arm/nce/windows_x18_lse.h	194	source/src/core/arm/nce/windows_x18_lse.h:174	양쪽 분기의 명령어 치환이 동일
+SW	중복 switch	switch (memop) 430/650	source/src/core/arm/nce/interpreter_visitor.cpp	430	파일 삭제	이 인터프리터의 유일한 소비자인 POSIX NCE를 함께 제거
+SW	중복 switch	switch (memop) 430/650	source/src/core/arm/nce/interpreter_visitor.cpp	650	파일 삭제	이 인터프리터의 유일한 소비자인 POSIX NCE를 함께 제거
+SW	중복 switch	switch (memop) 496/713	source/src/core/arm/nce/interpreter_visitor.cpp	496	파일 삭제	이 인터프리터의 유일한 소비자인 POSIX NCE를 함께 제거
+SW	중복 switch	switch (memop) 496/713	source/src/core/arm/nce/interpreter_visitor.cpp	713	파일 삭제	이 인터프리터의 유일한 소비자인 POSIX NCE를 함께 제거
+REF	함수·상태 정리	WriteLoadContext	source/src/core/arm/nce/patcher.cpp	1569	제거	WindowsNceEnterGuest가 레지스터 복원을 담당
+REF	함수·상태 정리	WriteLoadContext()	source/src/core/arm/nce/patcher.h	117	제거	호출되지 않는 복원 코드 생성과 함께 삭제
+REF	함수·상태 정리	UnlockContext	source/src/core/arm/nce/patcher.cpp	2170	제거	POSIX 복귀 분기에서만 호출
+REF	함수·상태 정리	WriteSaveContext()	source/src/core/arm/nce/patcher.h	118	제거	두 패치 버퍼에서 코드 생성기를 직접 전달
+REF	함수·상태 정리	m_load_context	source/src/core/arm/nce/patcher.h	190	제거	Windows의 복귀 경로에서 참조하지 않는 레이블
+REF	함수·상태 정리	m_load_context_pre	source/src/core/arm/nce/patcher.h	192	제거	분할 버퍼에서 같은 레이블 제거
+REF	함수·상태 정리	ModuleID	source/src/core/arm/nce/patcher.h	21	제거	패처 전용 별칭에서 마지막 사용처 제거
+REF	함수·상태 정리	PatchCacheKey	source/src/core/arm/nce/patcher.h	22	제거	캐시 키 사용처 없음
+REF	함수·상태 정리	hash<PatchCacheKey>	source/src/core/arm/nce/patcher.h	29	제거	캐시 키 사용처 없음
+REF	함수·상태 정리	SetModuleID	source/src/core/arm/nce/patcher.h	66	제거	패처는 저장한 ID를 읽지 않음
+REF	함수·상태 정리	Patcher::module_id	source/src/core/arm/nce/patcher.h	95	제거	RO 자체의 중복 로드 검사는 별도 소유
+REF	함수·상태 정리	DeliveryHostStackLow / m_delivery_low	source/src/core/arm/nce/windows_cross_thread_break.h	807	제거	읽는 곳이 없는 스택 경계 복사본
+REF	함수·상태 정리	DeliveryHostStackHigh / m_delivery_high	source/src/core/arm/nce/windows_cross_thread_break.h	808	제거	읽는 곳이 없는 스택 경계 복사본
+REF	함수·상태 정리	host_tpidr_el0	source/src/core/arm/nce/guest_context.h	22	예약 공간	Windows 어셈블리의 FPCR 오프셋을 위해 같은 크기의 예약 공간으로 변경
+REF	함수·상태 정리	분할 패치 imm26	source/src/core/arm/nce/patcher.cpp	1447	제거	계산한 값을 사용하지 않음
+ENV	런타임 설정	DM_S39	source/src/core/arm/nce/patcher.cpp	2090	source/src/core/arm/nce/patcher.cpp:1894	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_BREAK_RESCUE	source/src/core/arm/nce/windows_cross_thread_break.h	245	source/src/core/arm/nce/windows_cross_thread_break.h:245	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_INLINE_FAULT	source/src/core/arm/nce/arm_nce_windows.cpp	2140	source/src/core/arm/nce/arm_nce_windows.cpp:2138	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_LEASE	source/src/core/arm/nce/arm_nce_windows.cpp	265	source/src/core/arm/nce/arm_nce_windows.cpp:266	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_RECOVER_OFF	source/src/core/arm/nce/arm_nce_windows.cpp	610	source/src/core/arm/nce/arm_nce_windows.cpp:611	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_STATS	source/src/core/arm/nce/windows_nce_stats.h	62	source/src/core/arm/nce/windows_nce_stats.h:62	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_WRITE_STEP	source/src/core/arm/nce/nce_write_step.h	50	source/src/core/arm/nce/nce_write_step.h:51	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	EDEN_NCE_X18_HOST_FPCR	source/src/core/arm/nce/x18_host_fpcr.h	56	source/src/core/arm/nce/x18_host_fpcr.h:57	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	NXN1X_NCE_SELFTEST	source/src/core/arm/nce/arm_nce_windows.cpp	2144	source/src/core/arm/nce/arm_nce_windows.cpp:2142	동일한 환경 변수와 판독 위치 유지
+ENV	런타임 설정	NXN1X_NX2_PROBE	source/src/core/arm/nce/nx2_probe.h	49	source/src/core/arm/nce/nx2_probe.h:49	동일한 환경 변수와 판독 위치 유지
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/arm_nce.h	19	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/arm_nce.h	57	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if !defined(_WIN32)	source/src/core/arm/nce/arm_nce.h	69	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/arm_nce.h	102	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if !defined(_WIN32)	source/src/core/arm/nce/arm_nce.h	165	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if !defined(_WIN32)	source/src/core/arm/nce/arm_nce_asm_definitions.h	6	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/guest_context.h	23	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/guest_context.h	44	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/guest_context.h	63	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	11	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	36	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	91	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	111	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	127	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/current_nce_context.h	138	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	23	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	67	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	306	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1105	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1120	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1174	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1239	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1269	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1302	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1310	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1328	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1481	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1509	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1574	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1595	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1622	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1629	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1663	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1686	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1702	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1731	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1780	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1834	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1921	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1956	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	1994	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(HAS_NCE)	source/src/core/arm/nce/patcher.cpp	2020	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	2036	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if NXN1X_DIAGNOSTICS && !defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	2094	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	2131	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	2175	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.cpp	2192	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.h	18	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.h	74	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.h	106	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/patcher.h	162	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/x18_site_patcher.cpp	20	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/arm/nce/x18_site_patcher.cpp	49	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nro.cpp	293	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nro.cpp	299	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nro.cpp	303	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nso.cpp	38	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nso.cpp	674	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nso.cpp	711	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nso.cpp	741	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합
+OS	전처리 분기	if defined(_WIN32)	source/src/core/loader/nso.cpp	768	source/CMakeLists.txt:302	Windows ARM64 NCE 선택을 빌드 조건으로 통합

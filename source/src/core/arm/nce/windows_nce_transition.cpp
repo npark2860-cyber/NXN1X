@@ -46,7 +46,7 @@ static_assert(offsetof(GuestContext, pstate) == 0x310);
 static_assert(offsetof(GuestContext, host_ctx) == GuestContextHostContext);
 static_assert(offsetof(HostContext, host_saved_regs) == HostContextRegs);
 static_assert(offsetof(HostContext, host_saved_vregs) == HostContextVregs);
-static_assert(offsetof(HostContext, host_sp) == HostContextSpTpidrEl0);
+static_assert(offsetof(HostContext, host_sp) == HostContextSp);
 static_assert(offsetof(HostContext, host_fpcr) == HostContextFpcr);
 
 bool WindowsNceTransition::Initialize() noexcept {
@@ -90,10 +90,9 @@ extern "C" [[noreturn]] void WindowsNceRestoreGuestContext(GuestContext* guest) 
     context.ContextFlags =
         CONTEXT_ARM64 | CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
 
-    // Match the existing Linux NCE ownership handoff: PhysicalCore enters RunThread with the
-    // NativeExecutionParameters lock held, but native guest code owns an unlocked interval so SVC,
-    // fault and cross-thread-break paths can acquire it. This is the last host-side state mutation
-    // before the Windows context transition transfers control to guest SP/PC.
+    // PhysicalCore enters RunThread holding the NativeExecutionParameters lock. Release it as
+    // the last host-side state change before switching to guest SP/PC so the SVC, fault and
+    // cross-thread break handlers can acquire it during guest execution.
     auto* const parameters = CurrentNceContext::Get();
     if (parameters == nullptr || parameters->native_context != guest) {
         std::abort();

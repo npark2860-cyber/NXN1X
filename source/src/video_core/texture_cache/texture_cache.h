@@ -1474,16 +1474,10 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
         valid_image_ids.push_back(map.image_id);
     }
 
-    const auto view_format = [&]() {
-        switch (config.pixel_format) {
-        case Service::android::PixelFormat::Rgb565:
-            return PixelFormat::R5G6B5_UNORM;
-        case Service::android::PixelFormat::Bgra8888:
-            return PixelFormat::B8G8R8A8_UNORM;
-        default:
-            return PixelFormat::A8B8G8R8_UNORM;
-        }
-    }();
+    // The view takes the presented buffer's own format. Switch 2 games present RGB10A2 (PQ while
+    // told HDR) and FP16; viewed as RGBA8 their bits were reinterpreted and the picture became
+    // bands of cycling colour (Welcome Tour, Mario Kart World in the emulated path)
+    const PixelFormat view_format = VideoCore::Surface::PixelFormatFromGPUPixelFormat(config.pixel_format);
 
     const auto GetImageViewForFramebuffer = [&](ImageId image_id) {
         ImageViewInfo info{ImageViewType::e2D, view_format};

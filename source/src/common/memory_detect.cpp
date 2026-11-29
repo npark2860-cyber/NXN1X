@@ -10,8 +10,6 @@
 #include <sys/types.h>
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
-#elif defined(__linux__)
-#include <sys/sysinfo.h>
 #else
 #include <unistd.h>
 #endif
@@ -56,11 +54,6 @@ static MemoryInfo Detect() {
     sysctlbyname("vm.swap_total", &swap_total, &sizeof_u_long, nullptr, 0);
     mem_info.TotalPhysicalMemory = physmem;
     mem_info.TotalSwapMemory = swap_total;
-#elif defined(__linux__)
-    struct sysinfo meminfo;
-    sysinfo(&meminfo);
-    mem_info.TotalPhysicalMemory = meminfo.totalram;
-    mem_info.TotalSwapMemory = meminfo.totalswap;
 #else
     mem_info.TotalPhysicalMemory = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGE_SIZE);
     mem_info.TotalSwapMemory = 0;
@@ -101,23 +94,6 @@ u64 GetAvailablePhysicalMemory() {
         return 0;
     }
     return memorystatus.ullAvailPhys;
-#elif defined(__linux__)
-    // MemAvailable counts the page cache the kernel can drop, which sysinfo's freeram doesn't.
-    std::FILE* const file = std::fopen("/proc/meminfo", "r");
-    if (file == nullptr) {
-        return 0;
-    }
-    u64 available_kib = 0;
-    char line[128];
-    while (std::fgets(line, sizeof(line), file) != nullptr) {
-        unsigned long long value = 0;
-        if (std::sscanf(line, "MemAvailable: %llu kB", &value) == 1) {
-            available_kib = value;
-            break;
-        }
-    }
-    std::fclose(file);
-    return available_kib * 1024;
 #else
     return 0;
 #endif

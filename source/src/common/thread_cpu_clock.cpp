@@ -5,9 +5,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(__linux__)
-#include <pthread.h>
-#include <time.h>
 #endif
 
 namespace Common {
@@ -22,12 +19,6 @@ std::optional<u64> ReadNativeClock(std::intptr_t native_clock) {
     const u64 kernel_ticks = (u64{kernel.dwHighDateTime} << 32) | kernel.dwLowDateTime;
     const u64 user_ticks = (u64{user.dwHighDateTime} << 32) | user.dwLowDateTime;
     return (kernel_ticks + user_ticks) * 100;
-#elif defined(__linux__)
-    timespec time{};
-    if (clock_gettime(static_cast<clockid_t>(native_clock), &time) != 0) {
-        return std::nullopt;
-    }
-    return static_cast<u64>(time.tv_sec) * 1'000'000'000 + static_cast<u64>(time.tv_nsec);
 #else
     static_cast<void>(native_clock);
     return std::nullopt;
@@ -39,8 +30,6 @@ std::optional<u64> ReadNativeClock(std::intptr_t native_clock) {
 std::optional<u64> CurrentThreadCpuTimeNs() {
 #ifdef _WIN32
     return ReadNativeClock(reinterpret_cast<std::intptr_t>(GetCurrentThread()));
-#elif defined(__linux__)
-    return ReadNativeClock(CLOCK_THREAD_CPUTIME_ID);
 #else
     return std::nullopt;
 #endif
@@ -55,12 +44,6 @@ ThreadCpuClock::ThreadCpuClock(bool enabled) {
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
                         THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
         native_clock = reinterpret_cast<std::intptr_t>(handle);
-        available = true;
-    }
-#elif defined(__linux__)
-    clockid_t clock{};
-    if (pthread_getcpuclockid(pthread_self(), &clock) == 0) {
-        native_clock = clock;
         available = true;
     }
 #endif

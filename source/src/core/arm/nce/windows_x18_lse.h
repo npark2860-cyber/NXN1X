@@ -36,23 +36,10 @@ struct WindowsX18LsePlan {
     return (raw >> shift) & 0x1FU;
 }
 
-[[nodiscard]] constexpr u32 ReplaceWindowsLseRegisterField(u32 raw, u32 shift,
-                                                            u32 reg) noexcept {
-    constexpr u32 RegisterMask = 0x1FU;
-    const u32 mask = RegisterMask << shift;
-    return (raw & ~mask) | ((reg & RegisterMask) << shift);
-}
-
 // CAS/CASA/CASL/CASAL, including byte/halfword/word/dword forms. Ordering bits are deliberately
 // excluded from the mask so the original acquire/release semantics remain untouched.
 [[nodiscard]] constexpr bool IsWindowsScalarCasInstruction(u32 raw) noexcept {
     return (raw & 0x3FA07C00U) == 0x08A07C00U;
-}
-
-// CASP/CASPA/CASPL/CASPAL. This encoding overlaps Eden's broad Exclusive::Verify() signature and
-// therefore must be intercepted before the legacy AsOrdered() relocation pass.
-[[nodiscard]] constexpr bool IsWindowsCaspInstruction(u32 raw) noexcept {
-    return (raw & 0xBFA07C00U) == 0x08207C00U;
 }
 
 // LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP, all exposed element sizes and A/R
@@ -62,7 +49,7 @@ struct WindowsX18LsePlan {
 }
 
 [[nodiscard]] constexpr bool IsWindowsLseInstruction(u32 raw) noexcept {
-    return IsWindowsScalarCasInstruction(raw) || IsWindowsCaspInstruction(raw) ||
+    return IsWindowsScalarCasInstruction(raw) || IsCaspInstruction(raw) ||
            IsWindowsAtomicMemoryInstruction(raw);
 }
 
@@ -82,7 +69,7 @@ struct WindowsX18LsePlan {
     if (rn == reg) {
         return true;
     }
-    if (IsWindowsCaspInstruction(raw)) {
+    if (IsCaspInstruction(raw)) {
         return WindowsCaspPairContains(rs, reg) || WindowsCaspPairContains(rt, reg);
     }
     return rs == reg || rt == reg;
@@ -96,7 +83,7 @@ struct WindowsX18LsePlan {
     if (rn == reg) {
         return true;
     }
-    if (IsWindowsCaspInstruction(raw)) {
+    if (IsCaspInstruction(raw)) {
         return WindowsCaspPairContains(rs, reg) || WindowsCaspPairContains(rt, reg);
     }
     if (IsWindowsScalarCasInstruction(raw)) {
@@ -110,7 +97,7 @@ struct WindowsX18LsePlan {
     const u32 rt = WindowsLseRegisterField(raw, 0);
     const u32 rs = WindowsLseRegisterField(raw, 16);
 
-    if (IsWindowsCaspInstruction(raw)) {
+    if (IsCaspInstruction(raw)) {
         return WindowsCaspPairContains(rs, reg);
     }
     if (IsWindowsScalarCasInstruction(raw)) {
@@ -126,7 +113,7 @@ BuildWindowsX18LsePlan(u32 raw) noexcept {
     }
 
     WindowsX18LsePlan plan{};
-    plan.kind = IsWindowsCaspInstruction(raw)
+    plan.kind = IsCaspInstruction(raw)
                     ? WindowsX18LseKind::Casp
                     : (IsWindowsScalarCasInstruction(raw) ? WindowsX18LseKind::ScalarCas
                                                            : WindowsX18LseKind::AtomicMemory);
@@ -188,27 +175,16 @@ BuildWindowsX18LsePlan(u32 raw) noexcept {
     const u32 rn = WindowsLseRegisterField(raw, 5);
     if (rn == GuestX18Register) {
         plan.rewritten_instruction =
-            ReplaceWindowsLseRegisterField(plan.rewritten_instruction, 5, plan.value_scratch);
+            ReplaceRegisterField(plan.rewritten_instruction, 5, plan.value_scratch);
     }
 
-    if (plan.kind == WindowsX18LseKind::Casp) {
-        if (rs == GuestX18Register) {
-            plan.rewritten_instruction = ReplaceWindowsLseRegisterField(
-                plan.rewritten_instruction, 16, plan.value_scratch);
-        }
-        if (rt == GuestX18Register) {
-            plan.rewritten_instruction =
-                ReplaceWindowsLseRegisterField(plan.rewritten_instruction, 0, plan.value_scratch);
-        }
-    } else {
-        if (rs == GuestX18Register) {
-            plan.rewritten_instruction = ReplaceWindowsLseRegisterField(
-                plan.rewritten_instruction, 16, plan.value_scratch);
-        }
-        if (rt == GuestX18Register) {
-            plan.rewritten_instruction =
-                ReplaceWindowsLseRegisterField(plan.rewritten_instruction, 0, plan.value_scratch);
-        }
+    if (rs == GuestX18Register) {
+        plan.rewritten_instruction =
+            ReplaceRegisterField(plan.rewritten_instruction, 16, plan.value_scratch);
+    }
+    if (rt == GuestX18Register) {
+        plan.rewritten_instruction =
+            ReplaceRegisterField(plan.rewritten_instruction, 0, plan.value_scratch);
     }
 
     return plan;
@@ -216,8 +192,8 @@ BuildWindowsX18LsePlan(u32 raw) noexcept {
 
 static_assert(IsWindowsScalarCasInstruction(0xC8B27C01U));
 static_assert(IsWindowsScalarCasInstruction(0x08A07C41U));
-static_assert(IsWindowsCaspInstruction(0x48327C02U));
-static_assert(IsWindowsCaspInstruction(0x08207C82U));
+static_assert(IsCaspInstruction(0x48327C02U));
+static_assert(IsCaspInstruction(0x08207C82U));
 static_assert(IsWindowsAtomicMemoryInstruction(0xF8320001U));
 static_assert(IsWindowsAtomicMemoryInstruction(0x38200041U));
 static_assert(IsWindowsAtomicMemoryInstruction(0xF8328001U));
@@ -230,7 +206,7 @@ static_assert(BuildWindowsX18LsePlan(0x48327C02U)->casp_pair_uses_x18);
 static_assert(BuildWindowsX18LsePlan(0x48327C02U)->writes_x19);
 // CASP x17,x18,[x0]: odd register pair, no bounded rewrite. PatchText leaves such a word as data
 // (NXN1X_NCE_SELFTEST "lse-data" case checks that it returns true and patches nothing).
-static_assert(IsWindowsCaspInstruction(0x48317C02U));
+static_assert(IsCaspInstruction(0x48317C02U));
 static_assert(WindowsLseTouchesRegister(0x48317C02U, GuestX18Register));
 static_assert(!BuildWindowsX18LsePlan(0x48317C02U).has_value());
 static_assert(BuildWindowsX18LsePlan(0xF8320001U).has_value());

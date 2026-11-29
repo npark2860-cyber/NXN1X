@@ -199,8 +199,14 @@ def classify(stage, b, res):
     m = re.fullmatch(r'[a-z]+_s(\d+)', nm)
     if m:
         idx = int(m.group(1)); sb = sorted(res.get('sbufs', []), key=lambda x: x['binding'])
-        s = sb[idx] if idx < len(sb) else None; off = s['cb_offset'] * 4 if s and s['cb_slot'] == 0 else None; base = SSBO.get(stage)
-        e.update(kind='sbuf', rw=bool(s and s['flags'] & 1))   # BufferUsageFlags.Write = 1 (dmsh_build.py reflect; the Android port's & 2 never matched)
+        # ResourceManager names the variable after its slot. The ordinal in a
+        # sorted list is not proof of identity (slots or bindings may have gaps).
+        matches = [item for item in sb if item.get('slot') == idx and item['binding'] == b['binding']]
+        verified = matches[0] if len(matches) == 1 else None
+        s = verified if verified is not None else (sb[idx] if idx < len(sb) else None)
+        off = s['cb_offset'] * 4 if s and s['cb_slot'] == 0 else None; base = SSBO.get(stage)
+        e.update(kind='sbuf', rw=bool(s and s.get('flags', 0) & 1),
+                 confirmed_read=verified is not None and verified.get('flags') == 0)
         if s and s['cb_slot'] == GMEM_MAP_CB_SLOT:   # not a game buffer (dmsh_build.py reflect): the host's pool table for addresses traced to no storage buffer, or its write log
             e.update(kind='gmem_log', rw=True) if s['cb_offset'] == GMEM_LOG_CB_OFFSET else e.update(kind='gmem_map', rw=any(re.search(r'operation "(Store|Atomic\w*)" traced to no storage buffer', n) for n in res.get('notes', ())))
         elif stage == 'cs' and off is not None and 0x210 <= off < 0x310 and (off - 0x210) % 16 == 0: e.update(kind='ubo_ptr', reg=(off - 0x210) // 16)
@@ -242,7 +248,7 @@ def classify(stage, b, res):
     e.update(kind='?'); return e
 
 # Binary reflection (dm/windows/gfx_vk.h dmsv_refl / dmsv_bind): header {u32 nbind, u32 c1_len, u32 local[3]}, nbind × 20-byte bindings, then c1.
-# binding: u8 kind, u8 desc (descriptor type), u8 dim (SPIR-V Dim, 0xff none), u8 flags (1 arrayed, 2 multisampled, 4 written), u16 binding, u16 count,
+# binding: u8 kind, u8 desc (descriptor type), u8 dim (SPIR-V Dim, 0xff none), u8 flags (1 arrayed, 2 multisampled, 4 written, 8 fetch1d, 16 confirmed SSBO read), u16 binding, u16 count,
 #          i16 reg, u8 samp (sampler source), u8 fmt (SPIR-V image format), i32 off, i32 samp_arg
 KIND = {'support': 0, 'cbuf': 1, 'c1': 2, 'drvcb': 3, 'sbuf': 4, 'ubo_ptr': 5, 'sbuf_ubo': 6, 'tex': 7, 'tbuf': 8, 'img': 9, 'img_tbuf': 10, 'tex_c2a': 11,
         'tex_ubo': 12, 'tbuf_ubo': 13, 'img_ubo': 14, 'gmem_map': 15, 'gmem_log': 16, '?': 255}
@@ -262,6 +268,8 @@ def refl_bin(binds, c1, local):
         elif e.get('samp_id') is not None: samp, sarg = SAMP_ID, e['samp_id']
         elif e.get('samp_ubo'): samp, sarg = SAMP_UBO, e['samp_ubo'][0] | e['samp_ubo'][1] << 8
         flags = (1 if e.get('arrayed') else 0) | (2 if e.get('ms') else 0) | (4 if e.get('rw') else 0) | (8 if e.get('fetch1d') else 0)
+        if e['kind'] in ('sbuf', 'sbuf_ubo') and e.get('confirmed_read'):
+            flags |= 16
         out.append(struct.pack('<BBBBHHhBBii', kind, DESC.get(e['type'], 255), 0xff if e.get('dim') is None else e['dim'], flags, e['binding'], e['count'],
                                reg, samp, e.get('fmt') or 0, off, sarg))
     return b''.join(out) + bytes(c1)

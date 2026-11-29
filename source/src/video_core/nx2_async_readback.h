@@ -33,16 +33,22 @@ namespace VideoCore::AsyncReadback {
     return value == nullptr ? 0 : static_cast<u64>(std::strtoull(value, nullptr, 10));
 }
 
-inline std::atomic<u64> g_read_check_every{ParseReadCheck(std::getenv("EDEN_NX2_READ_CHECK"))};
-inline std::atomic<bool> g_dma_read_verify{std::getenv("EDEN_NX2_DMA_READ_VERIFY") != nullptr};
+[[nodiscard]] inline u64 ReadCheckIntervalFromEnv() {
+    return ParseReadCheck(std::getenv("EDEN_NX2_READ_CHECK"));
+}
+
+[[nodiscard]] inline bool DmaReadVerifySwitchSet() {
+    return std::getenv("EDEN_NX2_DMA_READ_VERIFY") != nullptr;
+}
+
+inline std::atomic<u64> g_read_check_every{ReadCheckIntervalFromEnv()};
+inline std::atomic<bool> g_dma_read_verify{DmaReadVerifySwitchSet()};
 
 /// Called by VideoCore::CreateGPU: static initialization runs before the frontend loads
 /// nx2_switches.txt, so a switch set only there takes effect from that point on.
 inline void ReadSwitch() {
-    g_read_check_every.store(ParseReadCheck(std::getenv("EDEN_NX2_READ_CHECK")),
-                             std::memory_order_relaxed);
-    g_dma_read_verify.store(std::getenv("EDEN_NX2_DMA_READ_VERIFY") != nullptr,
-                            std::memory_order_relaxed);
+    g_read_check_every.store(ReadCheckIntervalFromEnv(), std::memory_order_relaxed);
+    g_dma_read_verify.store(DmaReadVerifySwitchSet(), std::memory_order_relaxed);
 }
 
 /// EDEN_NX2_READ_CHECK: check 1 in this many read downloads, 0 for none.

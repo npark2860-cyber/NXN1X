@@ -580,6 +580,19 @@ void StopWatchdog() {
     g_started.store(false);
 }
 
+// sv1 code: 32 instruction words from addr - 0x60, four to a line
+static void DumpCode(Core::Memory::Memory& memory, const char* what, u64 addr) {
+    const u64 from = (addr & ~u64{3}) - 0x60;
+    if (!memory.IsValidVirtualAddressRange(from, 0x80)) {
+        return;
+    }
+    for (int line = 0; line < 8; ++line) {
+        const u64 a = from + static_cast<u64>(line) * 16;
+        LOG_INFO(Core, "sv1:   code {} {}: {:08x} {:08x} {:08x} {:08x}", what, Where(a), memory.Read32(a), memory.Read32(a + 4), memory.Read32(a + 8),
+                 memory.Read32(a + 12));
+    }
+}
+
 void DumpGuestThreads(Core::System& system, const char* why) {
     Kernel::KProcess* const process = system.ApplicationProcess();
     if (process == nullptr) {
@@ -647,6 +660,22 @@ void DumpGuestThreads(Core::System& system, const char* why) {
             fp = next;
         }
         LOG_INFO(Core, "sv1:   frames {}:{}", n, frames.empty() ? std::string{" (none)"} : frames);
+        // A thread on a core or runnable does not wait in the kernel: its code around pc and around the first return address, for disassembly
+        // (a spin on memory the host never writes shows as a loop here). Instruction words, little endian
+        if (core >= 0 || state == 0x2) {
+            DumpCode(memory, "pc", ctx.pc);
+            if (ctx.fp != 0 && (ctx.fp & 0xF) == 0 && memory.IsValidVirtualAddressRange(ctx.fp, 16)) {
+                DumpCode(memory, "caller", memory.Read64(ctx.fp + 8));
+            }
+            LOG_INFO(Core, "sv1:   regs x4 {:#x} x5 {:#x} x6 {:#x} x7 {:#x} x8 {:#x} x19 {:#x} x20 {:#x} x21 {:#x} x22 {:#x}", ctx.r[4], ctx.r[5], ctx.r[6],
+                     ctx.r[7], ctx.r[8], ctx.r[19], ctx.r[20], ctx.r[21], ctx.r[22]);
+            // its stack: the callers' saved registers (an abort's arguments, a failed allocation's size), 96 words from sp
+            for (int line = 0; line < 24 && memory.IsValidVirtualAddressRange(ctx.sp + static_cast<u64>(line) * 32, 32); ++line) {
+                const u64 a = ctx.sp + static_cast<u64>(line) * 32;
+                LOG_INFO(Core, "sv1:   stack sp+{:#05x}: {:016x} {:016x} {:016x} {:016x}", line * 32, memory.Read64(a), memory.Read64(a + 8), memory.Read64(a + 16),
+                         memory.Read64(a + 24));
+            }
+        }
     }
     LOG_INFO(Core, "sv1: ===== end of dump");
 }

@@ -359,32 +359,32 @@ IPlatformServiceManager::~IPlatformServiceManager() {
 
 Result IPlatformServiceManager::RequestLoad(SharedFontType type) {
     // Games don't call this so all fonts should be loaded
-    LOG_DEBUG(Service_NS, "called, shared_font_type={}", type);
+    LOG_INFO(Service_NS, "pl:u {} called, shared_font_type={}", __func__, type);
     R_SUCCEED();
 }
 
 Result IPlatformServiceManager::GetLoadState(Out<LoadState> out_load_state, SharedFontType type) {
-    LOG_DEBUG(Service_NS, "called, shared_font_type={}", type);
+    LOG_INFO(Service_NS, "pl:u {} called, shared_font_type={}", __func__, type);
     *out_load_state = LoadState::Loaded;
     R_SUCCEED();
 }
 
 Result IPlatformServiceManager::GetSize(Out<u32> out_size, SharedFontType type) {
-    LOG_DEBUG(Service_NS, "called, shared_font_type={}", type);
+    LOG_INFO(Service_NS, "pl:u {} called, shared_font_type={}", __func__, type);
     *out_size = impl->GetSharedFontRegion(static_cast<size_t>(type)).size;
     R_SUCCEED();
 }
 
 Result IPlatformServiceManager::GetSharedMemoryAddressOffset(Out<u32> out_shared_memory_offset,
                                                              SharedFontType type) {
-    LOG_DEBUG(Service_NS, "called, shared_font_type={}", type);
+    LOG_INFO(Service_NS, "pl:u {} called, shared_font_type={}", __func__, type);
     *out_shared_memory_offset = impl->GetSharedFontRegion(static_cast<size_t>(type)).offset;
     R_SUCCEED();
 }
 
 Result IPlatformServiceManager::GetSharedMemoryNativeHandle(OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_native_handle) {
     // Map backing memory for the font data
-    LOG_DEBUG(Service_NS, "called");
+    LOG_INFO(Service_NS, "pl:u {} called", __func__);
 
     // Create shared font memory object
     std::memcpy(kernel.GetFontSharedMem().GetPointer(), impl->shared_font.data(), impl->shared_font.size());
@@ -399,7 +399,7 @@ Result IPlatformServiceManager::GetSharedFontInOrderOfPriority(
     OutArray<u32, BufferAttr_HipcMapAlias> out_font_offsets,
     OutArray<u32, BufferAttr_HipcMapAlias> out_font_sizes, Out<bool> out_fonts_are_loaded,
     Out<u32> out_font_count, Set::LanguageCode language_code) {
-    LOG_DEBUG(Service_NS, "called, language_code={:#x}", language_code);
+    LOG_INFO(Service_NS, "pl:u {} called, language_code={:#x}", __func__, language_code);
 
     // The maximum number of elements that can be returned is 6. Regardless of the available fonts
     // or buffer size.

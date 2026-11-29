@@ -21,7 +21,9 @@
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #if defined(DM_NXN1X)
+#include "../../windows/nvn_exposure_meter.h"
 #include "../../nxn1x/nvnh_api.h"
+#include "../../nxn1x/nvnh_policy.h"
 #endif
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -138,7 +140,13 @@ const char *nvnh_name(unsigned i) { return i < NVN_NFUNC ? nvn_names[i] : NULL; 
 void *nvnh_slot(unsigned i) { nvn_init_slots(); return i < NVN_NFUNC ? (void *)&nvn_slot[i] : NULL; }
 int nvnh_counting(void) { return nvn_counting(); }
 #endif
+#if defined(DM_NXN1X)
+static int nvrm_offered(void);   // nvnTextureGetNvRmSurfaceNVX (below): NXN1X_MOVIE_NVRM=0 hands out NULL, as before it existed
+#endif
 static void *nvn_lookup(const char *name) {
+#if defined(DM_NXN1X)
+    if (name && !strcmp(name, "nvnTextureGetNvRmSurfaceNVX") && !nvrm_offered()) return NULL;
+#endif
     nvn_init_slots();
     for (unsigned i = 0; i < NVN_NFUNC; i++)
 #if defined(DM_NXN1X)
@@ -240,21 +248,19 @@ static const int g_devinfo2[] = {
 static _Atomic int g_nvnh_sdk_major;
 void nvnh_set_sdk_major(int major) { atomic_store(&g_nvnh_sdk_major, major); }
 int dm_sdk_major(void) { return atomic_load(&g_nvnh_sdk_major); }
-// s69: Eden's use_asynchronous_shaders for the running title, handed over by the gate (nvn_gate.cpp); -1 = not handed over. Read by gfx_vk_eden.inc eden_async
-static _Atomic int g_nvnh_eden_async = -1;
-void nvnh_set_eden_async(int on) { atomic_store(&g_nvnh_eden_async, on ? 1 : 0); }
-int nvnh_eden_async_setting(void) { return atomic_load(&g_nvnh_eden_async); }
 // NVN2: the gate reads the sdk module's build spec and NVN2's nvnDeviceGetInteger constants at load for Switch 2 programs (nvn_gate.cpp ReadNvn2, scanned as
 // loader.c dm_sdk_ounce / dm_sdk_nvn2_item scan them). Nothing sets them for a Switch 1 program, which then gets 0 as from the weak stubs below
 static _Atomic int g_nvnh_ounce;
 static _Atomic unsigned g_nvnh_nvn2_n;
 static int g_nvnh_nvn2_v[256]; static unsigned char g_nvnh_nvn2_k[256];
+#include "nvnh_policy.h"
 void nvnh_set_nvn2(int ounce, const int *values, const unsigned char *known, unsigned count) {
     if (count > 256) count = 256;
     atomic_store(&g_nvnh_nvn2_n, 0u);
     for (unsigned i = 0; i < count; i++) { g_nvnh_nvn2_v[i] = values[i]; g_nvnh_nvn2_k[i] = known[i]; }
     atomic_store(&g_nvnh_nvn2_n, count);
     atomic_store(&g_nvnh_ounce, ounce ? 1 : 0);
+    nvnh_policy_set_channel(ounce ? NVNH_CH_SWITCH2 : NVNH_CH_SWITCH1);
 }
 int dm_sdk_ounce(void) { return atomic_load(&g_nvnh_ounce); }
 int dm_sdk_nvn2_item(unsigned item, int *out) {
@@ -975,7 +981,7 @@ NVN_NOPROTO(nvnCommandBufferSetStencilCullCriteria, void, NVNcommandBuffer *c, i
 enum { S49N_SYNCWAIT, S49N_FINISH, S49N_SUBMIT, S49N_ACQUIRE, S49N_PRESENT, S49N_N };
 static const char *const s49n_name[S49N_N] = {"nvnSyncWait", "nvnQueueFinish", "nvnQueueSubmitCommands", "nvnWindowAcquireTexture", "nvnQueuePresentTexture"};
 static _Atomic uint64_t s49n_n[S49N_N], s49n_ns[S49N_N], s49n_max[S49N_N], s49n_next, s49n_last;
-static int s49n_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NXN1X_S49"); on = e && e[0] == '1'; } return on; }   // s54: default off (NXN1X_S49=1 on)
+static int s49n_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NXN1X_S49"); on = !(e && e[0] == '0'); } return on; }   // on, as nxn1x_gem (NXN1X_S49=0 off)
 // s50 (lane A, TEST SWITCH): DM_VK_S50_NOPACE=1 runs the guest frame loop unpaced. nvnWindowAcquireTexture skips the vsync / display-link pacing
 // (link_wait, sleep_until the texture's avail time) but keeps the correctness waits (the snapshot ring, mtl_present_wait for the texture's previous
 // present); NXN1X's compositor (core/nvn/nvn_output.cpp) then keeps only the newest pending present so presents never back the guest up at 60 Hz.
@@ -1151,14 +1157,85 @@ NVN(nvnQueueBuilderSetDefaults, void, NVNqueueBuilder *b) {
 }
 NVN(nvnQueueBuilderSetDevice, void, NVNqueueBuilder *b, NVNdevice *d) { QB(b)->dev = d; }
 NVN(nvnQueueBuilderSetFlags, void, NVNqueueBuilder *b, int f) { QB(b)->flags = f; }
-NVN(nvnQueueBuilderSetCommandMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->cmd_sz = n; }
-NVN(nvnQueueBuilderSetComputeMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->comp_sz = n; }
-NVN(nvnQueueBuilderSetControlMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->ctl_sz = n; }
-NVN(nvnQueueBuilderSetCommandFlushThreshold, void, NVNqueueBuilder *b, size_t n) { QB(b)->flush = n; }
-// Queue memory: the sum of the command + compute + control blocks rounded to 4 KiB (the host does not use it; the game only needs to allocate this size)
+NVN(nvnQueueBuilderSetCommandMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->cmd_sz = (uint32_t)n; }
+NVN(nvnQueueBuilderSetComputeMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->comp_sz = (uint32_t)n; }
+NVN(nvnQueueBuilderSetControlMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->ctl_sz = (uint32_t)n; }
+NVN(nvnQueueBuilderSetCommandFlushThreshold, void, NVNqueueBuilder *b, size_t n) { QB(b)->flush = (uint32_t)n; }
+NVN_NOPROTO(nvnQueueBuilderSetRayTracingMemorySize, void, NVNqueueBuilder *b, size_t n) { QB(b)->rt_sz = (uint32_t)n; }
+// NVN2 ray tracing, the CPU side (ABI as nxnative restored it: docs/ASTRA_REQUEST_WELCOME_TOUR_RAYTRACING_2026-11-27.md and its answer). The host runs no
+// ray tracing yet: builds and dispatches stay unimplemented (nothing drawn, as the emulated path shows it), but the queries a game sizes its memory by
+// answer. Unanswered, Welcome Tour took a GPU address left on its stack as the acceleration structure size, asked its heap for about 512 GiB and aborted
+typedef struct {
+    uint32_t type, pad;
+    uint64_t data;            // triangles: vertices; AABBs: boxes; instances: their address
+    uint32_t count0;          // triangles: vertex count; AABBs and instances: their count
+    uint32_t w20, w24, w28;
+    uint64_t indices;         // triangles only
+    uint32_t index_count, index_type, primitive_offset, flags;
+    uint64_t transform;
+} nvn_as_geometry;            // 64 bytes
+typedef struct {
+    uint32_t flags, operation;
+    const nvn_as_geometry *geometries;
+    uint32_t count, pad;
+    uint64_t source, destination, destination_size, scratch, scratch_size;
+} nvn_as_build;               // 64 bytes
+_Static_assert(sizeof(nvn_as_geometry) == 64 && sizeof(nvn_as_build) == 64, "NVN2 acceleration structure descriptors are 64 bytes");
+enum { AS_GEOM_TRIANGLES = 1, AS_GEOM_AABBS = 2, AS_GEOM_INSTANCES = 3, AS_MAX_GEOMETRIES = 4096 };
+static uint64_t as_round256(uint64_t n) { return (n + 255) & ~(uint64_t)255; }
+// Sizes in the range a GPU driver asks for (NVIDIA BLAS about 64 bytes a triangle or box, TLAS 128 an instance, scratch about half): only the
+// game's own allocations follow them while the host builds nothing, so they need to be sane, not exact
+NVN_NOPROTO(nvnDeviceCalculateAccelerationStructureMemoryRequirements, void, const NVNdevice *d, const nvn_as_build *build, uint64_t *storage, uint64_t *build_scratch,
+            uint64_t *update_scratch) {
+    (void)d;
+    uint64_t prims = 0, instances = 0;
+    const uint32_t n = build && build->geometries ? (build->count < AS_MAX_GEOMETRIES ? build->count : AS_MAX_GEOMETRIES) : 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const nvn_as_geometry *g = &build->geometries[i];
+        if (g->type == AS_GEOM_TRIANGLES) prims += (g->indices || g->index_count ? g->index_count : g->count0) / 3;
+        else if (g->type == AS_GEOM_AABBS) prims += g->count0;
+        else if (g->type == AS_GEOM_INSTANCES) instances += g->count0;
+    }
+    const uint64_t st = as_round256(1024 + 64 * prims + 128 * instances);
+    const uint64_t sc = as_round256(1024 + 32 * prims + 64 * instances);
+    if (storage) *storage = st;
+    if (build_scratch) *build_scratch = sc;
+    if (update_scratch) *update_scratch = sc;
+    static int said;
+    if (said < 8) {
+        said++;
+        LOG("[nvn] rt: acceleration structure sizes for %u geometries (%llu primitives, %llu instances, flags %#x): storage %llu, build and update scratch %llu (the host builds nothing yet)",
+            n, (unsigned long long)prims, (unsigned long long)instances, build ? build->flags : 0, (unsigned long long)st, (unsigned long long)sc);
+    }
+}
+// The 12-byte group (three signed indices) comes by value in x1 / x2. The handle written is the first 16 bytes of the game's 32-byte record (the rest
+// is left as it is): the program and the group, a token the host's own ray tracing would resolve
+typedef struct { int32_t idx[3]; } nvn_rt_group;
+NVN_NOPROTO(nvnProgramGetShaderGroupHandle, void, const NVNprogram *p, nvn_rt_group group, void *out) {
+    if (!out) return;
+    const uint32_t token[4] = {(uint32_t)group.idx[0], (uint32_t)group.idx[1], (uint32_t)group.idx[2], (uint32_t)((uintptr_t)p >> 4)};
+    memcpy(out, token, sizeof token);
+}
+NVN_NOPROTO(nvnQueueBuilderGetDevice, const NVNdevice *, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->dev; }
+NVN_NOPROTO(nvnQueueBuilderGetFlags, int, const NVNqueueBuilder *b) { return (int)((const queue_builder_t *)b)->flags; }
+NVN_NOPROTO(nvnQueueBuilderGetQueuePriority, int, const NVNqueueBuilder *b) { return (int)((const queue_builder_t *)b)->prio; }
+NVN_NOPROTO(nvnQueueBuilderGetCommandMemorySize, size_t, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->cmd_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetComputeMemorySize, size_t, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->comp_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetControlMemorySize, size_t, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->ctl_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetCommandFlushThreshold, size_t, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->flush; }
+// NVN2 (nxnative's restored ABI): the size goes out through an int pointer, 32 bits; the return says whether a size was set
+NVN_NOPROTO(nvnQueueBuilderGetRayTracingMemorySize, NVNboolean, const NVNqueueBuilder *b, int *size) {
+    const uint32_t n = ((const queue_builder_t *)b)->rt_sz;
+    if (size) *size = (int)n;
+    return n != 0;
+}
+NVN_NOPROTO(nvnQueueBuilderGetMemorySize, size_t, const NVNqueueBuilder *b) { return (size_t)((const queue_builder_t *)b)->mem_sz; }
+NVN_NOPROTO(nvnQueueBuilderGetMemory, void *, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->mem; }
+NVN_NOPROTO(nvnQueueBuilderGetPrimaryQueue, const NVNqueue *, const NVNqueueBuilder *b) { return ((const queue_builder_t *)b)->primary; }
+// Queue memory: the sum of the command + compute + control + ray tracing blocks rounded to 4 KiB (the host does not use it; the game only needs to allocate this size)
 NVN(nvnQueueBuilderGetQueueMemorySize, size_t, const NVNqueueBuilder *b) {
     const queue_builder_t *o = (const queue_builder_t *)b;
-    return (o->cmd_sz + o->comp_sz + o->ctl_sz + 4095) & ~(size_t)4095;
+    return ((size_t)o->cmd_sz + (size_t)o->comp_sz + (size_t)o->ctl_sz + (size_t)o->rt_sz + 4095) & ~(size_t)4095;
 }
 NVN(nvnQueueBuilderSetQueueMemory, void, NVNqueueBuilder *b, void *m, size_t n) { QB(b)->mem = m; QB(b)->mem_sz = n; }
 NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
@@ -1215,10 +1292,12 @@ static void cs_dump(void) {   // Called once per frame (at present)
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) cs_op(op, size); }
 // New segment: if the recording in progress has records, write a JUMP at the end of the old segment to link it. A recording with none yet starts in the new segment
 // (its first record is its handle), and the bytes at the old write position are not its own: after an END that took the last bytes there is no room there at all
+static void vbtrace_jump(const void *cmd, const uint8_t *from, const uint8_t *to);   // vbtrace (below)
 static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
     uint8_t *start = align8(mem), *end = mem + n;
     if (o->recording == 1 && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8);
-        o->used += 16; }   // the JUMP also occupies guest memory of this recording: count it in used, so the game packing the next recording right behind by used does not overwrite it
+        o->used += 16;
+        vbtrace_jump(o, o->cur, start); }   // the JUMP also occupies guest memory of this recording: count it in used, so the game packing the next recording right behind by used does not overwrite it
     o->cur = start; o->end = end;
 }
 // Host-supplied segment when the game's own command memory runs out: when the game's out-of-memory callback cannot allocate from its command memory pool, it calls AddCommandMemory with an empty pool (p = NULL, n = 0)
@@ -1241,38 +1320,77 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
 #define HOSTSEG_SMALL (4u << 10)
 #define HOSTSEG_CAP (1u << 30)
 uint64_t dm_nvn_frame_count(void);
-typedef struct { uint8_t *mem; size_t n; uint64_t frame; int busy; uintptr_t org_lo, org_hi; int why; const void *cmd; } hostseg_t;   // cmd: the command buffer it was lent to (combined1120: hostseg_tie)   // org: the guest range of the recording it hangs off (0 = unknown, never reclaimed); why: HS_* (f1)
+typedef struct {
+    uint8_t *mem;
+    size_t n;
+    uint64_t frame;
+    int busy;
+    uintptr_t org_lo, org_hi;   // the guest range of the recording it hangs off (0 = unknown, never reclaimed)
+    int why;                    // HS_* (f1)
+    const void *cmd;            // the command buffer it was lent to (combined1120: hostseg_tie)
+    uint64_t seq;               // lend order, to find the segments a recording ran through after the one it began in
+    int home_pend;              // a recording that began here ended in host memory too: its home is the next chunk the game gives
+    uint64_t handle_frame;      // frame of the last recording that began here (0: none), for the reclaim log
+} hostseg_t;
 // f1: why a segment was lent. OWED: the game's callback runs at the gate's return (s55) and adds its own memory; REFUSED: the callback was asked and refused
 // (no guest call will come, the game keeps recording into host memory); NOCB: the command buffer has no callback; EMPTY: the game granted an empty pool
 enum { HS_OWED = 1, HS_REFUSED, HS_NOCB, HS_EMPTY, HS_N };
 #define HOSTSEG_OWED (16u << 10)   // f1: an owed segment holds the rest of one NVN call, the game's memory follows at the gate's return
 static void hostseg_report(const char *when);
 static hostseg_t *g_hostseg; static int g_nhostseg, g_caphostseg; static uint64_t g_hostseg_bytes;
+static uint64_t g_hostseg_seq;
+static uintptr_t g_hostseg_lo = UINTPTR_MAX, g_hostseg_hi;   // address window of all segments: a handle outside it is guest memory
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
     if (empty_pool) return want && want <= HOSTSEG_SMALL && !o->recording ? HOSTSEG_SMALL : HOSTSEG_SZ;
     return want + 16 > HOSTSEG_SZ ? (want + 16 + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;   // 16: room for the next JUMP (want holds OP_RESERVE already, this is slack for the alignment)
 }
 // Take a segment of n bytes: origin = the current recording's guest bytes [BEGIN, end of JUMP); if the write pointer is already in a host segment (overflowing again), keep that segment's origin
+static uint64_t g_hostseg_narrowed;   // segments whose guest range was cut to the chunk they overflowed from (hostseg_take)
+static int hseg_chunk_on(void) {   // DM_NVN_HSEG_CHUNK=0: a segment's guest range from BEGIN, as before
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_HSEG_CHUNK");
+        v = !(e && *e == '0');
+        LOG("[nvn] hostseg: a host-lent segment's guest range stops at the start of the chunk it overflowed from: %s (DM_NVN_HSEG_CHUNK)", v ? "on" : "off");
+    }
+    return v;
+}
 static uint8_t *hostseg_take(const cmd_t *o, size_t n, int why) {
     static unsigned total; uint64_t f = dm_nvn_frame_count(); uint8_t *m = NULL;
     uintptr_t lo = 0, hi = 0, cur = o ? (uintptr_t)o->cur : 0;
     pthread_mutex_lock(&g_hostseg_mu);
     int in_seg = 0;   // by the segment's end too: a small segment can end where another one starts
     for (int i = 0; i < g_nhostseg && cur; i++) if (cur >= (uintptr_t)g_hostseg[i].mem && o->end == g_hostseg[i].mem + g_hostseg[i].n) { lo = g_hostseg[i].org_lo; hi = g_hostseg[i].org_hi; in_seg = 1; break; }
-    if (!in_seg && o && o->recording && o->cur) { lo = o->recording == 1 && o->begin && (uintptr_t)o->begin <= cur ? (uintptr_t)o->begin : cur; hi = cur + 16; }
+    // A recording with no records yet starts in the new segment and owns no guest bytes at cur: the game may give that chunk's tail out
+    // while the recording is still open there (Mario Tennis Fever's cached lists). An owed one waits for the chunk its callback answers
+    // (hostseg_tie) or its END (hostseg_home_end) instead
+    const int unstarted_owed = o && o->recording == 2 && why == HS_OWED;
+    // The guest bytes are the recording's part in the chunk it overflowed from: from BEGIN, or from that chunk's start (cur - used: used counts from the game's
+    // last AddCommandMemory) when the recording began in another chunk. A game that hands out 1 KB chunks one at a time (Pokemon Legends Z-A) moves a recording
+    // through many chunks far apart; [BEGIN, cur) then spanned other command buffers' chunks, and handing one of those out freed this segment while its list was
+    // still to be replayed: another recording took it, and the first list drew that one's UI (the talk prompt and HUD blinked)
+    if (!in_seg && o && o->recording && o->cur && !unstarted_owed) {
+        const uintptr_t chunk = o->used <= cur ? cur - (uintptr_t)o->used : cur;
+        lo = o->recording == 1 && o->begin && (uintptr_t)o->begin <= cur ? (uintptr_t)o->begin : cur;
+        if (lo < chunk && hseg_chunk_on()) { lo = chunk; g_hostseg_narrowed++; }
+        hi = cur + 16;
+    }
+    const uint64_t seq = ++g_hostseg_seq;
     for (int i = 0; i < g_nhostseg && !m; i++)
-        if (!g_hostseg[i].busy && g_hostseg[i].n == n) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi, why, o }; m = g_hostseg[i].mem; }
+        if (!g_hostseg[i].busy && g_hostseg[i].n == n) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi, why, o, seq, 0 }; m = g_hostseg[i].mem; }
     if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
         if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
-        g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi, why, o }; g_hostseg_bytes += n;
+        g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi, why, o, seq, 0 }; g_hostseg_bytes += n;
+        if ((uintptr_t)m < g_hostseg_lo) __atomic_store_n(&g_hostseg_lo, (uintptr_t)m, __ATOMIC_RELAXED);
+        if ((uintptr_t)m + n > g_hostseg_hi) __atomic_store_n(&g_hostseg_hi, (uintptr_t)m + n, __ATOMIC_RELAXED);
     }
     unsigned t = ++total; int ns = g_nhostseg; uint64_t bytes = g_hostseg_bytes;
     pthread_mutex_unlock(&g_hostseg_mu);
     if (!m) { hostseg_report("at the cap");   // f1: which path filled it
         die("NVN command memory: the game's pool is empty and host-lent segments reached %u MB without being reclaimed by the game's blocks", HOSTSEG_CAP >> 20); }
     if (t % 1024 == 0) hostseg_report("every 1024 lends");   // f1
-    if (t == 1 || t % 1024 == 0) LOG("[nvn] the game's command memory ran short, the host lends a segment of %zu KB (%u times so far, frame %llu, segment pool %d segments, %llu KB)", n >> 10, t, (unsigned long long)f, ns, (unsigned long long)(bytes >> 10));
+    if (t == 1 || t % 1024 == 0) LOG("[nvn] the game's command memory ran short, the host lends a segment of %zu KB (%u times so far, frame %llu, segment pool %d segments, %llu KB; guest range cut to the chunk it overflowed from %llu times)", n >> 10, t, (unsigned long long)f, ns, (unsigned long long)(bytes >> 10), (unsigned long long)g_hostseg_narrowed);
     return m;
 }
 // combined1120: an owed segment lent when the command buffer had no guest memory at all (its first record overflowed: guest used 0, free 0) had no guest range and was
@@ -1290,16 +1408,151 @@ static void hostseg_tie(const void *cmd, uintptr_t lo, uintptr_t hi) {
     static uint64_t said; if (g_hostseg_tied && (said == 0 || g_hostseg_tied >= 2 * said)) { said = g_hostseg_tied; LOG("[nvn] combined1120: owed host-lent segments with no guest range tied to the chunk the game's callback answered with: %llu so far (reclaimed when it gives that chunk out again)", (unsigned long long)g_hostseg_tied); }
 }
 // The game gives out [lo, hi): segments whose recording's guest bytes overlap it are dead, reclaim them
-static void hostseg_release(uintptr_t lo, uintptr_t hi) {
+static uint64_t g_hostseg_kept_open;
+static void hostseg_release(const void *cmd, uintptr_t lo, uintptr_t hi) {
+    static uint64_t logged;
     pthread_mutex_lock(&g_hostseg_mu);
-    for (int i = 0; i < g_nhostseg; i++) if (g_hostseg[i].busy && g_hostseg[i].org_hi > lo && g_hostseg[i].org_lo < hi) g_hostseg[i].busy = 0;
+    for (int i = 0; i < g_nhostseg; i++) {
+        hostseg_t *s = &g_hostseg[i];
+        if (!s->busy || s->home_pend || s->org_hi <= lo || s->org_lo >= hi) continue;
+        // A command buffer still recording in this segment is not done with it: the chunk given out is where its recording goes on (the game can hand back
+        // the chunk whose end jumped here, Pokemon Legends Z-A's 1 KB chunks). Freed here, another command buffer was lent it in the same frame and the two
+        // recordings overwrote each other's records: lists abandoned, then a crash. It is freed when its range is given out with no recording in it
+        const cmd_t *owner = s->cmd;
+        if (owner && owner->end == s->mem + s->n) {
+            const uint64_t k = ++g_hostseg_kept_open;
+            if (k <= 8 || k % 1000 == 0)
+                LOG("[nvn] hostseg: segment %p kept: cmd %p still records in it while the game gives out %p..%p (its range %p..%p) to cmd %p (%llu so far)",
+                    (void *)s->mem, (const void *)owner, (void *)lo, (void *)hi, (void *)s->org_lo, (void *)s->org_hi, cmd, (unsigned long long)k);
+            continue;
+        }
+        s->busy = 0;
+        if (!s->handle_frame) continue;
+        if (++logged <= 32 || logged % 1000 == 0) {
+            LOG("[nvn] hseg_home: segment %p holding a handle (recorded frame %llu, cmd %p) reclaimed at frame %llu: grant %p..%p to cmd %p overlaps its range %p..%p (%llu so far)",
+                (void *)s->mem, (unsigned long long)s->handle_frame, s->cmd, (unsigned long long)dm_nvn_frame_count(), (void *)lo, (void *)hi, cmd,
+                (void *)s->org_lo, (void *)s->org_hi, (unsigned long long)logged);
+        }
+    }
+    pthread_mutex_unlock(&g_hostseg_mu);
+}
+// A recording that begins in a host segment lives, on hardware, in the chunk the game hands over after the overflow, not in the
+// chunk the segment was lent from. Reclaiming the segment when that older chunk came round again rewrote handles the game still
+// CALLs every frame (Mario Tennis Fever's cached lists, overwritten two frames after recording). So at EndRecording the segments
+// from the one holding the handle onwards take the range of the END record; if the END is in host memory too, they wait for the
+// next chunk the game gives this command buffer (hostseg_home_grant). DM_NVN_HSEG_HOME=0 turns this off.
+static int hseg_home_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_HSEG_HOME");
+        v = !(e && *e == '0');
+    }
+    return v;
+}
+static uint64_t g_hseg_homed, g_hseg_pend;
+static int hostseg_holding(uintptr_t a) {   // under g_hostseg_mu: the busy segment whose bytes hold a, or -1
+    for (int i = 0; i < g_nhostseg; i++) {
+        const hostseg_t *s = &g_hostseg[i];
+        if (s->busy && a >= (uintptr_t)s->mem && a < (uintptr_t)s->mem + s->n) return i;
+    }
+    return -1;
+}
+#define HSEG_PEND_CAP (64u << 20)   // waiting segments beyond this fall back to the old reclaim, so a command buffer that never gets a chunk cannot fill the pool
+static uint64_t hostseg_pend_bytes(void) {   // under g_hostseg_mu
+    uint64_t b = 0;
+    for (int i = 0; i < g_nhostseg; i++) {
+        if (g_hostseg[i].busy && g_hostseg[i].home_pend) b += g_hostseg[i].n;
+    }
+    return b;
+}
+static void hostseg_home_end(const cmd_t *o) {
+    const uintptr_t h = (uintptr_t)o->begin;
+    if (!h || !hseg_home_on()) return;
+    pthread_mutex_lock(&g_hostseg_mu);
+    const int first = h >= g_hostseg_lo && h < g_hostseg_hi ? hostseg_holding(h) : -1;
+    if (first < 0) {
+        pthread_mutex_unlock(&g_hostseg_mu);
+        return;
+    }
+    g_hostseg[first].handle_frame = dm_nvn_frame_count();
+    if (g_hostseg[first].cmd != o) {
+        const void *lent_to = g_hostseg[first].cmd;
+        pthread_mutex_unlock(&g_hostseg_mu);
+        static uint64_t other;
+        if (++other <= 16 || other % 1000 == 0) {
+            LOG("[RED] [nvn] hseg_home: handle %p of cmd %p began in a segment lent to cmd %p: not re-tied (%llu so far)", (void *)h, (const void *)o, lent_to, (unsigned long long)other);
+        }
+        return;
+    }
+    const uintptr_t end_rec = (uintptr_t)o->cur - 8;
+    const int ended_in_host = hostseg_holding(end_rec) >= 0;
+    const uint64_t seq0 = g_hostseg[first].seq;
+    if (ended_in_host && hostseg_pend_bytes() > HSEG_PEND_CAP) {
+        pthread_mutex_unlock(&g_hostseg_mu);
+        static int said;
+        if (!said++) LOG("[RED] [nvn] hseg_home: %u MB of host segments wait for a chunk the game never gives; later ones are reclaimed as before", HSEG_PEND_CAP >> 20);
+        return;
+    }
+    for (int i = 0; i < g_nhostseg; i++) {
+        hostseg_t *s = &g_hostseg[i];
+        if (!s->busy || s->cmd != o || s->seq < seq0) continue;
+        s->home_pend = ended_in_host;
+        if (!ended_in_host) {
+            s->org_lo = end_rec;
+            s->org_hi = end_rec + 8;
+        }
+    }
+    const uint64_t n = ended_in_host ? ++g_hseg_pend : ++g_hseg_homed;
+    pthread_mutex_unlock(&g_hostseg_mu);
+    if ((n & (n - 1)) == 0) {
+        LOG("[nvn] hseg_home: a handle began in a host segment, kept until the game gives out its %s again (%llu %s so far)",
+            ended_in_host ? "next chunk" : "END record's chunk", (unsigned long long)n, ended_in_host ? "waiting for a chunk" : "tied to their END");
+    }
+}
+// For a skipped CALL: which memory holds the handle, a host segment (its state now) or not, to say what rewrote it
+static const void *hostseg_describe(uintptr_t h, const void *rec_cmd, const char *what) {   // the command buffer the segment holding h was lent to, or NULL
+    pthread_mutex_lock(&g_hostseg_mu);
+    int idx = -1;
+    for (int i = 0; i < g_nhostseg && idx < 0; i++) {
+        if (h >= (uintptr_t)g_hostseg[i].mem && h < (uintptr_t)g_hostseg[i].mem + g_hostseg[i].n) idx = i;
+    }
+    const hostseg_t s = idx >= 0 ? g_hostseg[idx] : (hostseg_t){0};
+    const uint64_t taken = g_hostseg_seq;
+    pthread_mutex_unlock(&g_hostseg_mu);
+    if (idx < 0) {
+        LOG("[nvn] hostseg: %s %p (cmd %p) is in no host segment: guest memory", what, (void *)h, rec_cmd);
+        return NULL;
+    }
+    LOG("[nvn] hostseg: %s %p (cmd %p) is at +%#llx of host segment %p (%zu bytes, why %d, busy %d, lent to cmd %p at frame %llu, lend #%llu of %llu, range %p..%p, waiting %d, handle frame %llu)",
+        what, (void *)h, rec_cmd, (unsigned long long)(h - (uintptr_t)s.mem), (void *)s.mem, s.n, s.why, s.busy, s.cmd, (unsigned long long)s.frame,
+        (unsigned long long)s.seq, (unsigned long long)taken, (void *)s.org_lo, (void *)s.org_hi, s.home_pend, (unsigned long long)s.handle_frame);
+    return s.cmd;
+}
+static void hostseg_home_grant(const void *cmd, uintptr_t lo, uintptr_t hi) {   // the chunk a waiting recording would have lived in on hardware
+    pthread_mutex_lock(&g_hostseg_mu);
+    for (int i = 0; i < g_nhostseg; i++) {
+        hostseg_t *s = &g_hostseg[i];
+        if (!s->busy || !s->home_pend || s->cmd != cmd) continue;
+        s->home_pend = 0;
+        s->org_lo = lo;
+        s->org_hi = hi;
+    }
     pthread_mutex_unlock(&g_hostseg_mu);
 }
 // Windows Vulkan replay: the handles EndRecording gave out, for checking each CALL before it is followed (gfx_vk_exec.c). DK cached handles and CALLed them every frame
 // after the bytes there had changed (zeroed, or the middle of other records): the replay walked into them and crashed (11-04). A handle keeps its first record's header;
 // at a CALL a different header means the bytes are no longer that recording. The last grants of command memory are kept to say whether the game had given those bytes out again
 #if DM_WINDOWS
-typedef struct { uintptr_t h; op_hdr hdr; uint64_t frame; const void *cmd; } hrec_t;
+// A handle in a host segment also keeps its first record's bytes: a reused segment can hold another list whose first record has the
+// same op and size, and following it would replay records of another list under this handle
+#define HREC_HEAD 32
+typedef struct { uintptr_t h; op_hdr hdr; uint64_t frame; const void *cmd; uint8_t head[HREC_HEAD]; uint32_t nhead; } hrec_t;
+static uint32_t hrec_head_len(uintptr_t h, const op_hdr *hdr) {   // 0 in guest memory, where the game may rewrite a payload in place
+    const uintptr_t lo = __atomic_load_n(&g_hostseg_lo, __ATOMIC_RELAXED);
+    const uintptr_t hi = __atomic_load_n(&g_hostseg_hi, __ATOMIC_RELAXED);
+    if (h < lo || h >= hi) return 0;
+    return hdr->size < HREC_HEAD ? hdr->size : HREC_HEAD;
+}
 // DM_NVN_CBLOG=1: each command buffer's memory events in one ring (grants, Begin / End, what GetCommandMemoryUsed / Free / Size answered, out-of-memory callbacks),
 // dumped for the command buffer that recorded a handle when a CALL of it is skipped: shows why the game gave the handle's bytes out again
 typedef struct { const void *cmd; char ev; uintptr_t a; uint64_t b; uint64_t frame; } cbev_t;
@@ -1322,9 +1575,36 @@ static hrec_t *g_hrec; static size_t g_hrec_cap, g_hrec_n; static int g_hrec_ful
 typedef struct { uintptr_t lo, hi; uint64_t frame; } grant_t;
 enum { GRANTS = 4096 };
 static grant_t g_grants[GRANTS]; static uint64_t g_ngrants;
-static pthread_mutex_t g_hrec_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct { int state; pthread_mutex_t wmu; } g_hrec_rw = {0, PTHREAD_MUTEX_INITIALIZER};
+static uint64_t g_hrec_ovw_gen;
+enum { HREC_RW_W = 1 << 30 };
+static inline void hrec_rw_pause(int *n) {
+#if defined(__aarch64__)
+    if (++*n < 64) { __asm__ volatile("yield"); return; }
+#else
+    if (++*n < 64) return;
+#endif
+    sched_yield();
+}
+static inline void hrec_rdlock(void) {
+    for (int n = 0;;) {
+        int s = __atomic_load_n(&g_hrec_rw.state, __ATOMIC_RELAXED);
+        if (s & HREC_RW_W) { hrec_rw_pause(&n); continue; }
+        if (__atomic_compare_exchange_n(&g_hrec_rw.state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+}
+static inline void hrec_rdunlock(void) { __atomic_fetch_sub(&g_hrec_rw.state, 1, __ATOMIC_RELEASE); }
+static inline void hrec_wrlock(void) {
+    pthread_mutex_lock(&g_hrec_rw.wmu);
+    __atomic_fetch_or(&g_hrec_rw.state, HREC_RW_W, __ATOMIC_SEQ_CST);
+    for (int n = 0; __atomic_load_n(&g_hrec_rw.state, __ATOMIC_ACQUIRE) != HREC_RW_W;) hrec_rw_pause(&n);
+}
+static inline void hrec_wrunlock(void) {
+    __atomic_fetch_and(&g_hrec_rw.state, ~HREC_RW_W, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_hrec_rw.wmu);
+}
 static size_t hrec_slot(uintptr_t h) { size_t i = (size_t)((h >> 3) * 0x9E3779B97F4A7C15ull) & (g_hrec_cap - 1); while (g_hrec[i].h && g_hrec[i].h != h) i = (i + 1) & (g_hrec_cap - 1); return i; }
-static void hrec_put(uintptr_t h, uint64_t frame, const void *cmd) {   // under g_hrec_mu
+static void hrec_put(uintptr_t h, uint64_t frame, const void *cmd) {   // under hrec_wrlock
     if (!g_hrec_cap || (g_hrec_n + 1) * 2 > g_hrec_cap) {
         size_t nc = g_hrec_cap ? g_hrec_cap * 2 : 1u << 14;
         if (nc > (1u << 22)) { if (!g_hrec_full++) LOG("[RED] [nvn] handle table full (%zu handles): later handles are not checked at CALL", g_hrec_n); return; }
@@ -1332,11 +1612,23 @@ static void hrec_put(uintptr_t h, uint64_t frame, const void *cmd) {   // under 
         g_hrec = nt; g_hrec_cap = nc; for (size_t i = 0; i < oc; i++) if (old[i].h) g_hrec[hrec_slot(old[i].h)] = old[i];
         free(old);
     }
-    size_t i = hrec_slot(h); if (!g_hrec[i].h) g_hrec_n++;
-    g_hrec[i].h = h; memcpy(&g_hrec[i].hdr, (const void *)h, sizeof g_hrec[i].hdr); g_hrec[i].frame = frame; g_hrec[i].cmd = cmd;
+    size_t i = hrec_slot(h);
+    op_hdr nh; memcpy(&nh, (const void *)h, sizeof nh);
+    const uint32_t nhead = hrec_head_len(h, &nh);
+    if (!g_hrec[i].h) {
+        g_hrec_n++;
+    } else if (g_hrec[i].hdr.op != nh.op || g_hrec[i].hdr.size != nh.size || g_hrec[i].nhead != nhead || memcmp(g_hrec[i].head, (const void *)h, nhead)) {
+        __atomic_fetch_add(&g_hrec_ovw_gen, 1, __ATOMIC_RELEASE);
+    }
+    g_hrec[i].h = h;
+    g_hrec[i].hdr = nh;
+    g_hrec[i].frame = frame;
+    g_hrec[i].cmd = cmd;
+    g_hrec[i].nhead = nhead;
+    memcpy(g_hrec[i].head, (const void *)h, nhead);
 }
 static void grant_note(uintptr_t lo, uintptr_t hi) {
-    pthread_mutex_lock(&g_hrec_mu); g_grants[g_ngrants++ % GRANTS] = (grant_t){lo, hi, dm_nvn_frame_count()}; pthread_mutex_unlock(&g_hrec_mu);
+    hrec_wrlock(); g_grants[g_ngrants++ % GRANTS] = (grant_t){lo, hi, dm_nvn_frame_count()}; hrec_wrunlock();
 }
 // jumpchk (11-21, Pokemon Legends Z-A, two crashes at 11:45 and 11:48: c0000005 reading 0x1000000001 in s46_mark, the async replay's walk of a submitted list on the
 // game's thread at nvnQueueSubmitCommands, which followed an OP_JUMP record whose target was 0x1000000001; the PDB named the static walker nvn_host_signal_sync, so
@@ -1345,29 +1637,80 @@ static void grant_note(uintptr_t lo, uintptr_t hi) {
 // A record list's chunks are the host's own memory: a target outside them means the walk is in bytes that are no records (open: which list, and why its JUMP
 // word is that, the log line says where it was)
 int dm_nvn_jump_ok(const void *t) {
+    if (!t || ((uintptr_t)t & 7)) {
+        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) LOG("[RED] [nvn] jumpchk: a record list's JUMP goes to %p, which is no record list: the list ends there (#%d)", t, atomic_load(&n));
+        return 0;
+    }
+    static _Thread_local uintptr_t jok_pg[64];
+    const uintptr_t pg = (uintptr_t)t & ~(uintptr_t)4095;
+    const unsigned slot = (unsigned)(((pg >> 12) * 2654435761u) >> 26) & 63u;
+    if (jok_pg[slot] == pg && (((uintptr_t)t + 7) & ~(uintptr_t)4095) == pg) return 1;
     uint64_t v; vm_size_t got = 0;
-    if (t && !((uintptr_t)t & 7) && vm_read_overwrite(mach_task_self(), (vm_address_t)t, 8, (vm_address_t)&v, &got) == KERN_SUCCESS && got == 8) return 1;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)t, 8, (vm_address_t)&v, &got) == KERN_SUCCESS && got == 8) {
+        if ((((uintptr_t)t + 7) & ~(uintptr_t)4095) == pg) jok_pg[slot] = pg;
+        return 1;
+    }
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) LOG("[RED] [nvn] jumpchk: a record list's JUMP goes to %p, which is no record list: the list ends there (#%d)", t, atomic_load(&n));
     return 0;
 }
 // 1: follow the CALL. 0: the handle's bytes changed since it was recorded: logged, and the CALL is skipped. A handle the table does not hold is followed (only the record checks guard it)
 int dm_nvn_call_check(const void *hp) {
     uintptr_t h = (uintptr_t)hp; if (!h) return 0;
-    pthread_mutex_lock(&g_hrec_mu);
+    static _Thread_local struct { uintptr_t h; op_hdr hdr; uint64_t gen; uint32_t nhead; uint8_t head[HREC_HEAD]; } tl_cc[2048];
+    const uint64_t gen = __atomic_load_n(&g_hrec_ovw_gen, __ATOMIC_ACQUIRE);
+    const unsigned cs = (unsigned)(((h >> 3) * 0x9E3779B97F4A7C15ull) >> 53) & 2047u;
+    if (tl_cc[cs].h == h && tl_cc[cs].gen == gen) {
+        op_hdr now; memcpy(&now, hp, sizeof now);
+        if (now.op == tl_cc[cs].hdr.op && now.size == tl_cc[cs].hdr.size && !memcmp(hp, tl_cc[cs].head, tl_cc[cs].nhead)) return 1;
+    }
+    hrec_rdlock();
     hrec_t r = {0}; if (g_hrec_cap) { size_t i = hrec_slot(h); if (g_hrec[i].h == h) r = g_hrec[i]; }
-    if (!r.h) { pthread_mutex_unlock(&g_hrec_mu); static uint64_t unk; if (!unk++ || unk % 10000 == 0) LOG("[RED] [nvn] CALL of a handle EndRecording never gave out: %p (%llu so far)", hp, (unsigned long long)unk); return 1; }
+    if (!r.h) { hrec_rdunlock(); static uint64_t unk; if (!unk++ || unk % 10000 == 0) LOG("[RED] [nvn] CALL of a handle EndRecording never gave out: %p (%llu so far)", hp, (unsigned long long)unk); return 1; }
     op_hdr now; memcpy(&now, hp, sizeof now);
-    if (now.op == r.hdr.op && now.size == r.hdr.size) { pthread_mutex_unlock(&g_hrec_mu); return 1; }
+    if (now.op == r.hdr.op && now.size == r.hdr.size && !memcmp(hp, r.head, r.nhead)) {
+        const uint64_t g2 = __atomic_load_n(&g_hrec_ovw_gen, __ATOMIC_RELAXED);
+        hrec_rdunlock();
+        tl_cc[cs].h = h;
+        tl_cc[cs].hdr = r.hdr;
+        tl_cc[cs].gen = g2;
+        tl_cc[cs].nhead = r.nhead;
+        memcpy(tl_cc[cs].head, r.head, r.nhead);
+        return 1;
+    }
     // changed: the newest grant since the recording that covers the handle, if any
     uint64_t gf = 0; uintptr_t glo = 0, ghi = 0; uint64_t n = g_ngrants < GRANTS ? g_ngrants : GRANTS;
     for (uint64_t k = 0; k < n; k++) { const grant_t *g = &g_grants[(g_ngrants - 1 - k) % GRANTS]; if (g->frame < r.frame) break; if (h >= g->lo && h < g->hi) { gf = g->frame; glo = g->lo; ghi = g->hi; break; } }
-    pthread_mutex_unlock(&g_hrec_mu);
+    hrec_rdunlock();
     static uint64_t bad; if (++bad <= 16 || bad % 1000 == 0)
         LOG("[RED] [nvn] CALL skipped: handle %p recorded at frame %llu with op %u size %u, now op %u size %u (frame %llu); %s %p..%p at frame %llu (%llu so far)", hp, (unsigned long long)r.frame, r.hdr.op, r.hdr.size, now.op, now.size,
             (unsigned long long)dm_nvn_frame_count(), gf ? "the game gave its memory out again:" : "no grant covering it since (overwritten by something else), last grant", (void *)(gf ? glo : g_grants[(g_ngrants - 1) % GRANTS].lo), (void *)(gf ? ghi : g_grants[(g_ngrants - 1) % GRANTS].hi),
             (unsigned long long)(gf ? gf : g_grants[(g_ngrants - 1) % GRANTS].frame), (unsigned long long)bad);
     if (bad <= 4) cbev_dump(r.cmd);
+    if (bad <= 16 || bad % 1000 == 0) hostseg_describe(h, r.cmd, "skipped handle");
     return 0;
+}
+static void grant_describe(const char *what, uintptr_t a) {   // the newest time the game gave out the guest memory holding a
+    hrec_rdlock();
+    const uint64_t n = g_ngrants < GRANTS ? g_ngrants : GRANTS;
+    grant_t g = {0};
+    for (uint64_t k = 0; k < n && !g.hi; k++) {
+        const grant_t *e = &g_grants[(g_ngrants - 1 - k) % GRANTS];
+        if (a >= e->lo && a < e->hi) g = *e;
+    }
+    hrec_rdunlock();
+    if (g.hi) LOG("[nvn] hostseg: %s %p: the game last gave out %p..%p at frame %llu (now %llu)", what, (void *)a, (void *)g.lo, (void *)g.hi, (unsigned long long)g.frame, (unsigned long long)dm_nvn_frame_count());
+    else LOG("[nvn] hostseg: %s %p: in none of the last %llu grants", what, (void *)a, (unsigned long long)n);
+}
+// The replay met a record that cannot be one (gfx_vk_exec.c bad_record): where the bytes and the jump that led there live, host segment or guest
+// memory, and when the game last gave that memory out, to tell a reused chunk from a segment still being written
+void dm_nvn_bad_record_where(const void *at, const void *jump_from, const void *jump_to) {
+    const void *cmd = hostseg_describe((uintptr_t)at, NULL, "bad record");
+    if (!cmd) grant_describe("bad record", (uintptr_t)at);
+    if (jump_to && jump_to != at && !hostseg_describe((uintptr_t)jump_to, NULL, "last jump target")) grant_describe("last jump target", (uintptr_t)jump_to);
+    const void *from_cmd = jump_from ? hostseg_describe((uintptr_t)jump_from, NULL, "last jump source") : NULL;
+    if (jump_from && !from_cmd) grant_describe("last jump source", (uintptr_t)jump_from);
+    if (cmd) cbev_dump(cmd);
+    else if (from_cmd) cbev_dump(from_cmd);
 }
 #endif
 #if defined(DM_NXN1X)
@@ -1455,7 +1798,8 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
 #endif
     if (!pl || n < 64) { if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); } size_t sz = hostseg_size(CB(c), !pl, n); cmd_new_segment(CB(c), hostseg_take(CB(c), sz, HS_EMPTY), sz); return; }
     if (!pl->mem) { LOG("[RED] AddCommandMemory: pool has no CPU storage"); return; }
-    hostseg_release((uintptr_t)(pl->mem + off), (uintptr_t)(pl->mem + off + n));
+    hostseg_release(CB(c), (uintptr_t)(pl->mem + off), (uintptr_t)(pl->mem + off + n));
+    hostseg_home_grant(CB(c), (uintptr_t)(pl->mem + off), (uintptr_t)(pl->mem + off + n));
 #if defined(DM_NXN1X)
     if (s55_hit) hostseg_tie(CB(c), (uintptr_t)(pl->mem + off), (uintptr_t)(pl->mem + off + n));   // combined1120 (after the release: these segments are now this chunk's)
 #endif
@@ -1515,10 +1859,23 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) { return cmd_alloc_keep(o, si
 // A recording starts with its first command, as in NVN: no BEGIN record, so an empty recording takes only its END. Games size command memory by GetCommandMemoryUsed
 // (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands, and with an
 // 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
+static void ubosnap_begun(const void *c); static void ubosnap_ended(const void *c, uint64_t h);   // ubosnap (below)
+static int vbtrace_on(void);
+static void vbtrace_begin(const void *cmd);
+static void vbtrace_streams(const void *cmd, int n, const NVNvertexStreamState *st);
+static void vbtrace_call(const void *cmd, NVNcommandHandle h);
+static void vbtrace_ended(uint64_t h);
+static void vbtrace_used0(const void *cmd, size_t used);
+static void vbtrace_handle_end(const void *cmd, const void *h, const void *endp, size_t used);
+static size_t h_nvnCommandBufferGetCommandMemoryUsed(const NVNcommandBuffer *c);
+static void vbtrace_submit(void);
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
+    ubosnap_begun(c);   // ubosnap
     cmd_t *o = CB(c);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
+    if (vbtrace_on()) vbtrace_begin(c);
+    if (vbtrace_on()) vbtrace_used0(c, h_nvnCommandBufferGetCommandMemoryUsed(c));
 #if DM_WINDOWS
     cbev(o, 'B', (uintptr_t)o->cur, o->used);
 #endif
@@ -1527,14 +1884,19 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     uint8_t *p = cmd_alloc_keep(o, 8, 0); put_hdr(p, OP_END, 8);   // nothing follows: the END may take the segment's last bytes
     o->recording = 0;
+    hostseg_home_end(o);
+    if (vbtrace_on() && o->begin) vbtrace_ended((uint64_t)(uintptr_t)o->begin);
+    if (vbtrace_on() && o->begin) vbtrace_handle_end(c, o->begin, p, h_nvnCommandBufferGetCommandMemoryUsed(c));
 #if DM_WINDOWS
-    if (o->begin) { pthread_mutex_lock(&g_hrec_mu); hrec_put((uintptr_t)o->begin, dm_nvn_frame_count(), o); pthread_mutex_unlock(&g_hrec_mu); }
+    if (o->begin) { hrec_wrlock(); hrec_put((uintptr_t)o->begin, dm_nvn_frame_count(), o); hrec_wrunlock(); }
+    ubosnap_ended(c, (uint64_t)(uintptr_t)o->begin);   // ubosnap
     cbev(o, 'E', (uintptr_t)o->begin, (uint64_t)(uintptr_t)o->cur);
 #endif
     return (NVNcommandHandle)o->begin;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
 NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    if (vbtrace_on()) for (int i = 0; i < n; i++) vbtrace_call(c, h[i]);
     for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
 }
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
@@ -1580,7 +1942,7 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 #define RECN(c, OP, T, ARR, N) ((T *)rec((c), (OP), offsetof(T, ARR) + sizeof(((T *)0)->ARR[0]) * (size_t)(N)))
 // Draws carry the indirect / multi-draw fields (ind onwards) only when they use them: a plain indexed draw record is 0x28 bytes instead of 0x40 (nvn_obj.h draw_rec)
 static void rec_draw(NVNcommandBuffer *c, p_draw d) { size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
-static void rec_draw_idx(NVNcommandBuffer *c, p_draw_idx d) { size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind); memcpy(rec(c, OP_DRAW_IDX, n), &d, n); }
+static void *rec_draw_idx(NVNcommandBuffer *c, p_draw_idx d) { size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind); void *p = rec(c, OP_DRAW_IDX, n); memcpy(p, &d, n); return p; }
 static void copy_view(view_t *dst, uint8_t *has, const NVNtextureView *v) { *has = v != NULL; if (v) *dst = *(const view_t *)v; }
 // Records with textures snapshot the texture objects (0x80 bytes each, after the record struct) and replay reads the snapshots: an NVN command no longer depends on the API object once recorded, and the game may finalize, free or reuse it before submitting.
 // Unity (Engage) does so when it changes scenes; only the object pointer used to be recorded, and replay read other data (a texture 1869367126 high, a Metal assertion abort).
@@ -1651,21 +2013,510 @@ NVN(nvnCommandBufferBindVertexAttribState, void, NVNcommandBuffer *c, int n, con
 NVN(nvnCommandBufferBindVertexStreamState, void, NVNcommandBuffer *c, int n, const NVNvertexStreamState *st) {
     if (n < 0 || n > 16) { LOG("[RED] BindVertexStreamState n=%d", n); return; }
     p_bind_vstream *r = RECN(c, OP_BIND_VSTREAM, p_bind_vstream, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 8 * n);
+    if (vbtrace_on()) vbtrace_streams(c, n, st);
+}
+// vbtrace (NXN1X_VBTRACE=1, log only): each vertex buffer bind record as the game made it (where it went, the stream's range, the frame), so the replay can say
+// what a bind record held when it was written. Mario Tennis Fever's wall draws of b92f6222e9ae32a0 replayed another model's streams (840 bytes for a 4,128-vertex model)
+enum { VBT_N = 1 << 16 };
+typedef struct { const void *rec; uint64_t addr, size, frame, site, src; uint32_t stream; } vbt_ent;
+static vbt_ent g_vbt[VBT_N]; static uint64_t g_nvbt; static int g_vbt_on = -1;
+static pthread_mutex_t g_vbt_mu = PTHREAD_MUTEX_INITIALIZER;
+static int vbtrace_on(void) {
+    if (g_vbt_on < 0) g_vbt_on = getenv("NXN1X_VBTRACE") != NULL;
+    return g_vbt_on;
+}
+static void vbtrace_note(const void *rec, uint32_t stream, uint64_t addr, uint64_t size, uint64_t site, const void *src) {
+    pthread_mutex_lock(&g_vbt_mu);
+    g_vbt[g_nvbt++ % VBT_N] = (vbt_ent){rec, addr, size, dm_nvn_frame_count(), site, (uint64_t)(uintptr_t)src, stream};
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+// the replay: what the newest bind written at rec held; 0 when the ring has no write there (older than the ring, or made by no bind)
+int nvn_vbtrace_find(const void *rec, uint64_t *addr, uint64_t *size, uint64_t *frame, int *writes, uint64_t *site, uint64_t *src) {
+    if (!vbtrace_on()) return 0;
+    int found = 0;
+    *writes = 0;
+    pthread_mutex_lock(&g_vbt_mu);
+    const uint64_t n = g_nvbt < VBT_N ? g_nvbt : VBT_N;
+    for (uint64_t i = 0; i < n; i++) {
+        const vbt_ent *e = &g_vbt[(g_nvbt - 1 - i) % VBT_N];
+        if (e->rec != rec) continue;
+        if (!found) { *addr = e->addr; *size = e->size; *frame = e->frame; *site = e->site; *src = e->src; found = 1; }
+        (*writes)++;
+    }
+    pthread_mutex_unlock(&g_vbt_mu);
+    return found;
+}
+int nvn_in_hostseg(const void *p) {
+    const uintptr_t a = (uintptr_t)p;
+    return a >= __atomic_load_n(&g_hostseg_lo, __ATOMIC_RELAXED) && a < __atomic_load_n(&g_hostseg_hi, __ATOMIC_RELAXED);
+}
+// vbtrace, the record side: per command buffer (a side table, cmd_t has no room), the streams bound since its BeginRecording, so a draw whose indices go past
+// stream 0 can say whether this command buffer bound it at all or the draw relies on a bind made elsewhere
+enum { VBT_CBS = 256 };
+typedef struct { const void *cmd; uint64_t addr[16], size[16]; uint32_t stride[16], bound, binds, draws, calls, call_binds; uint64_t begun, call_h; const void *call_rec0; uint64_t used0; int nj; const void *jf[4], *jt[4]; } vbt_cb;
+static vbt_cb g_vbt_cb[VBT_CBS];
+static vbt_cb *vbt_cb_get(const void *cmd) {   // under g_vbt_mu
+    int free_slot = -1;
+    for (int i = 0; i < VBT_CBS; i++) {
+        if (g_vbt_cb[i].cmd == cmd) return &g_vbt_cb[i];
+        if (!g_vbt_cb[i].cmd && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) return NULL;
+    g_vbt_cb[free_slot].cmd = cmd;
+    return &g_vbt_cb[free_slot];
+}
+static void vbtrace_begin(const void *cmd) {
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) { b->bound = 0; b->binds = 0; b->draws = 0; b->calls = 0; b->call_binds = 0; b->call_h = 0; b->call_rec0 = NULL; b->begun = dm_nvn_frame_count(); b->nj = 0; }
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+static void vbtrace_bind(const void *cmd, int first, int n, const NVNbufferRange *rg) {
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) {
+        b->binds++;
+        for (int i = 0; i < n && first + i < 16; i++) { b->addr[first + i] = rg[i].address; b->size[first + i] = rg[i].size; b->bound |= 1u << (first + i); }
+    }
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+static void vbtrace_streams(const void *cmd, int n, const NVNvertexStreamState *st) {
+    vs_st v[16];
+    memcpy(v, st, sizeof(vs_st) * (size_t)n);
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) for (int i = 0; i < n; i++) b->stride[i] = v[i].stride;
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+// vbtrace, calls: each called handle's stream 0 bind at the call, checked again at the next submit (did the game change the handle after calling it?), and
+// whether the handle had been ended when it was called (EndRecording seen for that address, the record sequence of that end)
+enum { VBC_N = 4096, VBE_N = 1 << 16 };
+typedef struct { uint64_t h, addr0, size0, frame, seq; } vbc_ent;
+static vbc_ent g_vbc[VBC_N]; static uint64_t g_nvbc, g_vbc_done, g_vb_seq;
+static struct { uint64_t h, seq; } g_vbe[VBE_N];
+static int vbtrace_walk0(uint64_t h, uint64_t *addr0, uint64_t *size0) {   // the handle's last stream 0 bind as its records read now
+    const uint8_t *q = (const uint8_t *)(uintptr_t)h;
+    int got = 0;
+    for (int k = 0; q && k < 65536; k++) {
+        op_hdr hd;
+        memcpy(&hd, q, sizeof hd);
+        if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7) || hd.op == OP_END) break;
+        if (hd.op == OP_JUMP) {
+            const uint8_t *t;
+            memcpy(&t, q + 8, 8);
+#if DM_WINDOWS
+            if (!dm_nvn_jump_ok(t)) break;
+#endif
+            q = t;
+            continue;
+        }
+        if (hd.op == OP_BIND_VBUF || hd.op == OP_BIND_VBUF1) {
+            p_bind_vbuf tv;
+            const p_bind_vbuf *v = vbuf_rec(hd.op, q + 8, &tv);
+            if (v->first == 0 && v->n > 0) { *addr0 = v->r[0].address; *size0 = v->r[0].size; got = 1; }
+        }
+        q += hd.size;
+    }
+    return got;
+}
+static void vbtrace_ended(uint64_t h) {
+    pthread_mutex_lock(&g_vbt_mu);
+    uint32_t i = (uint32_t)((h >> 3) * 0x9E3779B97F4A7C15ull >> 48) & (VBE_N - 1);
+    for (int p = 0; p < 64 && g_vbe[i].h && g_vbe[i].h != h; p++) i = (i + 1) & (VBE_N - 1);
+    g_vbe[i].h = h;
+    g_vbe[i].seq = ++g_vb_seq;
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+static uint64_t vbtrace_end_seq(uint64_t h) {   // under g_vbt_mu: 0 = no EndRecording gave this handle out
+    uint32_t i = (uint32_t)((h >> 3) * 0x9E3779B97F4A7C15ull >> 48) & (VBE_N - 1);
+    for (int p = 0; p < 64 && g_vbe[i].h; p++, i = (i + 1) & (VBE_N - 1)) if (g_vbe[i].h == h) return g_vbe[i].seq;
+    return 0;
+}
+static void vbtrace_submit(void) {
+    pthread_mutex_lock(&g_vbt_mu);
+    const uint64_t from = g_nvbc > VBC_N && g_vbc_done < g_nvbc - VBC_N ? g_nvbc - VBC_N : g_vbc_done;
+    const uint64_t to = g_nvbc;
+    g_vbc_done = to;
+    vbc_ent e[64];
+    int ne = 0;
+    static uint64_t checked, changed;
+    for (uint64_t i = from; i < to; i++) {
+        const vbc_ent c = g_vbc[i % VBC_N];
+        uint64_t a = 0, n = 0;
+        vbtrace_walk0(c.h, &a, &n);
+        checked++;
+        if (a == c.addr0 && n == c.size0) continue;
+        changed++;
+        if (ne < 64) e[ne++] = (vbc_ent){c.h, a, n, c.frame, c.seq};
+        if (ne < 64) e[ne++] = c;
+    }
+    const uint64_t ck = checked, ch = changed;
+    pthread_mutex_unlock(&g_vbt_mu);
+    static _Atomic int said;
+    for (int i = 0; i + 1 < ne; i += 2) {
+        if (atomic_fetch_add(&said, 1) >= 30) break;
+        LOG("[nvn] vbtrace call: handle %#llx bound stream 0 %#llx +%llu at its call (frame %llu), %#llx +%llu at the submit; %llu of %llu calls changed so far",
+            (unsigned long long)e[i].h, (unsigned long long)e[i + 1].addr0, (unsigned long long)e[i + 1].size0, (unsigned long long)e[i + 1].frame,
+            (unsigned long long)e[i].addr0, (unsigned long long)e[i].size0, (unsigned long long)ch, (unsigned long long)ck);
+    }
+    static uint64_t last_log;
+    if (ck >= last_log + 20000) { last_log = ck; LOG("[nvn] vbtrace call: %llu calls checked at their submit, %llu changed after the call", (unsigned long long)ck, (unsigned long long)ch); }
+}
+// a CALL / COPY: the vertex buffer binds the handle's records hold now (the replay follows the same records), applied to this command buffer's view
+static void vbtrace_call(const void *cmd, NVNcommandHandle h) {
+    const uint8_t *q = (const uint8_t *)(uintptr_t)h;
+    uint64_t addr[16] = {0}, size[16] = {0};
+    uint32_t got = 0, nb = 0;
+    const void *rec0 = NULL;
+    for (int k = 0; q && k < 65536; k++) {
+        op_hdr hd;
+        memcpy(&hd, q, sizeof hd);
+        if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7)) break;
+        if (hd.op == OP_END) break;
+        if (hd.op == OP_JUMP) {
+            const uint8_t *t;
+            memcpy(&t, q + 8, 8);
+#if DM_WINDOWS
+            if (!dm_nvn_jump_ok(t)) break;
+#endif
+            q = t;
+            continue;
+        }
+        if (hd.op == OP_BIND_VBUF || hd.op == OP_BIND_VBUF1) {
+            p_bind_vbuf tv;
+            const p_bind_vbuf *v = vbuf_rec(hd.op, q + 8, &tv);
+            for (int i = 0; i < v->n && v->first + i < 16; i++) { addr[v->first + i] = v->r[i].address; size[v->first + i] = v->r[i].size; got |= 1u << (v->first + i); }
+            if (!rec0 && (got & 1u)) rec0 = q + 8;
+            nb++;
+        }
+        q += hd.size;
+    }
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) {
+        b->calls++;
+        b->call_h = (uint64_t)h;
+        b->call_binds = nb;
+        b->call_rec0 = rec0;
+        for (int i = 0; i < 16; i++) if (got >> i & 1) { b->addr[i] = addr[i]; b->size[i] = size[i]; b->bound |= 1u << i; }
+    }
+    const uint64_t end_seq = vbtrace_end_seq((uint64_t)h);
+    if (got & 1u) g_vbc[g_nvbc++ % VBC_N] = (vbc_ent){(uint64_t)h, addr[0], size[0], dm_nvn_frame_count(), end_seq};
+    static uint64_t calls, unended;
+    calls++;
+    if (!end_seq) unended++;
+    const uint64_t c_ = calls, u_ = unended;
+    pthread_mutex_unlock(&g_vbt_mu);
+    if (!end_seq && u_ <= 8) LOG("[nvn] vbtrace call: handle %#llx called before any EndRecording gave it out (%llu of %llu calls so far)", (unsigned long long)h, (unsigned long long)u_, (unsigned long long)c_);
+}
+// each recorded indexed draw's stream 0 as the record side saw it (its own binds and the handles it called), for the replay to compare with its own state
+enum { VBD_N = 1 << 18 };
+typedef struct { const void *rec; uint64_t addr0, size0; } vbd_ent;
+static vbd_ent g_vbd[VBD_N]; static uint64_t g_nvbd;
+int nvn_vbtrace_draw_find(const void *rec, uint64_t *addr0, uint64_t *size0) {
+    if (!vbtrace_on()) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_vbt_mu);
+    const uint64_t n = g_nvbd < VBD_N ? g_nvbd : VBD_N;
+    for (uint64_t i = 0; i < n; i++) {
+        const vbd_ent *e = &g_vbd[(g_nvbd - 1 - i) % VBD_N];
+        if (e->rec == rec) { *addr0 = e->addr0; *size0 = e->size0; found = 1; break; }
+    }
+    pthread_mutex_unlock(&g_vbt_mu);
+    return found;
+}
+// vbtrace, handles: each handle's END, the JUMPs its recording wrote and the command memory Used the game saw at Begin and End (the game keeps a mesh's
+// bind handle only when Used + ControlUsed grew by 9 or more), for the replay to say where a handle it follows ended and whether that END is still there
+enum { VBH_N = 1 << 16 };
+typedef struct { const void *h, *endp; uint64_t used0, used1, frame; int nj; const void *jf[4], *jt[4]; } vbh_ent;
+static vbh_ent g_vbh[VBH_N];
+static void vbtrace_used0(const void *cmd, size_t used) {
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) b->used0 = used;
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+static void vbtrace_jump(const void *cmd, const uint8_t *from, const uint8_t *to) {
+    if (!vbtrace_on()) return;
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) {
+        if (b->nj < 4) { b->jf[b->nj] = from; b->jt[b->nj] = to; }
+        b->nj++;
+    }
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+static void vbtrace_handle_end(const void *cmd, const void *h, const void *endp, size_t used) {
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (b) {
+        const uint32_t i = (uint32_t)(((uintptr_t)h >> 3) * 0x9E3779B97F4A7C15ull >> 48) & (VBH_N - 1);
+        g_vbh[i] = (vbh_ent){h, endp, b->used0, used, dm_nvn_frame_count(), b->nj, {b->jf[0], b->jf[1], b->jf[2], b->jf[3]}, {b->jt[0], b->jt[1], b->jt[2], b->jt[3]}};
+    }
+    pthread_mutex_unlock(&g_vbt_mu);
+}
+// the replay: the handle's recording as noted, and where a walk from it now reaches its first END
+int nvn_vbtrace_handle(const void *h, char *out, size_t cap) {
+    if (!vbtrace_on() || !h) return 0;
+    pthread_mutex_lock(&g_vbt_mu);
+    const uint32_t i = (uint32_t)(((uintptr_t)h >> 3) * 0x9E3779B97F4A7C15ull >> 48) & (VBH_N - 1);
+    const vbh_ent e = g_vbh[i];
+    pthread_mutex_unlock(&g_vbt_mu);
+    const uint8_t *q = (const uint8_t *)h, *end_now = NULL;
+    int jumps = 0;
+    for (int k = 0; k < 65536; k++) {
+        op_hdr hd;
+        memcpy(&hd, q, sizeof hd);
+        if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7)) break;
+        if (hd.op == OP_END) { end_now = q; break; }
+        if (hd.op == OP_JUMP) {
+            const uint8_t *t;
+            memcpy(&t, q + 8, 8);
+#if DM_WINDOWS
+            if (!dm_nvn_jump_ok(t)) break;
+#endif
+            jumps++;
+            q = t;
+            continue;
+        }
+        q += hd.size;
+    }
+    if (e.h != h) return snprintf(out, cap, "handle %p: no EndRecording noted; a walk now ends at %p after %d jumps", h, (const void *)end_now, jumps);
+    op_hdr at_end;
+    memcpy(&at_end, e.endp, sizeof at_end);
+    return snprintf(out, cap, "handle %p (%s) recorded at frame %llu: END at %p (%s), Used %llu -> %llu, %d jumps (%p->%p, %p->%p); a walk now ends at %p after %d jumps%s",
+                    h, nvn_in_hostseg(h) ? "host-lent" : "guest", (unsigned long long)e.frame, e.endp, at_end.op == OP_END && at_end.size == 8 ? "still END" : "OVERWRITTEN",
+                    (unsigned long long)e.used0, (unsigned long long)e.used1, e.nj, e.jf[0], e.jt[0], e.jf[1], e.jt[1], (const void *)end_now, jumps,
+                    (const void *)end_now != e.endp ? " [WALK MISSES ITS END]" : "");
+}
+static void vbtrace_draw(const void *cmd, NVNindexType it, int n, NVNbufferAddress ib, int bv, const void *dp) {
+    const int isz = it == 0 ? 1 : it == 1 ? 2 : 4;   // NVN index types: unsigned byte, short, int
+    if (n <= 0 || n > (1 << 20) || !ib) return;
+    pthread_mutex_lock(&g_vbt_mu);
+    vbt_cb *b = vbt_cb_get(cmd);
+    if (!b) { pthread_mutex_unlock(&g_vbt_mu); return; }
+    b->draws++;
+    g_vbd[g_nvbd++ % VBD_N] = (vbd_ent){dp, b->addr[0], b->size[0]};
+    const vbt_cb snap = *b;
+    pthread_mutex_unlock(&g_vbt_mu);
+    if (!snap.stride[0] || !snap.size[0]) return;
+    uint32_t imax = 0;
+    const uint8_t *ix = (const uint8_t *)(uintptr_t)ib;
+    for (int i = 0; i < n; i++) {
+        uint32_t v = 0;
+        memcpy(&v, ix + (size_t)i * (size_t)isz, (size_t)isz);
+        const int restart = (isz == 2 && v == 0xffff) || (isz == 4 && v == 0xffffffffu);
+        if (!restart && v > imax) imax = v;
+    }
+    const uint64_t verts = snap.size[0] / snap.stride[0];
+    if ((uint64_t)imax + (uint64_t)(int64_t)bv < verts) return;
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) >= 60) return;
+    LOG("[nvn] vbtrace rec: command buffer %p draws %d indices (largest %u, base %d) past stream 0 %#llx +%llu (%llu vertices, stride %u); stream 0 %s since its BeginRecording at frame %llu "
+        "(%u binds, %u draws, %u calls there so far; last call %#llx with %u vertex binds, its stream 0 bind record %p), frame %llu",
+        cmd, n, imax, bv, (unsigned long long)snap.addr[0], (unsigned long long)snap.size[0], (unsigned long long)verts, snap.stride[0],
+        snap.bound & 1u ? "bound by this command buffer or a handle it called" : "not bound by this command buffer (state from before)", (unsigned long long)snap.begun,
+        snap.binds, snap.draws, snap.calls, (unsigned long long)snap.call_h, snap.call_binds, snap.call_rec0, (unsigned long long)dm_nvn_frame_count());
+}
+// vbtrace: the game's own call site. NXN1X's gate (nvn_gate.cpp EmitGate) calls the host function with SP at its frame { guest SP, guest x30, ... }, which is the
+// host function's CFA (its frame record + 16). Only for a function the gate calls directly; 0 when the word is not inside the game's modules
+#if defined(DM_NXN1X)
+#define VBT_GUEST_LR() vbt_guest_lr((const uint8_t *)__builtin_frame_address(0))
+static uint64_t vbt_guest_lr(const uint8_t *fp) {
+    uint64_t lr;
+    memcpy(&lr, fp + 16 + 8, sizeof lr);
+    return lr >= 0x1000000000ull && lr < 0x1100000000ull ? lr : 0;
+}
+#else
+#define VBT_GUEST_LR() 0
+#endif
+// vbtrace, races: the game's range array read again after the bind was recorded; a change means another thread wrote it during this call. Each bind also notes
+// its thread and range array, so two threads binding from the same array show up
+static void vbtrace_race(const void *cmd, const NVNbufferRange *rg, const NVNbufferRange *in, int n) {
+    static _Atomic uint64_t calls, changed, shared;
+    static _Atomic(const void *) last_rg;
+    static _Atomic unsigned long last_tid;
+    const unsigned long tid = (unsigned long)pthread_self();
+    const uint64_t k = atomic_fetch_add(&calls, 1) + 1;
+    if (atomic_load(&last_rg) == (const void *)rg && atomic_load(&last_tid) != tid) atomic_fetch_add(&shared, 1);
+    atomic_store(&last_rg, (const void *)rg);
+    atomic_store(&last_tid, tid);
+    if (memcmp(rg, in, sizeof *rg * (size_t)n)) {
+        const uint64_t ch = atomic_fetch_add(&changed, 1) + 1;
+        if (ch <= 20) LOG("[nvn] vbtrace race: command buffer %p's range array %p changed during its bind (thread %#lx): stream 0 %#llx +%llu at the call, %#llx +%llu after (%llu of %llu binds)",
+                          cmd, (const void *)rg, tid, (unsigned long long)in[0].address, (unsigned long long)in[0].size, (unsigned long long)rg[0].address,
+                          (unsigned long long)rg[0].size, (unsigned long long)ch, (unsigned long long)k);
+    }
+    if (!(k % 50000)) LOG("[nvn] vbtrace race: %llu binds, %llu with the range array changed during the bind, %llu from the same array as the bind before on another thread",
+                          (unsigned long long)k, (unsigned long long)atomic_load(&changed), (unsigned long long)atomic_load(&shared));
 }
 NVN(nvnCommandBufferBindVertexBuffers, void, NVNcommandBuffer *c, int first, int n, const NVNbufferRange *rg) {
     // NVN has 16 streams. Mario Tennis Fever clears 32 before each model (first = 16 to 31 with a null range, thousands of times a run): nothing can read those, so only a real range past the limit is wrong
     if (first >= 16 && n == 1 && !rg[0].address && !rg[0].size) return;
     if (n < 0 || first + n > 16) { static int red; if (red++ < 8) LOG("[RED] BindVertexBuffers first=%d n=%d", first, n); return; }
+    if (vbtrace_on()) vbtrace_bind(c, first, n, rg);
+    NVNbufferRange vbt_in[16];
+    if (vbtrace_on()) memcpy(vbt_in, rg, sizeof *rg * (size_t)n);
     if (n == 1 && (unsigned)first < 16 && rg[0].size <= UINT32_MAX) {
-        *REC(c, OP_BIND_VBUF1, p_bind_vbuf1) = (p_bind_vbuf1){(uint32_t)first, (uint32_t)rg[0].size, rg[0].address}; return;
+        p_bind_vbuf1 *r1 = REC(c, OP_BIND_VBUF1, p_bind_vbuf1);
+        *r1 = (p_bind_vbuf1){(uint32_t)first, (uint32_t)rg[0].size, rg[0].address};
+        if (vbtrace_on()) vbtrace_note(r1, (uint32_t)first, rg[0].address, rg[0].size, VBT_GUEST_LR(), rg);
+        if (vbtrace_on()) vbtrace_race(c, rg, vbt_in, n);
+        return;
     }
     p_bind_vbuf *r = RECN(c, OP_BIND_VBUF, p_bind_vbuf, r, n); r->first = first; r->n = n; memcpy(r->r, rg, sizeof *rg * n);
+    if (vbtrace_on()) vbtrace_note(r, (uint32_t)first, rg[0].address, rg[0].size, VBT_GUEST_LR(), rg);
+    if (vbtrace_on()) vbtrace_race(c, rg, vbt_in, n);
 }
 // NVN2's task and mesh stages (6, 7) keep their bindings in the tessellation stages' places (3, 4): a program has mesh shaders or tessellation, never both, and the replay keeps six stages
 static inline NVNshaderStage st_host(NVNshaderStage st) { return (unsigned)st == 6 ? 3 : (unsigned)st == 7 ? 4 : st; }
-NVN(nvnCommandBufferBindUniformBuffer, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) { st = st_host(st);
+// ubosnap (NPARK 11-23, Ocarina of Time's one-frame white flash; docs OCARINA_FLASH_FINDINGS_2026-11-23.md): in the flash frame a depth draw read its vertex-stage uniform buffer 0
+// (Eden's bank 3, the 0x3500 camera block; the game alternates two copies of it, 0x32365bb000 / 0x32365be500) and wrote no depth, so the EQUAL-tested foliage after it went and the
+// scene brightened. The console's GPU reads that buffer when it runs the draw, at most about a frame after the submit; NXN1X's replay and GPU may run later, after the game has
+// written the same copy for a later frame. Each such bind now records a marker after it (OP_BEGIN, ignored elsewhere: magic 'USNP', stage, index, snapshot ref); at the
+// nvnQueueSubmitCommands that follows, the buffer's bytes are copied into a ring here and the ref written into the marker. The replay compares them with memory when it
+// builds the binding (gfx_vk_exec.c cbuf_desc): different = the game wrote the buffer after the submit (counted and logged), and the draw reads the submit's bytes. Ocarina
+// of Time only; DM_VK_UBO_SNAP=0 off (no markers)
+// ubosnap2 (NPARK 11-23: with only the vertex buffer 0 taken, "the light on the castle trembles": its draws had the submit's camera and the next frame's lighting from the other
+// buffers): every uniform buffer bind of every stage now records a marker. Markers are kept per command buffer (cb table below); at the submit the buffers of the submitted
+// handles are copied, once per (address, size) per submit (an open-addressed table), into a 64 MiB ring; per submit at most 32 MiB, past that the rest read memory as before
+// (counted). The copies and their time are logged every 600 submits
+typedef struct { uint32_t magic, stage, index, pad; uint64_t ref; } p_ubo_snap;
+enum { USNP_MAGIC = 0x504e5355u, USNP_CBS = 512, USNP_SEEN = 1 << 14 };
+static const uint64_t USNP_RING = 64ull << 20, USNP_CAP = 32ull << 20;
+static uint8_t *g_usnp_ring; static uint64_t g_usnp_head, g_usnp_seq; static pthread_mutex_t g_usnp_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { p_ubo_snap *m; uint64_t a, n; } usnp_ent;
+static struct { const void *c; uint64_t h; int n, cap; usnp_ent *e; } g_usnp_cb[USNP_CBS]; static int g_usnp_ncb;
+static uint64_t g_usnp_drop, g_usnp_taken, g_usnp_bytes, g_usnp_capped, g_usnp_subs, g_usnp_ns, g_usnp_marks;
+typedef struct { uint64_t seq, a, n; uint32_t state, pad; } usnp_hdr;   // at the start of each ring entry (the replay checks it before it reads); state: the replay's compare, 0 not yet, 1 same as memory, 2 different
+static int ubosnap_on(void) {
+    static int v = -1;
+    if (v < 0) { int nvnh_oot_upscale_standin(void); const char *e = getenv("DM_VK_UBO_SNAP"); v = !(e && *e == '0') && nvnh_oot_upscale_standin();
+        if (nvnh_oot_upscale_standin()) LOG("[nvn] ubosnap: every uniform buffer taken at each submit for the replay %s (DM_VK_UBO_SNAP)", v ? "on" : "off"); }
+    return v;
+}
+static int usnp_cb_find(const void *c, int make) {   // under g_usnp_mu
+    for (int k = 0; k < g_usnp_ncb; k++) if (g_usnp_cb[k].c == c) return k;
+    if (!make || g_usnp_ncb == USNP_CBS) return -1;
+    g_usnp_cb[g_usnp_ncb].c = c; g_usnp_cb[g_usnp_ncb].h = 0; g_usnp_cb[g_usnp_ncb].n = 0; return g_usnp_ncb++;
+}
+static void ubosnap_mark(NVNcommandBuffer *c, int st, int i, uint64_t a, uint64_t n) {   // right after the bind record
+    p_ubo_snap *m = REC(c, OP_BEGIN, p_ubo_snap); *m = (p_ubo_snap){USNP_MAGIC, (uint32_t)st, (uint32_t)i, 0, 0};
+    pthread_mutex_lock(&g_usnp_mu);
+    const int k = usnp_cb_find(c, 1);
+    if (k >= 0 && g_usnp_cb[k].n == g_usnp_cb[k].cap) { const int nc = g_usnp_cb[k].cap ? 2 * g_usnp_cb[k].cap : 256; void *p = realloc(g_usnp_cb[k].e, sizeof(usnp_ent) * (size_t)nc); if (p) { g_usnp_cb[k].e = p; g_usnp_cb[k].cap = nc; } }
+    if (k >= 0 && g_usnp_cb[k].n < g_usnp_cb[k].cap) { g_usnp_cb[k].e[g_usnp_cb[k].n++] = (usnp_ent){m, a, n}; g_usnp_marks++; } else g_usnp_drop++;   // (no room: that bind reads memory, as before)
+    pthread_mutex_unlock(&g_usnp_mu);
+}
+// ubosnap3 (NPARK 11-23 23:41, the castle light still trembles; the log: 4068 snapshots "gone" against 18187 found): the markers were kept per command buffer and a new
+// BeginRecording dropped them, so a handle ended before (a game records several handles in one command buffer and submits them later, or submits one handle again) was
+// never refreshed: its markers kept a ref from an older submit, the ring's old bytes (an older frame's constants) or "gone". Now EndRecording moves the markers to a table
+// per handle (g_usnp_h); a submit refreshes every marker of each handle it names, each time; a handle it names that is not in the table is counted (logged with the rest)
+enum { USNP_HS = 4096 };
+// ubosnap4: a handle is kept while it is still submitted: the slot a new handle takes is the one submitted longest ago (used), not the oldest recorded. Ocarina of Time
+// records some command buffers once (its light probe analysis among them) and submits them every frame; once 4,096 newer handles had been recorded they fell out of
+// the table and their markers were never refreshed again (500 of 1,300 handles a submit window "unknown")
+static struct { uint64_t h, used; int n; usnp_ent *e; } g_usnp_h[USNP_HS]; static int g_usnp_hn;
+static uint64_t g_usnp_clock;   // submits so far: a handle's used
+static int usnp_h_slot(void) {   // under g_usnp_mu: a free slot, else the one submitted longest ago
+    if (g_usnp_hn < USNP_HS) return g_usnp_hn++;
+    int best = 0;
+    for (int i = 1; i < USNP_HS; i++) if (g_usnp_h[i].used < g_usnp_h[best].used) best = i;
+    return best;
+}
+static uint64_t g_usnp_unknown, g_usnp_handles;
+static int usnp_h_find(uint64_t h) {   // under g_usnp_mu
+    for (int k = 0; k < g_usnp_hn; k++) if (g_usnp_h[k].h == h) return k;
+    return -1;
+}
+static void ubosnap_begun(const void *c) {   // nvnCommandBufferBeginRecording: c records a new handle; markers not ended yet go (their handle never ended)
+    if (!g_usnp_ncb) return;
+    pthread_mutex_lock(&g_usnp_mu); const int k = usnp_cb_find(c, 0); if (k >= 0) { g_usnp_cb[k].n = 0; g_usnp_cb[k].h = 0; } pthread_mutex_unlock(&g_usnp_mu);
+}
+static void ubosnap_ended(const void *c, uint64_t h) {   // nvnCommandBufferEndRecording: the markers c recorded since its BeginRecording belong to handle h, for every submit of h
+    if (!g_usnp_ncb || !h) return;
+    pthread_mutex_lock(&g_usnp_mu);
+    const int k = usnp_cb_find(c, 0);
+    if (k >= 0) {
+        int j = usnp_h_find(h);   // (the same memory recorded again gives the same handle: its old markers go)
+        if (j < 0) j = usnp_h_slot();
+        g_usnp_h[j].used = g_usnp_clock;
+        free(g_usnp_h[j].e); g_usnp_h[j].h = h; g_usnp_h[j].n = g_usnp_cb[k].n; g_usnp_h[j].e = NULL;
+        if (g_usnp_cb[k].n) { g_usnp_h[j].e = malloc(sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); if (g_usnp_h[j].e) memcpy(g_usnp_h[j].e, g_usnp_cb[k].e, sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); else g_usnp_h[j].n = 0; }
+        g_usnp_cb[k].n = 0; g_usnp_cb[k].h = h;
+    }
+    pthread_mutex_unlock(&g_usnp_mu);
+}
+static void ubosnap_take(int nh, const NVNcommandHandle *hs) {   // nvnQueueSubmitCommands: the bytes of every marked buffer of the submitted handles, once per (address, size)
+    if (!g_usnp_ncb || nh <= 0) return;
+    const uint64_t t0 = now_ns();
+    pthread_mutex_lock(&g_usnp_mu);
+    if (!g_usnp_ring) g_usnp_ring = malloc(USNP_RING);
+    static struct { uint64_t a, n, ref, gen; } seen[USNP_SEEN]; static uint64_t gen; gen++;
+    uint64_t bytes = 0;
+    for (int j = 0; j < nh && g_usnp_ring; j++) {
+        const int k = usnp_h_find((uint64_t)hs[j]); g_usnp_handles++;
+        if (k < 0) { g_usnp_unknown++; continue; }
+        g_usnp_h[k].used = ++g_usnp_clock;   // ubosnap4: still submitted
+        for (int q = 0; q < g_usnp_h[k].n; q++) {
+            const uint64_t a = g_usnp_h[k].e[q].a, n = g_usnp_h[k].e[q].n; uint64_t ref = 0;
+            uint32_t s = (uint32_t)((((a >> 4) ^ (n * 0x9E3779B97F4A7C15ull)) * 0x9E3779B97F4A7C15ull) >> 50) & (USNP_SEEN - 1);
+            for (int probe = 0; probe < 64; probe++, s = (s + 1) & (USNP_SEEN - 1)) { if (seen[s].gen != gen) break; if (seen[s].a == a && seen[s].n == n) { ref = seen[s].ref; break; } }
+            if (!ref) {
+                if (bytes + n > USNP_CAP) { g_usnp_capped++; p_ubo_snap *m = g_usnp_h[k].e[q].m; if (m->magic == USNP_MAGIC) __atomic_store_n(&m->ref, 0, __ATOMIC_RELEASE); continue; }   // (past the cap: memory, as before; no older ref left)
+                const uint64_t need = (sizeof(usnp_hdr) + n + 15) & ~15ull;
+                if (g_usnp_head + need > USNP_RING) g_usnp_head = 0;
+                usnp_hdr *h = (usnp_hdr *)(g_usnp_ring + g_usnp_head); const uint64_t seq = ++g_usnp_seq;
+                __atomic_store_n(&h->seq, 0, __ATOMIC_RELEASE);
+                memcpy(h + 1, (const void *)(uintptr_t)a, n); h->a = a; h->n = n; h->state = 0; __atomic_store_n(&h->seq, seq, __ATOMIC_RELEASE);
+                ref = (g_usnp_head + 1) | (seq << 32); g_usnp_head += need; g_usnp_taken++; bytes += n;
+                if (seen[s].gen != gen) { seen[s].gen = gen; seen[s].a = a; seen[s].n = n; seen[s].ref = ref; }
+            }
+            p_ubo_snap *m = g_usnp_h[k].e[q].m;   // (only an untouched marker of a bind gets the ref)
+            if (m->magic == USNP_MAGIC && m->stage < 6 && m->index < 16) __atomic_store_n(&m->ref, ref, __ATOMIC_RELEASE);
+        }
+    }
+    g_usnp_bytes += bytes; g_usnp_ns += now_ns() - t0;
+    if (!(++g_usnp_subs % 600)) { LOG("[nvn] ubosnap: last 600 submits: %llu buffers taken, %.1f MB (%.2f ms in all), %llu past the 32 MB cap, %llu marks, %llu not marked (no room); %llu handles submitted, %llu without markers (unknown handle; %d handles kept)",
+        (unsigned long long)g_usnp_taken, g_usnp_bytes / 1048576.0, g_usnp_ns / 1e6, (unsigned long long)g_usnp_capped, (unsigned long long)g_usnp_marks, (unsigned long long)g_usnp_drop,
+        (unsigned long long)g_usnp_handles, (unsigned long long)g_usnp_unknown, g_usnp_hn);
+        g_usnp_taken = g_usnp_bytes = g_usnp_ns = g_usnp_capped = g_usnp_marks = g_usnp_drop = g_usnp_handles = g_usnp_unknown = 0; }
+    pthread_mutex_unlock(&g_usnp_mu);
+}
+// the replay (gfx_vk_exec.c): the entry a marker's ref names for [a, a + n), NULL when it was overwritten since (the ring went round) or does not match; *state: its compare
+const uint8_t *nvn_ubosnap_get2(uint64_t ref, uint64_t a, uint64_t n, uint32_t **state) {
+    if (!ref || !g_usnp_ring) return NULL;
+    const uint64_t off = (ref & 0xffffffffull) - 1, seq = ref >> 32;
+    if (off + sizeof(usnp_hdr) > USNP_RING) return NULL;
+    usnp_hdr *h = (usnp_hdr *)(g_usnp_ring + off);
+    if ((__atomic_load_n(&h->seq, __ATOMIC_ACQUIRE) & 0xffffffffull) != (seq & 0xffffffffull) || h->a != a || h->n < n) return NULL;
+    if (state) *state = &h->state;
+    return (const uint8_t *)(h + 1);
+}
+const uint8_t *nvn_ubosnap_get(uint64_t ref, uint64_t a, uint64_t n) { return nvn_ubosnap_get2(ref, a, n, NULL); }
+// ubowatch (NXN1X_UBO_WATCH=<stage>:<index>, log only): the first binds of one uniform buffer slot, as the game sends them (stage before and after
+// st_host). Mario Tennis Fever's camera-wall shaders read c12 (vertex) and c4 (fragment), which the replay never saw bound
+static void ubo_watch(int st_game, int st, int i, NVNbufferAddress a, size_t n) {
+    static int ws = -2, wi;
+    if (ws == -2) {
+        const char *e = getenv("NXN1X_UBO_WATCH");
+        ws = -1;
+        if (e) sscanf(e, "%d:%d", &ws, &wi);
+    }
+    if (ws < 0 || i != wi) return;
+    static int said;
+    if (said < 24) {
+        said++;
+        LOG("[nvn] ubowatch: uniform buffer index %d bound for stage %d (game's stage %d): %#llx +%zu%s", i, st, st_game, (unsigned long long)a, n, st == ws ? " (the watched stage)" : "");
+    }
+}
+NVN(nvnCommandBufferBindUniformBuffer, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNbufferAddress a, size_t n) {
+    const int st_game = (int)st;
+    st = st_host(st);
+    ubo_watch(st_game, (int)st, i, a, n);
+    const int snap = (unsigned)st < 6 && (unsigned)i < 16 && n && n <= 65536 && a && ubosnap_on();   // ubosnap2: every stage and index
     if ((unsigned)st < 6 && (unsigned)i < 16 && n <= UINT32_MAX) {
-        *REC(c, OP_BIND_UBO_SMALL, p_bind_ubo_small) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; return;
+        *REC(c, OP_BIND_UBO_SMALL, p_bind_ubo_small) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; if (snap) ubosnap_mark(c, st, i, a, n); return;
     }
     *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, i, a, n};
 }
@@ -1679,15 +2530,39 @@ NVN(nvnCommandBufferBindStorageBuffer, void, NVNcommandBuffer *c, NVNshaderStage
     ssbo_slot_check(st, i);
     *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, i, a, n};
 }
+static inline int sw2_host_ext_on(void) {
+#if defined(DM_NXN1X)
+    return nvnh_opt(NVNH_OPT_SW2_HOST_EXT);
+#else
+    return dm_sdk_ounce();
+#endif
+}
 NVN(nvnCommandBufferBindStorageBuffers, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) { st = st_host(st);
     for (int i = 0; i < n; i++) { ssbo_slot_check(st, first + i); *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st, first + i, rg[i].address, rg[i].size}; }
+}
+NVN_NOPROTO(nvnCommandBufferBindUniformBuffersDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) {
+    if (n <= 0 || !rg) return;
+    if (!sw2_host_ext_on()) { h_nvnCommandBufferBindUniformBuffers(c, st, first, n, rg); return; }
+    st = st_host(st);
+    if ((unsigned)st >= 6 || first < 0 || first >= 16) return;
+    if (first + n > 16) n = 16 - first;
+    *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st | BIND_BUF_DEFER, first | (n << 8), (uint64_t)(uintptr_t)rg, (uint64_t)n * sizeof(NVNbufferRange)};
+}
+NVN_NOPROTO(nvnCommandBufferBindStorageBuffersDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNbufferRange *rg) {
+    if (n <= 0 || !rg) return;
+    if (!sw2_host_ext_on()) { h_nvnCommandBufferBindStorageBuffers(c, st, first, n, rg); return; }
+    st = st_host(st);
+    for (int i = 0; i < n; i++) ssbo_slot_check(st, first + i);
+    if ((unsigned)st >= 6 || first < 0 || first >= 16) return;
+    if (first + n > 16) n = 16 - first;
+    *REC(c, OP_BIND_SSBO, p_bind_buf) = (p_bind_buf){st | BIND_BUF_DEFER, first | (n << 8), (uint64_t)(uintptr_t)rg, (uint64_t)n * sizeof(NVNbufferRange)};
 }
 static p_bind_handles *bind_handles(NVNcommandBuffer *c, int op, int st, int first, int n, const uint64_t *h) {
     if (n < 0 || n > 32) { LOG("[RED] bind handle count %d", n); return NULL; }
     p_bind_handles *r = RECN(c, op, p_bind_handles, h, n); r->stage = st; r->first = first; r->n = n; r->defer = 0; r->src = 0;
     // The driver writes each handle into the c2 table as a 32-bit word (texture ID in bits 0-19, sampler ID in bits 20-31), so the GPU never sees the upper half of the 64-bit handle.
     // EA SPORTS FC 27 binds separate textures with bit 32 set (0x1000001d1): read whole, its sampler ID was 4096, beyond any pool, where the GPU reads sampler 0
-    for (int i = 0; i < n; i++) r->h[i] = (uint32_t)h[i];
+    for (int i = 0; i < n; i++) r->h[i] = h ? (uint32_t)h[i] : 0;
     {   // this command buffer may have bound a pool other than the first: move its IDs to that pool's part of the table (handle: texture ID in bits 0-19, sampler ID from bit 20)
         int tb = CB(c)->tex_base, sb = CB(c)->samp_base;
         for (int i = 0; i < n && (tb || sb); i++) {
@@ -1713,6 +2588,27 @@ NVN(nvnCommandBufferBindSeparateSamplers, void, NVNcommandBuffer *c, NVNshaderSt
 NVN(nvnCommandBufferBindSeparateSampler, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNseparateSamplerHandle h) { st = st_host(st);
     bind_handles(c, OP_BIND_SAMP, st, i, 1, &h.value);
 }
+NVN_NOPROTO(nvnCommandBufferBindImagesDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNimageHandle *h) {
+    if (n <= 0 || !h) return;
+    if (!sw2_host_ext_on()) { h_nvnCommandBufferBindImages(c, st, first, n, h); return; }
+    st = st_host(st);
+    p_bind_handles *r = bind_handles(c, OP_BIND_IMG, st, first, n, (const uint64_t *)h);
+    if (r) { r->defer = 2; r->src = (uint64_t)(uintptr_t)h; }
+}
+NVN_NOPROTO(nvnCommandBufferBindSeparateTexturesDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateTextureHandle *h) {
+    if (n <= 0 || !h) return;
+    if (!sw2_host_ext_on()) { h_nvnCommandBufferBindSeparateTextures(c, st, first, n, h); return; }
+    st = st_host(st);
+    p_bind_handles *r = bind_handles(c, OP_BIND_TEX, st, NVN_SEPTEX_SLOT0 + first, n, (const uint64_t *)h);
+    if (r) { r->defer = 2; r->src = (uint64_t)(uintptr_t)h; }
+}
+NVN_NOPROTO(nvnCommandBufferBindSeparateSamplersDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateSamplerHandle *h) {
+    if (n <= 0 || !h) return;
+    if (!sw2_host_ext_on()) { h_nvnCommandBufferBindSeparateSamplers(c, st, first, n, h); return; }
+    st = st_host(st);
+    p_bind_handles *r = bind_handles(c, OP_BIND_SAMP, st, first, n, (const uint64_t *)h);
+    if (r) { r->defer = 2; r->src = (uint64_t)(uintptr_t)h; }
+}
 NVN(nvnCommandBufferSetStencilValueMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, m, 0, 0, 0}; }
 NVN(nvnCommandBufferSetStencilMask, void, NVNcommandBuffer *c, NVNface f, int m) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, m, 0, 1}; }
 NVN(nvnCommandBufferSetStencilRef, void, NVNcommandBuffer *c, NVNface f, int v) { *REC(c, OP_STENCIL, p_stencil) = (p_stencil){f, 0, 0, v, 2}; }
@@ -1732,11 +2628,22 @@ NVN_NOPROTO(nvnCommandBufferSetShadingRatePaletteMode, void, NVNcommandBuffer *c
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) {
     rec_draw(c, (p_draw){.prim = DM_PRIM_MESH_TASKS, .instances = 1, .ind = ind});
 }
+NVN_NOPROTO(nvnCommandBufferMultiDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind, int drawCount, ptrdiff_t stride) {
+    if (drawCount <= 0 || !ind || !sw2_host_ext_on()) return;
+    ptrdiff_t st = stride > 0 ? stride : 8;
+    if (drawCount == 1) { rec_draw(c, (p_draw){.prim = DM_PRIM_MESH_TASKS, .instances = 1, .ind = ind}); return; }
+    *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){ind, 0, 0, st, drawCount, DM_PRIM_MESH_TASKS, -1};
+}
+NVN_NOPROTO(nvnCommandBufferMultiDrawMeshTasksIndirectCount, void, NVNcommandBuffer *c, NVNbufferAddress ind, NVNbufferAddress cnt, int max, ptrdiff_t stride) {
+    if (max <= 0 || !ind || !cnt || !sw2_host_ext_on()) return;
+    *REC(c, OP_MULTI_DRAW, p_multi_draw) = (p_multi_draw){ind, cnt, 0, stride > 0 ? stride : 8, max, DM_PRIM_MESH_TASKS, -1};
+}
 
 NVN(nvnCommandBufferDrawArraysIndirect, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNbufferAddress ind) { rec_draw(c, (p_draw){pr, 0, 0, 1, 0, ind}); }
 NVN(nvnCommandBufferDrawElementsInstanced, void, NVNcommandBuffer *c, NVNdrawPrimitive pr, NVNindexType it, int n, NVNbufferAddress ib,
     int bv, int bi, int inst) {
-    rec_draw_idx(c, (p_draw_idx){pr, it, n, bv, bi, inst, ib});
+    void *dp = rec_draw_idx(c, (p_draw_idx){pr, it, n, bv, bi, inst, ib});
+    if (vbtrace_on()) vbtrace_draw(c, it, n, ib, bv, dp);
 }
 NVN(nvnCommandBufferDispatchCompute, void, NVNcommandBuffer *c, int x, int y, int z) {
     // The thunk is a tail jump (br), so the return address here is the call site in the game
@@ -1897,7 +2804,7 @@ void dm_gfx_suspend(int on) {
 // its commit, then for its fence. The syncs a list fences are marked with the submit's ticket on the game's thread. The record ops point at programs,
 // textures, pools and queues: changing or finalizing one waits until the queue is empty.
 enum { S46_Q = 64, S46_MAP = 1024 };
-typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
+typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
 static s46_job g_s46_q[S46_Q]; static uint64_t g_s46_head, g_s46_tail, g_s46_ptk, g_s46_pdone;   // under g_s46_mu (g_s46_ptk: the last present ticket)
 static pthread_mutex_t g_s46_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_s46_cv = PTHREAD_COND_INITIALIZER;
 static volatile int g_s46_mode; static int g_s46_started, g_s46_bad;
@@ -1905,6 +2812,22 @@ static _Atomic uint64_t g_api_issued, g_s46_busy_ns, g_s46_wait_ns, g_s46_marks,
 static uint64_t g_api_top; static struct { uint64_t api, f; } g_api_map[S46_MAP];   // under g_api_mu: the committed tickets' Vulkan fences
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_api_cv = PTHREAD_COND_INITIALIZER;
 uint64_t nvn_fence_now(void) { return atomic_load(&g_api_issued); }   // "everything submitted so far"
+// regver (Astra 11-27, Kokiri's light probe: Longshot queues texture registrations in order with the submits; NXN1X registers at once and its replay, running
+// behind, looked texture IDs up by their newest registration). gfx_vk_tex.c keeps each ID's earlier registrations with the jobs queued when each was made and
+// gives a replayed job the newest made before it was queued, through these two; they were left at the weak 0 there, so every job got the newest.
+// DM_VK_TEX_VERSIONS=0: 0 here too, as before
+static _Atomic uint64_t g_replaying_job;   // the submit job the replay thread is running (its api number), 0 between jobs
+static int regver_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_TEX_VERSIONS");
+        v = !(e && *e == '0');
+        LOG("[nvn] regver: a replayed job sees the texture registrations made before it was queued %s (DM_VK_TEX_VERSIONS)", v ? "on" : "off: the newest, as before");
+    }
+    return v;
+}
+uint64_t nvn_jobs_queued(void) { return regver_on() ? atomic_load(&g_api_issued) : 0; }
+uint64_t nvn_replaying_job(void) { return regver_on() ? atomic_load(&g_replaying_job) : 0; }
 static void api_committed(uint64_t api, uint64_t f) {
     pthread_mutex_lock(&g_api_mu);
     slog("ticket committed", NULL, (long long)api, f, 0);
@@ -1966,11 +2889,13 @@ static void *s46_main(void *arg) {
 #define S46RD(k) do { if (rd) { uint64_t tn = now_ns(); g_s46_rd[k] += tn - tr; tr = tn; } } while (0)
         uint64_t tr = t0;
         if (j.kind == 0) {   // the synchronous submit's steps
+            { void vk_latq_submit_wait(uint64_t ns); vk_latq_submit_wait(t0 > j.tq ? t0 - j.tq : 0); }   // latq: how long the submit waited for this thread
             pthread_mutex_lock(&g_sub_mu);
             mtl_prepare();
             S46RD(1);
             gfx_enter();
             S46RD(2);
+            atomic_store(&g_replaying_job, j.api);   // regver
             mtl_queue_activate(j.serial);
             mtl_set_queue_origin_lower_left(j.ll);
             nvn_cap_submit(j.n, j.h);
@@ -1984,6 +2909,7 @@ static void *s46_main(void *arg) {
             mtl_exec_rest(NULL, 0);
             S46RD(5);
             uint64_t f = mtl_sub_commit(); g_nvn_fs_skip = 0;
+            atomic_store(&g_replaying_job, 0);   // regver
             S46RD(6);
             pthread_mutex_unlock(&g_sub_mu);
             gfx_leave();
@@ -2013,7 +2939,7 @@ static void s46_start(void) {   // under g_s46_mu
 }
 static void s46_push(const s46_job *j) {   // under g_s46_mu
     while (g_s46_head - g_s46_tail >= S46_Q) { dm_host_work++; pthread_cond_wait(&g_s46_cv, &g_s46_mu); dm_host_work--; }
-    g_s46_q[g_s46_head % S46_Q] = *j; g_s46_head++; pthread_cond_broadcast(&g_s46_cv);
+    g_s46_q[g_s46_head % S46_Q] = *j; g_s46_q[g_s46_head % S46_Q].tq = now_ns(); g_s46_head++; pthread_cond_broadcast(&g_s46_cv);   // tq: latq
 }
 static void s46_drain(int why) {   // 0 sync submit, 1 program, 2 pool, 3 texture, 4 queue, 5 sync present
     dm_host_mutex_lock(&g_s46_mu);
@@ -2064,6 +2990,8 @@ static void s46_tick(void) {   // each present: the switch (live), and every 600
 static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *h);
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) { uint64_t t49 = s49n_begin(); s49i_nvnQueueSubmitCommands(q, n, h); s49n_end(S49N_SUBMIT, t49); }   // s49
 static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *h) {
+    if (vbtrace_on()) vbtrace_submit();
+    ubosnap_take(n, h);   // ubosnap: the marked uniform buffers as they are at this submit (before the replay can see the lists)
     if (g_s46_mode) {   // s46: queued for the replay thread, which runs the steps below in order
         uint64_t t46 = now_ns();
         ((queue_t *)q)->submits++;
@@ -2117,6 +3045,14 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPushDebugGroupStatic",
     "nvnCommandBufferPopDebugGroupId",
     "nvnCommandBufferInsertDebugMarkerStatic",
+    "nvnCommandBufferInsertDebugMarkerCompute",
+    "nvnCommandBufferInsertDebugMarkerGraphics",
+    "nvnCommandBufferPushDebugGroupCompute",
+    "nvnCommandBufferPushDebugGroupGraphics",
+    "nvnCommandBufferPopDebugGroupCompute",
+    "nvnCommandBufferPopDebugGroupGraphics",
+    "nvnCommandBufferSetComputeWorkloadPriority",
+    "nvnCommandBufferSetGraphicsWorkloadPriority",
     "nvnCommandBufferWaitEvent",
     "nvnWindowFinalize",
 };
@@ -2159,6 +3095,7 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
     memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval;
+    o->active = (s->active > 0 && s->active <= s->ntex) ? s->active : s->ntex;
     memcpy(o->tex, s->tex, sizeof o->tex);
     if (o->ntex == 2 && o->tex[0] && o->tex[1]) {
         const tex_t *a = CTX(o->tex[0]), *b = CTX(o->tex[1]);
@@ -2174,6 +3111,12 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
 }
 NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return ((const win_t *)w)->interval; }   // Link's Awakening reads it back every frame
 NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
+    const int max_itv = nvnh_opt(NVNH_OPT_MAX_PRESENT_ITV);   // a title whose speed controller would stay at a slower interval (nvnh_policy.c)
+    if (max_itv > 0 && v > max_itv) {
+        static _Atomic int told;
+        if (!atomic_exchange(&told, 1)) LOG("[nvn] present interval %d asked for, kept at %d (NXN1X_MAX_PRESENT_INTERVAL; logged once)", v, max_itv);
+        v = max_itv;
+    }
     if (((win_t *)w)->interval != v) { module_t *m = module_of(__builtin_return_address(0));
         LOG("[nvn] the game sets present interval %d → %d (from %s+%#llx)", ((win_t *)w)->interval, v, m ? m->name : "?", m ? (unsigned long long)((uint64_t)__builtin_return_address(0) - (uint64_t)m->base) : 0ULL); }
     ((win_t *)w)->interval = v;
@@ -2212,11 +3155,31 @@ static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait 
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the UIMSG timestamps)
+// fg2x (NPARK 11-29: the games that cannot hold 60 run at 30 with frame generation to 60): NXN1X_FPS_CAP=<fps> holds the game to at most that many frames a
+// second. Each acquire waits until one frame time after the previous frame's start; a frame that ran late starts the next interval from now, so no debt builds
+// up. Frame generation's even spacing needs originals that come at a steady rate. Unset or 0: no cap
+static void fps_cap_wait(void) {   // read at every frame, so a DM_CTL "env NXN1X_FPS_CAP=..." line applies at once
+    static uint64_t step = ~0ull, next;
+    const char *e = getenv("NXN1X_FPS_CAP");
+    const double fps = e ? atof(e) : 0;
+    const uint64_t want = fps >= 1 ? (uint64_t)(1e9 / fps) : 0;
+    if (want != step) {
+        step = want;
+        next = 0;
+        LOG("[nvn] fg2x: %s%.1f fps (NXN1X_FPS_CAP, live)", step ? "the game is held to " : "no cap ", step ? fps : 0.0);
+    }
+    if (!step) return;
+    const uint64_t now = now_ns();
+    if (next > now) sleep_until_ns(next);
+    const uint64_t at = next > now ? next : now;
+    next = at + step;
+}
 static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *idx);
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) { uint64_t t49 = s49n_begin(); NVNwindowAcquireTextureResult r49 = s49i_nvnWindowAcquireTexture(w, s, idx); s49n_end(S49N_ACQUIRE, t49); return r49; }   // s49
 static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
-    *idx = o->ntex ? o->next++ % o->ntex : 0;
+    int nact = (o->active > 0 && o->active <= o->ntex) ? o->active : o->ntex;
+    *idx = nact ? o->next++ % nact : 0;
     // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
     uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
     if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
@@ -2231,6 +3194,7 @@ static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, 
             // order and drops all but the newest two, and a dropped frame frees its slot, so Donkey Kong Bananza at the 30 fps cap ran 43-65 fps of game time and dropped about 110 of every 300 frames
         else if (mtl_link_active()) { s52_pace(at); if (!link_wait(o, period ? 2 * period : 33333333ull) && wait) sleep_until_ns(at); }   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) { s52_pace(at); sleep_until_ns(at); }   // s52
+        fps_cap_wait();   // fg2x: a steady original rate for frame generation (NXN1X_FPS_CAP)
         pace_ns = now_ns() - p0;
     } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
@@ -2253,7 +3217,7 @@ static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, 
             nvnh_window_image_returned(tk))
             af = o->render_fence[*idx];
 #endif
-        if (atomic_load_explicit(&g_acq_hw, memory_order_relaxed) && o->ntex >= 3 && o->ntex <= 4 && atomic_load(&g_pf_win) == (uintptr_t)o) { uint64_t pf = atomic_load(&g_pf_fence[(*idx + 1) % o->ntex]); if (pf < af) af = pf; }   // r130: the present ntex-1 frames back
+        if (atomic_load_explicit(&g_acq_hw, memory_order_relaxed) && nact >= 3 && nact <= 4 && atomic_load(&g_pf_win) == (uintptr_t)o) { uint64_t pf = atomic_load(&g_pf_fence[(*idx + 1) % nact]); if (pf < af) af = pf; }   // r130: the present nact-1 frames back
         ((sync_t *)s)->fenced = 2; ((sync_t *)s)->fence = af; slog("WindowAcquireTexture", s, *idx, af, pace_ns / 1e6); }   // The swapchain texture becomes available once the commits before this point have completed (fenced 2: an acquire sync, for the wait ledger)
     if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
@@ -2872,7 +3836,13 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         dm_host_mutex_lock(&g_s46_mu);
         j.ptk = ++g_s46_ptk; o->ticket[idx] = j.ptk; o->render_fence[idx] = 0; s46_start(); s46_push(&j);
         uint64_t w46 = now_ns(); dm_host_work++;
-        while (g_s46_pdone + (uint64_t)g_s46_mode < j.ptk) pthread_cond_wait(&g_s46_cv, &g_s46_mu);
+        unsigned present_lead = (unsigned)g_s46_mode;
+#if defined(DM_NXN1X)
+        // Kokiri's scene lighting flickers when the guest starts another frame before
+        // this present has been replayed. The GPU and recording workers can still run.
+        if (present_lead == 1 && nvnh_opt(NVNH_OPT_OOT_JOIN_REPLAY_PRESENT)) present_lead = 0;
+#endif
+        while (g_s46_pdone + present_lead < j.ptk) pthread_cond_wait(&g_s46_cv, &g_s46_mu);
         dm_host_work--; pthread_mutex_unlock(&g_s46_mu);
         atomic_fetch_add(&g_s46_wait_ns, now_ns() - w46);
         r130_tick(o, idx);
@@ -3008,9 +3978,30 @@ _Static_assert(offsetof(buf_t, size) == 0x20, "NVNbuffer guest size");
 NVN(nvnBufferBuilderSetDefaults, void, NVNbufferBuilder *b) { NVNdevice *d = BB(b)->dev; memset(b, 0, sizeof(buf_builder_t)); BB(b)->dev = d; }
 NVN(nvnBufferBuilderSetDevice, void, NVNbufferBuilder *b, NVNdevice *d) { BB(b)->dev = d; }
 NVN(nvnBufferBuilderSetStorage, void, NVNbufferBuilder *b, NVNmemoryPool *p, ptrdiff_t off, size_t n) { BB(b)->pool = (const pool_t *)p; BB(b)->off = off; BB(b)->size = n; }
+// A buffer with no pool storage (Super Mario Bros. Wonder S2, 040015100B514001, at "start from the beginning", then the process ends): the first four are logged with
+// the builder's words and the caller's frame-pointer chain through the gate into the guest's (return addresses; the log's module lines give the bases), to name the game code that made it
+static void buf_nopool_note(const NVNbufferBuilder *b) {
+    static int n;
+    if (n >= 4) return;
+    n++;
+    const uint64_t *w = (const uint64_t *)b;
+    LOG("[RED] BufferInitialize without pool storage #%d: builder %p words %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx", n, (const void *)b,
+        (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4], (unsigned long long)w[5],
+        (unsigned long long)w[6], (unsigned long long)w[7]);
+    char line[600]; int o = 0;
+    uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+    for (int k = 0; k < 24 && fp && !(fp & 7) && o < (int)sizeof line - 24; k++) {
+        uint64_t f[2]; vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof f, (vm_address_t)f, &got) != KERN_SUCCESS || got != sizeof f) break;
+        o += snprintf(line + o, sizeof line - (size_t)o, " %#llx", (unsigned long long)(f[1] & 0x00007fffffffffffull));
+        if (f[0] == fp) break;
+        fp = f[0];   // (not only upwards: past the gate the chain goes on in the guest's stack, a lower address)
+    }
+    LOG("[RED] BufferInitialize without pool storage #%d: return addresses%s", n, line);
+}
 NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) {
     const buf_builder_t *bb = (const buf_builder_t *)b;
-    if (!bb->pool || !bb->pool->mem) { LOG("[RED] BufferInitialize: pool has no storage (pool %p flags %#x offset %#llx size %#llx)", (const void *)bb->pool, bb->pool ? bb->pool->flags : 0, (unsigned long long)bb->off, (unsigned long long)bb->size); return 0; }
+    if (!bb->pool || !bb->pool->mem) { buf_nopool_note(b); LOG("[RED] BufferInitialize: pool has no storage (pool %p flags %#x offset %#llx size %#llx)", (const void *)bb->pool, bb->pool ? bb->pool->flags : 0, (unsigned long long)bb->off, (unsigned long long)bb->size); return 0; }
     // The NVN driver does not check a buffer's range against its pool, and the host's own GPU access never goes by the buffer: it takes an address and a length from the command (mtl_addr resolves it
     // in the pool's memory and reports a range that leaves the pool as its own red line). Breath of the Wild creates a 256 KB buffer over a 144 KB pool for a screen readback that feeds a
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
@@ -3030,7 +4021,117 @@ NVN(nvnBufferGetSize, size_t, const NVNbuffer *buf) { return (size_t)BF(buf)->si
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *buf) { return (NVNmemoryPool *)BF(buf)->pool; }
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *buf) { return (ptrdiff_t)BF(buf)->off; }
 NVN(nvnBufferFlushMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) { (void)buf; (void)off; (void)n; }        // unified memory: nothing to flush
-NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) { (void)buf; (void)off; (void)n; }
+#if defined(DM_NXN1X)
+static unsigned exposure_cpu_mode(size_t n) {
+    if (n != NVN_METER_BLOCK) return 0;
+    int vk_exposure_mode(void);
+    const unsigned mode = (unsigned)vk_exposure_mode();
+    return mode & (NVN_METER_HOLD | NVN_METER_WAIT) ? mode : 0;
+}
+
+static uint64_t exposure_try_invalidate(uint64_t base, uint64_t address, unsigned mode, nvn_meter_cpu_read *read) {
+    // expwait (NPARK 11-23: the whole picture's light trembles; the 23:59 log: 15,405 of 145,813 meter reads found the gate busy and were skipped, so about one
+    // read in ten took a frame older luminance than the rest): with the wait on (DM_VK_EXPOSURE_WAIT_US, default 4000; 0 off) a busy gate (a queued submit or a
+    // replay underway) is waited for, within the same budget as the fence wait below, so the read is made after the meter's dispatch reached the GPU; past the
+    // budget the read goes on as before (counted: gate timeout)
+    if (mode & NVN_METER_WAIT) {
+        uint64_t vk_exposure_wait_budget_ns(void); const uint64_t t0 = now_ns(), budget = vk_exposure_wait_budget_ns();
+        static _Atomic uint64_t gw_n, gw_waited, gw_ns, gw_out;
+        int waited = 0, got = 0;
+        for (;;) {
+            if (!pthread_mutex_trylock(&g_s46_mu)) { if (g_s46_head == g_s46_tail && !pthread_mutex_trylock(&g_sub_mu)) { got = 1; break; } pthread_mutex_unlock(&g_s46_mu); }
+            if (now_ns() - t0 >= budget) break;
+            waited = 1; usleep(50);
+        }
+        const uint64_t n = atomic_fetch_add(&gw_n, 1) + 1, dt = now_ns() - t0;
+        if (waited) { atomic_fetch_add(&gw_waited, 1); atomic_fetch_add(&gw_ns, dt); }
+        if (!got) atomic_fetch_add(&gw_out, 1);
+        if (n <= 2 || !(n % 2000)) LOG("[nvn] expwait: %llu meter reads, %llu waited for the replay gate (%.2f ms in all), %llu past the %.1f ms budget (read as before; DM_VK_EXPOSURE_WAIT_US=0 off)",
+            (unsigned long long)n, (unsigned long long)atomic_load(&gw_waited), atomic_load(&gw_ns) / 1e6, (unsigned long long)atomic_load(&gw_out), budget / 1e6);
+        if (!got) { if (read) read->result = NVN_METER_CPU_NVNGATE; return 0; }
+        const uint64_t fence = vk_exposure_invalidate_read(base, address, mode, read);
+        pthread_mutex_unlock(&g_sub_mu); pthread_mutex_unlock(&g_s46_mu);
+        return fence;
+    }
+    if (pthread_mutex_trylock(&g_s46_mu)) {
+        if (read) read->result = NVN_METER_CPU_NVNGATE;
+        if (mode & NVN_METER_TRACE) LOG("exposure meter invalidate candidate: skipped async gate busy");
+        return 0;
+    }
+    uint64_t fence = 0;
+    if (g_s46_head == g_s46_tail && !pthread_mutex_trylock(&g_sub_mu)) {
+        fence = vk_exposure_invalidate_read(base, address, mode, read);
+        pthread_mutex_unlock(&g_sub_mu);
+    } else {
+        if (read) read->result = NVN_METER_CPU_NVNGATE;
+        if (mode & NVN_METER_TRACE) LOG("exposure meter invalidate candidate: skipped queued replay");
+    }
+    pthread_mutex_unlock(&g_s46_mu);
+    return fence;
+}
+
+static void exposure_pool_invalidate(const pool_t *pool, uint64_t off, size_t size, unsigned buffer_api,
+                                     unsigned mode, int tracking) {
+    nvn_meter_cpu_read call = {.size = size, .buffer_api = buffer_api};
+    const int pool_valid = pool && pool->magic == MAGIC('P', 'O', 'O', 'L') && pool->mem;
+    if (pool_valid) {
+        call.base = (uint64_t)(uintptr_t)pool->mem;
+        call.flags = pool->flags;
+        if (off <= UINT64_MAX - call.base) call.address = call.base + off;
+    }
+    nvn_meter_cpu_read *read = tracking && vk_exposure_cpu_begin(&call) ? &call : NULL;
+    if (!pool_valid || !call.address || off > pool->size || pool->size - off < size ||
+        (call.flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) {
+        call.result = NVN_METER_CPU_INVALID;
+        goto finish;
+    }
+    if (read && call.known && (size != NVN_METER_BLOCK || call.known != call.address))
+        call.result = NVN_METER_CPU_RANGE;
+    if (size != NVN_METER_BLOCK) {
+        goto finish;
+    }
+    { int vk_landwait_read(uint64_t addr);   // landwait (gfx_vk_core.c): its last writer's submission waited for, then memory as it is
+      if (vk_landwait_read(call.address)) goto finish; }
+    if (!(call.flags & NVN_MEMORY_POOL_FLAGS_CPU_CACHED)) {
+        mode &= ~NVN_METER_HOLD;
+        call.result = NVN_METER_CPU_UNCACHED;
+        if (!(mode & NVN_METER_WAIT)) goto finish;
+    }
+    if (!(mode & (NVN_METER_HOLD | NVN_METER_WAIT)) && (!read || call.known != call.address)) goto finish;
+    { int vk_exposure_age_read(uint64_t address, nvn_meter_cpu_read *read);   // expage (gfx_vk_core.c): the result a fixed number of frames old, no gate, no wait
+      nvn_meter_cpu_read tmp = call; if (vk_exposure_age_read(call.address, read ? read : &tmp)) goto finish; }
+    const uint64_t start_ns = (mode & NVN_METER_WAIT) ? now_ns() : 0;
+    // Try both NVN gates. A queued submit/present or a replay already underway
+    // owns its next result. A matched wait runs outside these gates.
+    const uint64_t fence = exposure_try_invalidate(call.base, call.address, mode, read);
+    if (fence) {
+        int vk_exposure_wait(uint64_t fence, uint64_t start_ns);
+        if (vk_exposure_wait(fence, start_ns)) {
+            if ((mode & NVN_METER_HOLD) || read)
+                exposure_try_invalidate(call.base, call.address, mode & ~NVN_METER_WAIT, read);
+        } else call.result = NVN_METER_CPU_WAIT_TIMEOUT;
+    }
+finish:
+    if (read) vk_exposure_cpu_end(read);
+}
+#endif
+
+NVN(nvnBufferInvalidateMappedRange, void, const NVNbuffer *buf, ptrdiff_t off, size_t n) {
+#if defined(DM_NXN1X)
+    const unsigned mode = exposure_cpu_mode(n);
+    const int tracking = vk_exposure_cpu_tracking();
+    if (!mode && !tracking) return;
+    const buf_t *b = BF(buf);
+    if (b && off >= 0 && b->magic == MAGIC('B', 'U', 'F', 0) && b->off >= 0 &&
+        (uint64_t)off <= b->size && b->size - (uint64_t)off >= n &&
+        (uint64_t)b->off <= UINT64_MAX - (uint64_t)off)
+        exposure_pool_invalidate(b->pool, (uint64_t)b->off + (uint64_t)off, n, 1, mode, tracking);
+    else if (tracking)
+        exposure_pool_invalidate(NULL, 0, n, 1, 0, tracking);
+#else
+    (void)buf; (void)off; (void)n;
+#endif
+}
 
 // Memory pool queries
 NVN(nvnMemoryPoolGetFlags, NVNmemoryPoolFlags, const NVNmemoryPool *p) { return (NVNmemoryPoolFlags)((const pool_t *)p)->flags; }
@@ -3064,7 +4165,15 @@ NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p) {
     return ((const pool_t *)p)->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS ? NULL : ((const pool_t *)p)->mem; }   // NULL without CPU access (nvnBufferMap)
 NVN(nvnMemoryPoolGetSize, size_t, const NVNmemoryPool *p) { return (size_t)((const pool_t *)p)->size; }
 NVN(nvnMemoryPoolInvalidateMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {   // s72: logged with DM_NVN_MAPLOG=1
-    if (s72_on()) s72_note((const pool_t *)p, (uint64_t)__builtin_return_address(0), 1, off, n); }
+    if (s72_on()) s72_note((const pool_t *)p, (uint64_t)__builtin_return_address(0), 1, off, n);
+#if defined(DM_NXN1X)
+    const pool_t *pl = (const pool_t *)p;
+    const unsigned mode = exposure_cpu_mode(n);
+    const int tracking = vk_exposure_cpu_tracking();
+    if (mode || tracking)
+        exposure_pool_invalidate(off >= 0 ? pl : NULL, (uint64_t)off, n, 0, mode, tracking);
+#endif
+}
 NVN(nvnMemoryPoolSetDebugLabel, void, NVNmemoryPool *p, const char *s) { (void)p; (void)s; }
 // Debug labels: only for NVN debugging tools, unused by the host
 NVN(nvnWindowSetDebugLabel, void, NVNwindow *w, const char *s) { (void)w; (void)s; }
@@ -3113,6 +4222,8 @@ void nxn1x_map_ev_begin(const void *a, uint64_t n); void nxn1x_map_ev_end(void);
 #define VP_EV_END() ((void)0)
 #endif
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+static _Atomic uint64_t g_vp_min_lo = ~0ull, g_vp_max_hi = 0;   // fast lock-free bounds of reserved virtual pools
+uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail);
 #if defined(DM_NXN1X)
 static _Atomic unsigned g_content_sparse_busy;
 int nvnh_content_sparse_busy(void) { return atomic_load_explicit(&g_content_sparse_busy, memory_order_acquire) != 0; }
@@ -3134,6 +4245,13 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     pthread_mutex_lock(&g_vp_mu);
     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
     g_vp[g_nvp++] = v; o->vp = v;
+    {
+        uint64_t vlo = (uint64_t)(uintptr_t)a, vhi = vlo + o->size;
+        uint64_t cur_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_relaxed);
+        while (vlo < cur_lo && !atomic_compare_exchange_weak_explicit(&g_vp_min_lo, &cur_lo, vlo, memory_order_release, memory_order_relaxed)) {}
+        uint64_t cur_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_relaxed);
+        while (vhi > cur_hi && !atomic_compare_exchange_weak_explicit(&g_vp_max_hi, &cur_hi, vhi, memory_order_release, memory_order_relaxed)) {}
+    }
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
@@ -3383,10 +4501,85 @@ NVN(nvnTextureViewGetSwizzle, NVNboolean, const NVNtextureView *v, NVNtextureSwi
 }
 NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { return ((const tex_t *)t)->stencil ? NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL : NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 // Queue priority: the host has one Metal queue
-NVN_NOPROTO(nvnQueueBuilderSetQueuePriority, void, NVNqueueBuilder *b, int prio) { (void)b; (void)prio; }
+NVN_NOPROTO(nvnQueueBuilderSetQueuePriority, void, NVNqueueBuilder *b, int prio) { QB(b)->prio = (uint32_t)prio; }
 // The driver's external graphics debugger switch (Nsight / NVN debugger attach): Super Smash Bros. Ultimate fetches it with nvnDeviceGetProcAddress(NULL, …) before creating its device and calls
 // it without a null check (main+0x37fe92c); the host has no debugger to attach
 NVN_NOPROTO(nvnSetExternalDebuggerEnabledNVX, void, NVNboolean enable) { (void)enable; }
+#if defined(DM_NXN1X)
+// The NvRm surface of a texture (Super Mario Party Jamboree's movie player, subsdk0+0x30d6a4; Astra 11-29 docs/ASTRA_JAMBOREE_MOVIE_NVRM_ANALYSIS_2026-11-29.md):
+// a 0x58-byte single-plane NvRmSurfaceRec the caller imports (nvgr_import_nvrmsurface), and VIC then writes each decoded frame into the texture's memory.
+// Without it the player skipped every frame's copy and the game waited on its first movie forever. Fields as the SDK's own (sdk+0x46ad90):
+//   +0x00 width, +0x04 height, +0x08 NvColorFormat, +0x10 layout (1 pitch, 3 block-linear), +0x14 pitch, +0x18 nvmap handle, +0x1c byte offset in it,
+//   +0x20 kind (0, block-linear 0xfe), +0x24 log2 block height, +0x28..+0x37 0, +0x38 size, +0x40..+0x57 0.
+// The nvmap handle is one per pool over the pool's guest memory (nvdrv.cpp nxn1x_nvmap_import). The texture's range is registered as a movie target, so
+// each VIC output reloads it (gfx_vk_tex.c nvnh_video_target / nvnh_vic_output_written). NXN1X_MOVIE_NVRM=0: not offered (the lookup gives NULL, as before)
+uint32_t nxn1x_nvmap_import(uint64_t address, uint64_t size);   // source/src/core/hle/service/nvdrv/nvdrv.cpp
+void nvnh_video_target(uint64_t address, uint64_t length);     // windows/gfx_vk_tex.c
+enum { NVRM_SURFACE_BYTES = 0x58, NVRM_LAYOUT_PITCH = 1, NVRM_LAYOUT_BLOCK = 3, NVRM_KIND_BLOCK = 0xfe };
+static const struct { int nvn; uint64_t nvrm; } k_nvrm_color[] = {
+    {NVN_FORMAT_RGBA8, 0x0000000200a62120ull},   // the SDK's conversion of NVN_FORMAT_RGBA8 (Astra 11-29)
+};
+static uint64_t nvrm_color(int format) {
+    for (size_t i = 0; i < sizeof k_nvrm_color / sizeof k_nvrm_color[0]; i++)
+        if (k_nvrm_color[i].nvn == format) return k_nvrm_color[i].nvrm;
+    return 0;
+}
+static uint32_t nvrm_pool_handle(const pool_t *p) {   // one nvmap handle per pool, made at its first texture
+    enum { POOLS = 16 };
+    static struct { const uint8_t *mem; uint64_t size; uint32_t handle; } seen[POOLS];
+    static int n;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    uint32_t h = 0;
+    for (int i = 0; i < n && !h; i++)
+        if (seen[i].mem == p->mem && seen[i].size == p->size) h = seen[i].handle;
+    if (!h && n < POOLS) {
+        h = nxn1x_nvmap_import((uint64_t)(uintptr_t)p->mem, p->size);
+        if (h) seen[n++] = (typeof(seen[0])){p->mem, p->size, h};
+    }
+    pthread_mutex_unlock(&mu);
+    return h;
+}
+static int nvrm_offered(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NXN1X_MOVIE_NVRM");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+static void nvrm_refused(const tex_t *t, const char *why) {
+    static int n;
+    if (n++ < 16) LOG("[RED] nvnTextureGetNvRmSurfaceNVX: texture %ux%u format %#x: %s; the movie frame is not copied into it", t->d.width, t->d.height, t->d.format, why);
+}
+NVN_NOPROTO(nvnTextureGetNvRmSurfaceNVX, uint64_t, const NVNtexture *texture, uint64_t unused, void *out) {
+    (void)unused;
+    const tex_t *t = (const tex_t *)texture;
+    if (!t || !out) return 0;
+    uint8_t *s = out;
+    memset(s, 0, NVRM_SURFACE_BYTES);
+    const uint64_t color = nvrm_color(t->d.format);
+    if (!color) { nvrm_refused(t, "no NvColorFormat for its NVN format"); return 0; }
+    if (!t->pool || !t->mem || t->pool->vp || t->mem < t->pool->mem || t->mem + t->L.size > t->pool->mem + t->pool->size) { nvrm_refused(t, "not in a plain memory pool"); return 0; }
+    const uint32_t handle = nvrm_pool_handle(t->pool);
+    if (!handle) { nvrm_refused(t, "no nvmap handle for its pool"); return 0; }
+    const int linear = (t->d.flags & NVN_TEXTURE_FLAGS_LINEAR) != 0;
+    const uint32_t row = t->d.width * t->L.bpb;
+    const uint32_t w32[] = {t->d.width, t->d.height};
+    const uint32_t lp[] = {linear ? NVRM_LAYOUT_PITCH : NVRM_LAYOUT_BLOCK, linear ? t->d.stride : (row + 63u) & ~63u};
+    const uint32_t mem[] = {handle, (uint32_t)(t->mem - t->pool->mem), linear ? 0u : NVRM_KIND_BLOCK, linear ? 0u : t->L.tileH};
+    memcpy(s + 0x00, w32, sizeof w32);
+    memcpy(s + 0x08, &color, sizeof color);
+    memcpy(s + 0x10, lp, sizeof lp);
+    memcpy(s + 0x18, mem, sizeof mem);
+    memcpy(s + 0x38, &t->L.size, sizeof t->L.size);
+    nvnh_video_target((uint64_t)(uintptr_t)t->mem, t->L.size);
+    static int said;
+    if (said++ < 8) LOG("nvnTextureGetNvRmSurfaceNVX: texture %ux%u format %#x %s pitch %u, nvmap handle %u + %#x, block height log2 %u, %llu bytes",
+                        t->d.width, t->d.height, t->d.format, linear ? "pitch-linear" : "block-linear", lp[1], handle, mem[1], mem[3], (unsigned long long)t->L.size);
+    return t->L.size;
+}
+#endif
 // Transform feedback (vertex outputs captured into buffers): Pokémon Legends: Z-A skins its characters this way. A vertex-only program writes skinned positions and packed normals / tangents
 // under rasterizer discard, and the character draws read those buffers as vertex streams. Recorded here and run at replay by the shader's main0_tf entry point, a vertex function that stores the
 // captured outputs into the bound buffers (dmsh_build.py vs_tf, the layout from the program's control section; nvn_mtl.m tf_* for the replay)
@@ -3416,9 +4609,19 @@ NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float v) { (void)
 // The size of the driver's cache for shaders it compiles from intermediate code (The Great Ace Attorney Chronicles sets 10 at startup); the host compiles nothing at run time
 NVN(nvnDeviceSetIntermediateShaderCache, void, NVNdevice *d, int n) { (void)d; (void)n; }
 
-// Window: number of active swapchain textures (the host rotates through the count given at creation; logged once)
-NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { (void)b; ONCE_LOG("WindowBuilderSetNumActiveTextures %d (the host rotates through the SetTextures count)", n); }
-NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) { (void)w; ONCE_LOG("WindowSetNumActiveTextures %d (the host rotates through the SetTextures count)", n); }
+// Window: number of active swapchain textures
+NVN_NOPROTO(nvnWindowBuilderSetNumActiveTextures, void, NVNwindowBuilder *b, int n) { WB(b)->active = n; }
+NVN_NOPROTO(nvnWindowBuilderGetNumActiveTextures, int, const NVNwindowBuilder *b) { return ((const win_builder_t *)b)->active; }
+NVN_NOPROTO(nvnWindowSetNumActiveTextures, void, NVNwindow *w, int n) {
+    win_t *o = (win_t *)w;
+    if (n <= 0 || n > o->ntex) n = o->ntex;
+    if (o->active != n) ONCE_LOG("WindowSetNumActiveTextures %d (of %d)", n, o->ntex);
+    o->active = n;
+}
+NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) {
+    const win_t *o = (const win_t *)w;
+    return (o->active > 0 && o->active <= o->ntex) ? o->active : o->ntex;
+}
 
 // Command buffer memory usage: record bytes written in this recording (accumulated across segments; the host does not use control memory, always 0); the memory callback switch is ignored.
 // It used to be cur - begin: once a recording overflowed into a host segment, cur is in host memory (an address below the guest begin) and it returned 0. SMBW asks for this value after recording each material setup handle,
@@ -3473,7 +4676,7 @@ NVN_NOPROTO(nvnProgramInitializeFromBuilder, NVNboolean, NVNprogram *p, const vo
     return h_nvnProgramInitialize(p, o->dev) && (!o->n || h_nvnProgramSetShaders(p, o->n, o->sd));
 }
 // A queue NVN2 ties to a primary queue (Donkey Kong Bananza's second queue): the host executes every queue's submits in order on its one Metal queue, so the tie needs no work
-NVN_NOPROTO(nvnQueueBuilderSetPrimaryQueue, void, NVNqueueBuilder *b, NVNqueue *primary) { (void)b; (void)primary; }
+NVN_NOPROTO(nvnQueueBuilderSetPrimaryQueue, void, NVNqueueBuilder *b, NVNqueue *primary) { QB(b)->primary = primary; }
 
 // NVN2's Z-cull compression hint for 32-bit float depth: Metal's depth buffers keep their own compression, so there is nothing to set (Fire Emblem Fortune's Weave)
 NVN_NOPROTO(nvnCommandBufferSetZCullZF32CompressionEnable, void, NVNcommandBuffer *c, uint32_t on) { (void)c; (void)on; }
@@ -3488,6 +4691,7 @@ NVN_NOPROTO(nvnCommandBufferSetZCullZF32CompressionEnable, void, NVNcommandBuffe
 // boot, or before nx2:gsv opens): no picture, as the weak stub
 static _Atomic(nvnh_native_image_fn) g_nvnh_native_image;
 void nvnh_set_native_image(nvnh_native_image_fn fn) { atomic_store(&g_nvnh_native_image, fn); }
+nvnh_native_image_fn nvnh_get_native_image(void) { return atomic_load(&g_nvnh_native_image); }
 static int dm_native_image_bl(uint32_t handle, uint8_t **mem, uint64_t *size, uint32_t *w, uint32_t *h, uint32_t *stride, int *gob_h) {
     nvnh_native_image_fn fn = atomic_load(&g_nvnh_native_image); *gob_h = -1;
     return fn ? fn(handle, mem, size, w, h, stride, gob_h) : 0;
@@ -3637,13 +4841,23 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
     o->net = (uint64_t)(uintptr_t)n; o->iw = p->iw; o->ih = p->ih; o->ow = n->w; o->oh = n->h; o->flags = n->flags;
     memcpy(o->mv, p->mv, sizeof o->mv); memcpy(o->jitter, p->jitter, sizeof o->jitter); o->pre_exposure = p->pre_exposure; o->reset = p->reset != 0; o->view_info = DLSS_VIEW_INFO | p->view_mask;
 }
-// NVN2 push constants: (command buffer, a word seen 0, byte offset, size, data). The bytes form a constant block of the graphics stages or of compute, which their shaders read
-// as c[24] (DMSH_PUSH_BANK; NVN2 compute's own c0 layout starts with them, which the translator maps there). Donkey Kong Bananza's upscaler pushes (1 / w, 1 / h, w, h) of its
-// target for its graphics passes, and two integer rectangles (source, destination) for its compute network
+// NVN2 push constants: (command buffer, stage/block index, byte offset, size, data). The bytes form per-stage graphics blocks (c[24..29]) or the compute block
+// (c[24] / NVN2 compute c[0] + 0x10). Donkey Kong Bananza pushes w=0; Resident Evil 4 pushes w=0 (vertex, c[25]) and w=1 (fragment, c[29]).
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
-    if (w) { static int once; if (!once++) LOG("[RED] push constants with the word before the offset %#llx: its meaning is not known", (unsigned long long)w); }
+    if (w >= 6) { static int once; if (!once++) LOG("[RED] push constants with unexpected block %#llx (compute=%d off=%#llx size=%#llx)", (unsigned long long)w, compute, (unsigned long long)off, (unsigned long long)n); }
     if (off + n > DMSH_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
-    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
+    {
+        static uint64_t seen[12]; static int nseen;
+        uint64_t sig = ((uint64_t)(compute != 0) << 48) | ((w & 0xff) << 40) | ((off & 0xffff) << 16) | (n & 0xffff);
+        int f = 0; for (int i = 0; i < nseen; i++) if (seen[i] == sig) { f = 1; break; }
+        if (!f && nseen < 12) {
+            seen[nseen++] = sig;
+            uint32_t d[4] = {0, 0, 0, 0}; memcpy(d, data, n < 16 ? (size_t)n : 16);
+            LOG("[nvn] push_const #%d: %s block=%llu off=%#llx size=%#llx words=[%#x %#x %#x %#x]",
+                nseen, compute ? "compute" : "graphics", (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, d[0], d[1], d[2], d[3]);
+        }
+    }
+    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint8_t)(compute != 0); r->block = (uint8_t)(w & 0xff); r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }
@@ -3653,6 +4867,9 @@ NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uin
 NVN_NOPROTO(nvnCommandBufferSetRecordingMode, void, NVNcommandBuffer *c, int mode) { (void)c; ONCE_LOG("nvnCommandBufferSetRecordingMode %d: the host records every command buffer alike", mode); }
 NVN_NOPROTO(nvnCommandBufferSetGeometryProcessingMode, void, NVNcommandBuffer *c, int mode) { (void)c; ONCE_LOG("nvnCommandBufferSetGeometryProcessingMode %d: no effect on Metal", mode); }
 NVN_NOPROTO(nvnCommandBufferSetComputeOverlapMode, void, NVNcommandBuffer *c, int mode) { (void)c; ONCE_LOG("nvnCommandBufferSetComputeOverlapMode %d: the host runs compute in submission order", mode); }
+NVN_NOPROTO(nvnCommandBufferSetFloatBlendClamp, void, NVNcommandBuffer *c, uint32_t on) { (void)c; ONCE_LOG("nvnCommandBufferSetFloatBlendClamp %u: ignored on host", B(on)); }
+NVN_NOPROTO(nvnCommandBufferSetProvokingVertexMode, void, NVNcommandBuffer *c, int mode) { (void)c; if (mode) ONCE_LOG("nvnCommandBufferSetProvokingVertexMode %d: ignored on host", mode); }
+NVN_NOPROTO(nvnCommandBufferSetRepresentativeFragmentTest, void, NVNcommandBuffer *c, uint32_t on) { (void)c; ONCE_LOG("nvnCommandBufferSetRepresentativeFragmentTest %u: conservative (all fragments shaded)", B(on)); }
 
 // nvnProgramSetSampleShading (NVN 53+): whether the program's fragment shader runs once per sample of a multisampled target. Metroid Prime Remastered sets it on its programs
 // (modes 0, 1 and 2, from CGraphicsDeviceContext's sample shading state). Metal has no such switch: a fragment function runs per sample when it reads the sample index ([[sample_id]],
@@ -3813,6 +5030,107 @@ int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every pag
 void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect, 0); }
 static int run_protect_tile(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect_sparse(p, n); return 0; }
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }
+// Resolve a virtual pool (sparse vmode 2) address to its contiguous backing physical pool address (and mapped length).
+// Returns 0 if `a` is not in any virtual pool or its starting page is unmapped.
+uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
+    if (avail) *avail = 0;
+    if (!a) return 0;
+    uint64_t min_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_acquire);
+    uint64_t max_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_acquire);
+    if (a < min_lo || a >= max_hi) return 0;
+    uint64_t res = 0, run = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp; k++) {
+        const struct vpool *v = g_vp[k];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a < base || a - base >= v->size) continue;
+        uint64_t off = a - base, o0 = off & ~0xFFFull;
+        const vpte *e = vpt_get(v, o0);
+        if (e && e->phys) {
+            const uint8_t *p0 = e->phys;
+            res = (uint64_t)(uintptr_t)p0 + (off - o0);
+            uint64_t mapped = 0x1000 - (off - o0);
+            if (avail) {
+                uint64_t cap = 64ull << 20;
+                if (cap > v->size - off) cap = v->size - off;
+                for (uint64_t at = o0 + 0x1000; mapped < cap && at < v->size; at += 0x1000) {
+                    const vpte *f = vpt_get(v, at);
+                    if (!f || f->phys != p0 + (at - o0)) break;
+                    mapped += 0x1000;
+                }
+                if (mapped > v->size - off) mapped = v->size - off;
+            }
+            run = mapped;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    if (avail) *avail = run;
+    return res;
+}
+int nvn_in_vpool(uint64_t a) {
+    uint64_t min_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_acquire);
+    uint64_t max_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_acquire);
+    if (a < min_lo || a >= max_hi) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp; k++) {
+        const struct vpool *v = g_vp[k];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a >= base && a - base < v->size) { hit = 1; break; }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return hit;
+}
+// Coalesced contiguous virtual -> physical runs across all sparse virtual pools: {v_lo, v_hi, phys_lo}.
+int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max) {
+    if (!out || max <= 0 || atomic_load_explicit(&g_vp_max_hi, memory_order_acquire) == 0) return 0;
+    int n = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp && n < max; k++) {
+        const struct vpool *v = g_vp[k];
+        const uint64_t base = (uint64_t)(uintptr_t)v->base;
+        const uint64_t nleaves = (v->size + (2u << 20) - 1) >> 21;
+        uint64_t cur_vlo = 0, cur_vhi = 0, cur_plo = 0;
+        for (uint64_t l = 0; l < nleaves; l++) {
+            const vpte *leaf = v->pt[l];
+            if (!leaf) {
+                if (cur_vlo < cur_vhi) {
+                    if (n < max) { out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++; }
+                    cur_vlo = cur_vhi = 0;
+                }
+                continue;
+            }
+            const uint64_t loff = l << 21;
+            for (uint64_t p = 0; p < VPT_LEAF; p++) {
+                const uint64_t off = loff + (p << 12);
+                if (off >= v->size) break;
+                const uint8_t *ph = leaf[p].phys;
+                if (!ph) {
+                    if (cur_vlo < cur_vhi) {
+                        if (n < max) { out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++; }
+                        cur_vlo = cur_vhi = 0;
+                    }
+                    continue;
+                }
+                const uint64_t va = base + off, pa = (uint64_t)(uintptr_t)ph;
+                if (cur_vlo < cur_vhi && va == cur_vhi && pa == cur_plo + (cur_vhi - cur_vlo)) {
+                    cur_vhi += 0x1000;
+                } else {
+                    if (cur_vlo < cur_vhi && n < max) {
+                        out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++;
+                    }
+                    cur_vlo = va; cur_vhi = va + 0x1000; cur_plo = pa;
+                }
+            }
+        }
+        if (cur_vlo < cur_vhi && n < max) {
+            out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++;
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return n;
+}
 // bak84: the physical memory behind [a, a + n) when every page of it is mapped and consecutive (a's own byte, a need not be page aligned), NULL otherwise (gfx_vk_tex.c shared mip tails)
 const uint8_t *nvn_sparse_range_phys(const void *pool, uint64_t a, uint64_t n) {
     if (!n) return NULL;
@@ -3874,12 +5192,18 @@ NVN(nvnCommandBufferDrawElementsIndirect, void, NVNcommandBuffer *c, NVNdrawPrim
 // Viewport / scissor / depth range: single and multiple forms
 NVN(nvnCommandBufferSetViewport, void, NVNcommandBuffer *c, int x, int y, int w, int h) { float v[4] = {(float)x, (float)y, (float)w, (float)h}; h_nvnCommandBufferSetViewports(c, 0, 1, v); }
 NVN(nvnCommandBufferSetScissors, void, NVNcommandBuffer *c, int first, int n, const int *r) {
-    if (first == 0 && n >= 1) h_nvnCommandBufferSetScissor(c, r[0], r[1], r[2], r[3]);
-    if (first + n > 1) ONCE_LOG("SetScissors first=%d n=%d: the host uses only index 0", first, n);
+    if (n <= 0) return;
+    if (first < 0 || first + n > 16) { LOG("[RED] SetScissors first=%d n=%d", first, n); return; }
+    if (first == 0 && n == 1) { h_nvnCommandBufferSetScissor(c, r[0], r[1], r[2], r[3]); return; }
+    p_scissors *p = RECN(c, OP_SCISSORS, p_scissors, r, n); p->first = first; p->n = n;
+    memcpy(p->r, r, (size_t)n * sizeof(p_scissor));
 }
 NVN(nvnCommandBufferSetDepthRanges, void, NVNcommandBuffer *c, int first, int n, const float *r) {
-    if (first == 0 && n >= 1) h_nvnCommandBufferSetDepthRange(c, r[0], r[1]);
-    if (first + n > 1) ONCE_LOG("SetDepthRanges first=%d n=%d: the host uses only index 0", first, n);
+    if (n <= 0) return;
+    if (first < 0 || first + n > 16) { LOG("[RED] SetDepthRanges first=%d n=%d", first, n); return; }
+    if (first == 0 && n == 1) { h_nvnCommandBufferSetDepthRange(c, r[0], r[1]); return; }
+    p_depth_ranges *p = RECN(c, OP_DEPTH_RANGES, p_depth_ranges, r, n); p->first = first; p->n = n;
+    memcpy(p->r, r, (size_t)n * sizeof(p_depth_range));
 }
 
 // GPU value write: ReportValue = write a 32-bit value to the address when this point is reached (the replay layer's event write, applied on completion)

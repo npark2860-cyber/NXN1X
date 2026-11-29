@@ -80,7 +80,8 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
             pipeline_executable_properties)                                                        \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
-            workgroup_memory_explicit_layout)
+            workgroup_memory_explicit_layout)                                                       \
+    FEATURE(KHR, CooperativeMatrix, COOPERATIVE_MATRIX, cooperative_matrix)
 
 
 // Define miscellaneous extensions which may be used by the implementation here.
@@ -89,6 +90,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
     EXTENSION(EXT, CONDITIONAL_RENDERING, conditional_rendering)                                   \
     EXTENSION(EXT, CONSERVATIVE_RASTERIZATION, conservative_rasterization)                         \
     EXTENSION(EXT, DEPTH_RANGE_UNRESTRICTED, depth_range_unrestricted)                             \
+    EXTENSION(EXT, HDR_METADATA, hdr_metadata)                                                     \
     EXTENSION(EXT, MEMORY_BUDGET, memory_budget)                                                   \
     EXTENSION(EXT, ROBUSTNESS_2, robustness_2)                                                     \
     EXTENSION(EXT, SAMPLER_FILTER_MINMAX, sampler_filter_minmax)                                   \
@@ -453,6 +455,11 @@ FN_MAX_LIMIT_LIST
         return features.shader_float16_int8.shaderInt8;
     }
 
+    /// Returns true if the device supports cooperative matrix (Tensor Cores) natively.
+    bool IsCooperativeMatrixSupported() const {
+        return extensions.cooperative_matrix && features.cooperative_matrix.cooperativeMatrix;
+    }
+
     /// Returns true if the device allows 8-bit integer members in uniform/storage buffers.
     bool IsUniformAndStorageBuffer8BitAccessSupported() const {
         return features.bit8_storage.uniformAndStorageBuffer8BitAccess;
@@ -567,6 +574,14 @@ FN_MAX_LIMIT_LIST
         return extensions.geometry_shader_passthrough;
     }
 
+    bool IsFragmentShaderBarycentricSupported() const {
+        return has_fragment_shader_barycentric;
+    }
+
+    bool IsNvFragmentShaderBarycentricOnly() const {
+        return has_nv_fragment_shader_barycentric_only;
+    }
+
     /// Returns true if the device supports VK_KHR_uniform_buffer_standard_layout.
     bool IsKhrUniformBufferStandardLayoutSupported() const {
         return extensions.uniform_buffer_standard_layout;
@@ -585,6 +600,11 @@ FN_MAX_LIMIT_LIST
     /// Returns true if VK_KHR_swapchain_mutable_format is enabled.
     bool IsKhrSwapchainMutableFormatEnabled() const {
         return extensions.swapchain_mutable_format;
+    }
+
+    /// Returns true if VK_EXT_hdr_metadata is enabled.
+    bool IsExtHdrMetadataSupported() const {
+        return extensions.hdr_metadata;
     }
 
     /// Returns true if VK_KHR_shader_float_controls is enabled.
@@ -1319,6 +1339,9 @@ private:
     bool nvn_host_device{};
     VkPhysicalDeviceImagelessFramebufferFeatures nvn_imageless_framebuffer{};
     VkPhysicalDeviceDynamicRenderingFeatures nvn_dynamic_rendering{};
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fragment_shader_barycentric{};
+    bool has_fragment_shader_barycentric{};
+    bool has_nv_fragment_shader_barycentric_only{};
 
     // Misc features
     bool is_optimal_astc_supported{};          ///< Support for all guest ASTC formats.

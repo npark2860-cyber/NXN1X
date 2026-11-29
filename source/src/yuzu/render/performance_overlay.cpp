@@ -10,7 +10,6 @@
 #include <limits>
 #include <QApplication>
 #include <QCloseEvent>
-#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFontMetricsF>
 #include <QHideEvent>
@@ -28,6 +27,7 @@
 #include "video_core/shader_notify.h"
 #include "video_core/texture_cache/res_info.h"   // resoverlay
 #include "video_core/renderer_vulkan/fg_status.h"   // fgtoggle
+#include "yuzu/util/util.h"
 
 // resoverlay: the NVN host's last presented frame: largest render target width, height, render scale (gfx_vk_tex.c; weak: builds without the host)
 extern "C" __attribute__((weak)) void nvnh_res_info(unsigned out[3]);
@@ -130,23 +130,8 @@ QString Share(std::int64_t part, std::int64_t whole) {
                                                    static_cast<double>(whole)));
 }
 
-// Pretendard Std (SIL OFL 1.1) is bundled so recordings look the same on every machine.
-QString OverlayFamily() {
-    static const QString family = [] {
-        QString name;
-        for (const auto weight : {"Regular", "Medium", "SemiBold", "Bold"}) {
-            const int id = QFontDatabase::addApplicationFont(
-                QStringLiteral(":/fonts/PretendardStd-%1.otf").arg(QLatin1String(weight)));
-            if (id < 0 || !name.isEmpty()) continue;
-            const auto families = QFontDatabase::applicationFontFamilies(id);
-            if (!families.isEmpty()) name = families.front();
-        }
-        return name.isEmpty() ? QStringLiteral("Segoe UI") : name;
-    }();
-    return family;
-}
 QFont OverlayFont(int pixel_size, QFont::Weight weight) {
-    QFont font{OverlayFamily()};
+    QFont font{GetPretendardFamily()};
     font.setPixelSize(pixel_size);
     font.setWeight(weight);
     return font;
@@ -256,8 +241,14 @@ void PerformanceOverlay::UpdateRendererStats(const VideoCore::RendererPerformanc
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now().time_since_epoch()).count();
     const auto rates = m_present_sampler.Sample(stats.presents, now);
-    m_fps = Number(rates.total, 2);
-    m_fps_whole = Number(rates.total, 0);
+    double shown = rates.total;
+    {   // DLSS-G's frames are presented by Streamline's swapchain, past our present count: the presenter's output rate stands in while it generates
+        namespace F = VideoCommon::FgStatus;
+        const u32 out10 = F::output_fps10.load(std::memory_order_relaxed);
+        if (F::mode.load(std::memory_order_relaxed) == F::Dlssg && out10 > 0) shown = out10 / 10.0;
+    }
+    m_fps = Number(shown, 2);
+    m_fps_whole = Number(shown, 0);
     m_vram_used = stats.memory_available ? static_cast<std::int64_t>(stats.memory_used) : -1;
     m_vram_budget = stats.memory_available ? static_cast<std::int64_t>(stats.memory_budget) : -1;
 }

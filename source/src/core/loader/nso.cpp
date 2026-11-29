@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -35,9 +37,7 @@
 #include "core/arm/nce/patcher.h"
 #include "core/arm/nce/x18_site_patcher.h"
 #include "core/arm/nce/nx2_probe.h"
-#if defined(_WIN32)
 #include "core/arm/nce/hwa_pool.h"
-#endif
 #if defined(NXN1X_NVN_HOST)
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/sv1.h"
@@ -107,15 +107,13 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (nso_header.segments.empty())
         return std::nullopt;
 
-    // Allocate some space at the beginning if we are patching in PreText mode.
+    // A split patch reserves its prefix before the loader places the NSO segments.
     const size_t module_start = [&]() -> size_t {
 #ifdef HAS_NCE
         if (patches && load_into_process) {
-            auto* patch = &patches->operator[](patch_index);
-            if (patch->GetPatchMode() == Core::NCE::PatchMode::PreText) {
-                return patch->GetSectionSize();
-            } else if (patch->GetPatchMode() == Core::NCE::PatchMode::Split) {
-                return patch->GetPreSectionSize();
+            const auto& patch = (*patches)[patch_index];
+            if (patch.GetPatchMode() == Core::NCE::PatchMode::Split) {
+                return patch.GetPreSectionSize();
             }
         }
 #endif
@@ -227,6 +225,34 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         std::copy(pi_header.begin() + sizeof(NSOHeader), pi_header.end(), patchable_section.data());
     }
 
+    // Super Mario Bros. Wonder S2 Edition (Program 1, build ec47e6f8): each model's resource heap is made from the size table's
+    // budget plus 8 bytes (main+0x130514, adds w0, w8, #8). Here its material pool's 1 KB management block no longer fit at the
+    // end of that budget (main+0x287f58 got 0), the pool stayed null and "start from the beginning" crashed reading it
+    // (nvnMemoryPoolGetFlags(NULL); Astra 11-28). The heap gets 64 KB instead of 8 bytes beyond the table.
+    // NXN1X_WONDER_HEAP_MARGIN=0: not patched
+    if (name == "main" && program_id == 0x040015100B514001ULL) {
+        static constexpr std::array<u8, 4> Build{0xec, 0x47, 0xe6, 0xf8};
+        constexpr u64 Site = 0x130514;
+        constexpr u32 SiteInsn = 0x31002100U;     // adds w0, w8, #8
+        constexpr u32 MarginInsn = 0x31404100U;   // adds w0, w8, #0x10, lsl #12 (+64 KB)
+        const char* const off = std::getenv("NXN1X_WONDER_HEAP_MARGIN");
+        const auto& text = nso_header.segments[0];
+        u8* const image = codeset.memory.data() + module_start;
+        u32 word = 0;
+        const bool in_text = Site + 4 <= static_cast<u64>(text.location) + text.size;
+        if (in_text) {
+            std::memcpy(&word, image + Site, sizeof word);
+        }
+        const bool site_ok = std::equal(Build.begin(), Build.end(), nso_header.build_id.begin()) && in_text && word == SiteInsn;
+        if (site_ok && !(off && off[0] == '0')) {
+            std::memcpy(image + Site, &MarginInsn, sizeof MarginInsn);
+        }
+        if (load_into_process) {
+            LOG_INFO(Loader, "wonderheap: main+{:#x} {} (NXN1X_WONDER_HEAP_MARGIN)", Site,
+                     !site_ok ? "not the expected build or word, left as it is" : (off && off[0] == '0') ? "left as it is (off)" : "model heaps get 64 KB beyond the size table");
+        }
+    }
+
     // Mario Kart World selects a 1- or 2-vblank frame mode in its main loop. Force its native
     // 30 FPS mode, or let it choose dynamically. In dynamic mode the game keeps a time account
     // (frame cost - interval * 16.67 ms) and advances 1 or 2 steps per frame, so it stays in real
@@ -236,10 +262,19 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // Match the instruction sequences instead of relying on a title-version-specific address.
     const bool mkw_dynamic = Settings::values.mkw_dynamic_fps.GetValue();
     bool mkw_dynamic_fps_patch_applied = false;
-    if ((mkw_dynamic || Settings::values.mkw_30fps.GetValue()) && name == "main" &&
+    // mkwhold (11-28, as Donkey Kong Bananza's dkhold): with neither setting, the frame mode is held at 1 (interval 1, 60 fps). The
+    // game's own choice (mode 0) picks the interval from the frame's CPU time up to the end of its calc, and on this host that time
+    // includes its wait for its own GPU fence (the replay sits between submit and GPU): it switched 1 <-> 2 about 10,600 times in one session
+    // and the race ran at 40-48 fps. NXN1X_MKW_HOLD=0: the game's own choice
+    static const bool mkw_hold = [] {
+        const char* const e = std::getenv("NXN1X_MKW_HOLD");
+        return e == nullptr || e[0] != '0';
+    }();
+    const bool mkw_hold_now = mkw_hold && !mkw_dynamic && !Settings::values.mkw_30fps.GetValue();
+    if ((mkw_dynamic || Settings::values.mkw_30fps.GetValue() || mkw_hold_now) && name == "main" &&
         program_id == Settings::MarioKartWorldProgramId) {
         constexpr u32 ModeLoadInsn = 0xB9421268; // ldr w8, [x19, #0x210]
-        const u32 mode = mkw_dynamic ? 0U : 2U;
+        const u32 mode = mkw_dynamic ? 0U : mkw_hold_now ? 1U : 2U;
         const u32 mode_instruction = 0x52800008U | (mode << 5); // mov w8, #mode
         const auto& text = nso_header.segments[0];
         u8* const code = codeset.memory.data() + module_start + text.location;
@@ -305,9 +340,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                 std::memcpy(code + vblank_wait_site * sizeof(u32), &branch, sizeof(branch));
                 mkw_dynamic_fps_patch_applied = true;
             }
-            if (load_into_process) LOG_INFO(Loader, "Mario Kart World: {} FPS mode enabled (main+{:#x})",
-                     mkw_dynamic ? "dynamic" : "30",
-                     text.location + mode_site * sizeof(u32));
+            if (load_into_process) LOG_INFO(Loader, "Mario Kart World: {} FPS mode enabled (main+{:#x}){}",
+                     mkw_dynamic ? "dynamic" : mkw_hold_now ? "60 (held)" : "30",
+                     text.location + mode_site * sizeof(u32), mkw_hold_now ? ", NXN1X_MKW_HOLD=0 for the game's own choice" : "");
         } else if (load_into_process) {
             LOG_WARNING(Loader,
                         "Mario Kart World FPS patch skipped (mode matches {}, frame-time matches "
@@ -517,6 +552,35 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             LOG_WARNING(Loader, "realtime game step: not installed ({}/8 sites as expected, stub room {}); Donkey Kong Bananza keeps its own steps", sites_ok, room);
         }
     }
+    // dkhold (nxnative PR #1765, same build e25c90c1 = v458752): DK's frame-rate controller (main+0x204a18) measures a frame from its start to the later of its
+    // submission and its GPU end, and asks for interval 2 after two frames over 20 ms. The host's replay sits between the two (the GPU starts a part only after
+    // it is recorded), so that latency, not the frame rate, sent it to 30. csinc w9, w11, w9, ge at main+0x204abc becomes mov w9, w8: the candidate interval is the
+    // settings' minimum (1) instead of interval + 1. The fixed-interval path (cutscenes, main+0x204a50) is untouched; the realtime step above keeps the game's
+    // time when a frame runs long. The build ID and the site's word are checked first. DM_DK_HOLD=0: the game's own controller
+    if (name == "main" && program_id == 0x040074A01BF12000ULL && title_patch_nvn) {
+        static constexpr std::array<u8, 16> Build{0xE2, 0x5C, 0x90, 0xC1, 0xC1, 0x36, 0x63, 0x88,
+                                                  0x85, 0x65, 0x9F, 0xD5, 0x5B, 0xF8, 0xA0, 0x3B};
+        constexpr u64 Site = 0x204abc;
+        constexpr u32 SiteInsn = 0x1A89A569U;   // csinc w9, w11, w9, ge
+        constexpr u32 HoldInsn = 0x2A0803E9U;   // mov w9, w8
+        const char* const he = std::getenv("DM_DK_HOLD");
+        const bool hold_on = !(he && *he == '0');
+        const auto& text = nso_header.segments[0];
+        u8* const image = codeset.memory.data() + module_start;
+        u32 word = 0;
+        const bool in_text = Site + 4 <= text.location + text.size;
+        if (in_text) {
+            std::memcpy(&word, image + Site, sizeof word);
+        }
+        const bool site_ok = std::equal(Build.begin(), Build.end(), nso_header.build_id.begin()) && in_text && word == SiteInsn;
+        if (hold_on && site_ok) {
+            std::memcpy(image + Site, &HoldInsn, sizeof HoldInsn);
+        }
+        if (load_into_process) {
+            LOG_INFO(Loader, "dkhold: frame-rate controller at main+{:#x} {} (word {:#010x}, csinc w9,w11,w9,ge is {:#010x}; DM_DK_HOLD=0 off)", Site,
+                     !hold_on ? "left as the game's (DM_DK_HOLD=0)" : site_ok ? "held at interval 1" : "not patched: another build or word", word, SiteInsn);
+        }
+    }
     // ootspeed (11-21, NPARK: Ocarina of Time runs in slow motion below 60 fps): its frame step is fdiv s8, s1, s0 at main+0x6e6cc4 (s1 = 60, or 30 in one mode by the
     // fcsel before it; s0 = the target rate), a constant: a frame that took longer than the target stepped the game by the target's time only. As nxnative #1543 (the Mac
     // host, same build e0f3ccfa): step = max(s1 / s0, s1 x the measured frame time), so it is never shorter than the game's own. The measured time is the host's mean frame
@@ -671,7 +735,6 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // If we are computing the process code layout and using nce backend, patch.
     const auto& code = codeset.CodeSegment();
     auto* patch = patches ? &patches->operator[](patch_index) : nullptr;
-#if defined(_WIN32)
     bool pool_retry = false;
     if (patch && name == "main") {
         namespace Pool = Core::NCE::HwaPool;
@@ -691,10 +754,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             }
         }
     }
-#endif
     if (patch && !load_into_process) {
-        //Set module ID using build_id from the NSO header
-        patch->SetModuleID(nso_header.build_id);
 #if defined(NXN1X_NVN_HOST)
         // NVN path (NVN_HOST_BRIDGE.md 4.1): the definitions of this module the patch takes over (empty off the NVN path)
         const auto nvn_hooks = Core::NvnLayer::PlanHooks(codeset.memory, code, name);
@@ -705,10 +765,8 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         // Patch SVCs and MRS calls in the guest code
         while (!patch->PatchText(codeset.memory, code, nvn_hooks)) {
             patch = &patches->emplace_back();
-            patch->SetModuleID(nso_header.build_id);  // In case the patcher is changed for big modules, the new patcher should also have the build_id
         }
     } else if (patch) {
-#if defined(_WIN32)
         // Collect before ordinary NCE relocation rewrites operand-specific system-register sites.
         // The IMP-006 fallback owns only decoder-supported ordinary instructions touching guest x18.
         auto x18_sites = Core::NCE::X18SitePatcher::Collect(codeset.memory, code);
@@ -722,7 +780,6 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             x18_sites.push_back({Pool::Failed / 4, 0xd503201f, false});
             Pool::probe_base.store(load_base + GetInteger(code.addr));
         }
-#endif
 
         {   // titleplan: the text RelocateAndCopy branches into must be the text PatchText planned
             const u64 planned = PlannedTextHash(name), now = TextHash(codeset.memory, code);
@@ -737,11 +794,8 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         // Save size before RelocateAndCopy (which may resize)
         const size_t size_before_relocate = codeset.memory.size();
         const bool relocated =
-            patch->RelocateAndCopy(load_base, code, codeset.memory, &process.GetPostHandlers()
-#if defined(_WIN32)
-                                   , &process.GetWindowsPatchRecoveryForLoad()
-#endif
-                                   );
+            patch->RelocateAndCopy(load_base, code, codeset.memory, &process.GetPostHandlers(),
+                                   &process.GetWindowsPatchRecoveryForLoad());
 #if defined(NXN1X_NVN_HOST)
         Core::NvnLayer::KeepHookWords(name, std::span<const u8>{codeset.memory}.subspan(code.offset, code.size));
 #endif
@@ -749,11 +803,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             // Update patch section.
             auto& patch_segment = codeset.PatchSegment();
             auto& post_patch_segment = codeset.PostPatchSegment();
-            const auto patch_mode = patch->GetPatchMode();
-            if (patch_mode == Core::NCE::PatchMode::PreText) {
-                patch_segment.addr = 0;
-                patch_segment.size = static_cast<u32>(patch->GetSectionSize());
-            } else if (patch_mode == Core::NCE::PatchMode::Split) {
+            if (patch->GetPatchMode() == Core::NCE::PatchMode::Split) {
                 // For Split-mode, we are using pre-patch buffer at start, post-patch buffer at end
                 patch_segment.addr = 0;
                 patch_segment.size = static_cast<u32>(patch->GetPreSectionSize());
@@ -765,12 +815,10 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             }
         }
 
-#if defined(_WIN32)
         // Apply after the regular NCE relocations so x18-sensitive sites are guaranteed to reach
         // the Windows fallback trap rather than a generated helper that assumes physical x18.
         Core::NCE::X18SitePatcher::Apply(Common::ProcessAddress{load_base}, code, codeset.memory,
                                          x18_sites, process.GetPostHandlers());
-#endif
 #if defined(NXN1X_NVN_HOST)
         // An x18 site patch must not replace a taken-over first instruction (the jump to the NVN gate)
         Core::NvnLayer::RestoreHookWords(name, std::span<u8>{codeset.memory}.subspan(code.offset, code.size),
@@ -785,13 +833,8 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     // If we aren't actually loading (i.e. just computing the process code layout), we are done
     if (!load_into_process) {
 #ifdef HAS_NCE
-        // Ok, so for Split mode, we need to account for pre-patch and post-patch space
-        // which will be added during RelocateAndCopy in the second pass. Where it crashed
-        // in Android Studio at PreText. May be a better way. Works for now.
         if (patch && patch->GetPatchMode() == Core::NCE::PatchMode::Split) {
             return load_base + patch->GetPreSectionSize() + image_size + patch->GetSectionSize();
-        } else if (patch && patch->GetPatchMode() == Core::NCE::PatchMode::PreText) {
-            return load_base + patch->GetSectionSize() + image_size;
         } else if (patch && patch->GetPatchMode() == Core::NCE::PatchMode::PostData) {
             return load_base + image_size + patch->GetSectionSize();
         }
@@ -824,6 +867,21 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
              GetInteger(codeset.RODataSegment().addr), codeset.RODataSegment().size,
              GetInteger(codeset.DataSegment().addr), codeset.DataSegment().size);
 #endif
+    // NXN1X_DUMP_MODULES=<directory>: each module's loaded image (base-relative, after the loader's patches) written to <directory>\<name>.bin, for
+    // disassembly of the game's own code (log only; nothing changes in the game)
+    if (const char* dump_dir = std::getenv("NXN1X_DUMP_MODULES"); dump_dir != nullptr && dump_dir[0] != 0) {
+        const std::string path = std::string{dump_dir} + "\\" + nso_file.GetName() + ".bin";
+        if (std::FILE* f = std::fopen(path.c_str(), "wb"); f != nullptr) {
+            const size_t written = std::fwrite(codeset.memory.data(), 1, codeset.memory.size(), f);
+            std::fclose(f);
+            LOG_INFO(Loader, "Module {} image dumped to {} ({:#x} of {:#x} bytes; text {:#x}+{:#x}, rodata {:#x}+{:#x}, data {:#x}+{:#x})", nso_file.GetName(), path,
+                     written, codeset.memory.size(), GetInteger(codeset.CodeSegment().addr), codeset.CodeSegment().size,
+                     GetInteger(codeset.RODataSegment().addr), codeset.RODataSegment().size, GetInteger(codeset.DataSegment().addr),
+                     codeset.DataSegment().size);
+        } else {
+            LOG_WARNING(Loader, "Module {}: could not write {}", nso_file.GetName(), path);
+        }
+    }
     // Load codeset for current process
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
     process.LoadModule(system.Kernel(), std::move(codeset), load_base);

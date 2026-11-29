@@ -44,7 +44,7 @@ set(NVN_HOST_C
     windows/gfx_vk_core.c windows/gfx_vk_exec.c windows/gfx_vk_present.c windows/gfx_vk_shader.c windows/gfx_vk_tex.c windows/gfx_vk_win_glue.c
     windows/nvn_memory_observe.c windows/nvn_memory_content.c windows/nvn_memory_transfer.c
     windows/compat/darwin_compat.c windows/compat/sha256.c windows/compat/sections.c windows/compat/dirent_win.c
-    nxn1x/nvnh_rt.c nxn1x/nvnh_posix.c)
+    nxn1x/nvnh_rt.c nxn1x/nvnh_policy.c nxn1x/nvnh_posix.c)
 list(TRANSFORM NVN_HOST_C PREPEND "${NVN_HOST_DM}/")
 
 add_library(nvn_host STATIC ${NVN_HOST_C} ${NVN_HOST_ASM} "${NVN_HOST_DM}/nxn1x/nvnh_memory_guard.cpp" "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h")

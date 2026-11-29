@@ -16,6 +16,7 @@
 #include <vulkan/vulkan.h>
 #include "dm.h"
 #include "nvnh_api.h"
+#include "nvnh_policy.h"
 
 // NVN image residency: a private, automatically deleted file, outside the guest's
 // pools. Streaming into it avoids an image-sized RAM copy on an integrated GPU.
@@ -36,89 +37,48 @@ FILE *nvnh_image_archive_file(uint64_t bytes) {
     return f;
 }
 
-// ---- s31: per-title defaults of the native profiles (host dm/games/<title>/game.tsv) where they differ from the build's (Bayonetta 3) ----
+// ---- s31: 2-channel policy & per-game mode forwarding (nvnh_policy.h / nvnh_policy.c) ----
 static _Atomic unsigned long long g_title;
+static _Atomic uint64_t g_title_session;
 static void c1_catch_install(void);   // c1 (end of this file)
-void nvnh_set_title(unsigned long long id) { atomic_store(&g_title, id); c1_catch_install(); }
-int nvnh_default_pass_times(void) {
-    const unsigned long long title = atomic_load(&g_title);
-    return title == 0x04003F40232DE000ull || title == 0x0400486024DEC000ull;
+void nvnh_set_title(unsigned long long id) {
+    atomic_store(&g_title, id);
+    atomic_fetch_add(&g_title_session, 1);
+    nvnh_policy_set_title((uint64_t)id);
+    c1_catch_install();
 }
-// dkpar (11-22): Donkey Kong Bananza records with a replay thread of its own and 4 parallel recording workers unless DM_VK_ASYNC / DM_VK_PARALLEL say otherwise
-// (runs 11-22 08:33: stable after uppool, ~85% of draws on workers, 20 -> 26-30 fps)
-int nvnh_default_async(void) { return atomic_load(&g_title) == 0x040074A01BF12000ull ? 1 : 0; }
-int nvnh_default_parallel(void) { return atomic_load(&g_title) == 0x040074A01BF12000ull ? 4 : 0; }
-int nvnh_oot_upscale_standin(void) { return atomic_load(&g_title) == 0x0400486024DEC000ull; }   // ootbilerp3: gfx_vk_exec.c oot_bilerp_rt, on for Ocarina of Time
-int nvnh_xcx_legacy_sectors(void) {
-    if (atomic_load(&g_title) != 0x0400453019AA8001ull) return 0;
-    const char *v = getenv("NXN1X_XCX_LEGACY_SECTORS");
-    return !(v && !strcmp(v, "0"));
+uint64_t nvnh_title_session(void) { return atomic_load(&g_title_session); }
+int nvnh_default_pass_times(void) { return nvnh_opt(NVNH_OPT_PASS_TIMES); }
+int nvnh_default_async(void) { return nvnh_opt(NVNH_OPT_ASYNC_REPLAY); }
+int nvnh_default_parallel(void) { return nvnh_opt(NVNH_OPT_PARALLEL_WORKERS); }
+int nvnh_oot_upscale_standin(void) { return nvnh_opt(NVNH_OPT_OOT_UPSCALE_STANDIN); }
+int nvnh_xcx_legacy_sectors(void) { return nvnh_opt(NVNH_OPT_XCX_LEGACY_SECTORS); }
+int dm_title_default_key(int key) {
+    switch (key) {
+    case 0: return nvnh_opt(NVNH_OPT_TEX_FLUSH_UPLOAD);
+    case 1: return nvnh_opt(NVNH_OPT_TEX_DIRTY_UPLOAD);
+    case 2: return nvnh_opt(NVNH_OPT_RENDER_COND);
+    case 3: return nvnh_opt(NVNH_OPT_S56_RT_WB);
+    case 4: return nvnh_opt(NVNH_OPT_Z4_LINEAR_WB);
+    case 5: return nvnh_opt(NVNH_OPT_BARRIER_POLICY);
+    case 6: return nvnh_opt(NVNH_OPT_CB_DRAW_CUT);
+    case 7: return nvnh_opt(NVNH_OPT_S56_IMG_WB);
+    default: return -1;
+    }
 }
-static int dm_title_default(int key) {   // -1 = none
-    static const struct { unsigned long long id; short v[8]; } T[] = {   // s70d: key 7 = DM_VK_S56_IMG (gfx_vk_core.c s70_max)
-      // s62: 7 keys (5 barrier policy, 6 DM_VK_CB_DRAWS: dm_title_default_key), shorts for 128
-        // Zelda TotK: render_cond (clears are skipped by conditional rendering: black 3D scene without it, runs 45/46b).
-        // tex_flush/dirty_upload stay off: with them the boot hung at 10 s (run 46, NCE DeliverPendingBreak livelock)
-        // s56: key 3 (DM_VK_S56) on: what it renders into its terrain tiles is written back into their storage (gfx_vk_core.c vk_s56_mirror)
-        // Feed the GPU at pass boundaries while the CPU records the rest of the fenced frame.
-        {0x0100F2C0115B6000ull, {-1, -1, 1, 1, -1, -1, 32, -1}},
-        // z4: Zelda BotW: key 4 (DM_VK_Z4) on: its LINEAR_RENDER_TARGET readback targets (192x192 / 256x256 R16 and others, run 78) are written back into their storage
-        // (characters sank slowly into flat terrain on the NVN path only). Block-linear s56 stays TotK-only (z2 reverted)
-        {0x01007EF00011E000ull, {-1, -1, -1, -1, 1, -1, -1, -1}},
-        // s62: Xenoblade Chronicles 3: the replay cuts before any pass every 128 draws (DM_VK_CB_DRAWS; gfx_vk_exec.c x_read): 10 parts a frame
-        // reach the GPU while the rest is recorded (run 91, Colony 9: 30-33 -> 38-40 fps; run 92 ~10 min without a freeze)
-        // s70d: s56 on (key 3) and its IMAGE / IMAGE|COMPRESSIBLE extension on (key 7): the save thumbnail (a 320x180 RGBA8 IMAGE|COMPRESSIBLE target the game
-        // reads from pool memory, no ReadTexels / copy calls; run 110) was black without them; run 113: right, at 26-138 MB of write-back per 10 s
-        {0x010074F013262000ull, {-1, -1, -1, 1, -1, -1, 128, 1}},
-        // NVN2: Mario Kart World: render_cond on, as its host profile (host_nx2 dm/games/0400C3F00006E000/game.tsv render_cond on: agl wraps its clears in
-        // render conditions). Hyrule Warriors uses cache-only barrier deferral (key 5).
-        {0x04003F40232DE000ull, {-1, -1, -1, -1, -1, 2, -1, -1}},
-        {0x0400C3F00006E000ull, {-1, -1, 1, -1, -1, -1, -1, -1}},
-        // Owl's conditional clear protects the prepass depth used by its EQUAL passes.
-        {0x0400486024DEC000ull, {1, 1, 1, -1, -1, -1, -1, -1}},
-        // NVN2: DK Bananza: agl wraps composite clears in SetRenderEnableConditional (nxnative DK README:12,34): drawn anyway, the composite was cleared before
-        // the upscaler read it and the 3D went black after a few seconds (NXN1X 11-16: the NDSR input went to exact 0; DM_GAME_RENDER_COND was 0)
-        {0x040074A01BF12000ull, {-1, -1, 1, -1, -1, -1, -1, -1}},
-    };
-    unsigned long long id = atomic_load(&g_title);
-    for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++)
-        if (T[i].id == id) return T[i].v[key];
-    return -1;
-}
-int dm_title_default_key(int key) { return key >= 0 && key < 8 ? dm_title_default(key) : -1; }   // s70d: key 7   // s62 (gfx_vk_exec.c x_read: keys 5, 6; -1 = none)
-// ---- s26: profile switches at run time (dm.h) ----
-// s56: key 3 = DM_VK_S56 (GPU -> guest write-back of render targets, gfx_vk_core.c vk_s56_mirror): built 0, only a title's default or the environment turns it on
-// z4: key 4 = DM_VK_Z4 (GPU -> guest write-back of LINEAR / LINEAR_RENDER_TARGET render targets, gfx_vk_core.c z4_mirror)
-static _Atomic int g_pkey[5] = {-1, -1, -1, -1, -1};
 int dm_profile_key(int key) {
-    if (key < 0 || key > 4) return 0;
-    int v = atomic_load_explicit(&g_pkey[key], memory_order_relaxed);
-    if (v >= 0) return v;
-    static const char *const name[5] = {"DM_GAME_TEX_FLUSH_UPLOAD", "DM_GAME_TEX_DIRTY_UPLOAD", "DM_GAME_RENDER_COND", "DM_VK_S56", "DM_VK_Z4"};
-    static const int built[5] = {DM_GAME_BUILT_TEX_FLUSH_UPLOAD, DM_GAME_BUILT_TEX_DIRTY_UPLOAD, DM_GAME_BUILT_RENDER_COND, 0, 1};
-    const char *e = getenv(name[key]);
-    const int tdef = dm_title_default(key);   // s31
-    v = e && *e ? atoi(e) != 0 : tdef >= 0 ? tdef : built[key];
-    if (key == 1 && v && !dm_profile_key(0)) v = 0;   // tex_dirty_upload needs tex_flush_upload
-    int was = -1;
-    if (atomic_compare_exchange_strong(&g_pkey[key], &was, v))
-        LOG("s26: profile switch %s = %d (%s; the build's profile has %d)", name[key], v, e && *e ? "from the environment" : tdef >= 0 ? "the title's default" : "the build's", built[key]);
-    return atomic_load(&g_pkey[key]);
+    switch (key) {
+    case 0: return nvnh_opt(NVNH_OPT_TEX_FLUSH_UPLOAD);
+    case 1: return nvnh_opt(NVNH_OPT_TEX_DIRTY_UPLOAD);
+    case 2: return nvnh_opt(NVNH_OPT_RENDER_COND);
+    case 3: return nvnh_opt(NVNH_OPT_S56_RT_WB);
+    case 4: return nvnh_opt(NVNH_OPT_Z4_LINEAR_WB);
+    default: return 0;
+    }
 }
-
-// NVN2: the profile's app_pool for the running title (dm.h DM_GAME_APP_POOL; hle_nvn.c: a virtual pool larger than it gets an address range of its own).
-// The one nvn_host build carries Bayonetta 3's 0xcd500000; these Switch 2 titles' host profiles have the Switch 2's 9 GB (host_nx2 dm/games/<id>/game.tsv app_pool)
 unsigned long long dm_profile_app_pool(void) {
-    static const struct { unsigned long long id, pool; } T[] = {
-        {0x04003F40232DE000ull, {-1, -1, -1, -1, -1, 2, -1, -1}},
-        {0x0400486024DEC000ull, 0x240000000ull},   // Ocarina of Time
-        {0x0400C3F00006E000ull, 0x240000000ull},   // Mario Kart World
-        {0x04003F40232DE000ull, 0x240000000ull},   // Hyrule Warriors: Age of Imprisonment
-    };
-    const unsigned long long id = atomic_load(&g_title);
-    for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++)
-        if (T[i].id == id) return T[i].pool;
-    return dm_game_built_app_pool();
+    const int mb = nvnh_opt(NVNH_OPT_APP_POOL_MB);
+    return mb > 0 ? ((unsigned long long)mb << 20) : dm_game_built_app_pool();
 }
 
 // ---- clocks (dm/host/hle_os.c) ----
@@ -138,7 +98,13 @@ static _Atomic(nvnh_fault_fn) g_fault;
 static _Atomic(nvnh_prep_fn) g_prep;
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc)) { atomic_store(&g_fault, fn); }
 void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len)) { atomic_store(&g_prep, fn); }
-void dm_guest_write_prepare(void *addr, size_t len) { nvnh_prep_fn f = atomic_load(&g_prep); if (f) f(addr, len); }
+void dm_guest_write_prepare(void *addr, size_t len) {
+    nvnh_prep_fn f = atomic_load(&g_prep);
+    if (f) {
+        nvnh_acquire_guest_store((uintptr_t)addr, len);
+        f(addr, len);
+    }
+}
 nvnh_fault_fn nvnh_fault_hook(void) { return atomic_load(&g_fault); }
 nvnh_prep_fn nvnh_write_prep_hook(void) { return atomic_load(&g_prep); }
 void dm_backtrace(uint64_t fp) { (void)fp; }   // the emulator has its own crash report
@@ -284,6 +250,16 @@ int nvnh_range_readable(const void *mem, uint64_t size) {   // NVN2 s24 guard (n
     }
     return 1;
 }
+int nvnh_range_writable(const void *mem, uint64_t size) {
+    // The meter uses this only for its aligned, single-page backing alias.
+    MEMORY_BASIC_INFORMATION mi;
+    if (!size || !VirtualQuery(mem, &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        (mi.Protect & PAGE_GUARD)) return 0;
+    const uintptr_t offset = (uintptr_t)mem - (uintptr_t)mi.BaseAddress;
+    if (offset >= mi.RegionSize || size > mi.RegionSize - offset) return 0;
+    const DWORD prot = mi.Protect & 0xffu;
+    return prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE;
+}
 // s23 (nvnh_api.h, nvnh_vk.h): the backing alias NXN1X registers (NvnLayer::SetGuestMemory)
 static _Atomic(nvnh_alias_fn) g_alias;
 void nvnh_set_import_alias(nvnh_alias_fn fn) { atomic_store(&g_alias, fn); }
@@ -359,6 +335,7 @@ static int c1_sym(uint64_t a, char *s, size_t n) {   // " (function+0xoff)" for 
     if (!sfa(GetCurrentProcess(), (DWORD64)a, &off, &u.si)) { if (n) s[0] = 0; return 0; }
     return snprintf(s, n, " (%s+%#llx)", u.si.Name, (unsigned long long)off);
 }
+int nvnh_crash_sym(uint64_t a, char *s, size_t n) { return c1_sym(a, s, n); }   // abortrep: the abort report (arm_nce_windows.cpp AbortReport) names its NXN1X.exe frames too
 typedef BOOL (WINAPI *c1_mdw_t)(HANDLE, DWORD, HANDLE, int, void *, void *, void *);
 // c1c: the report, for the filter (name "nxn1x_crash", with a dump) and the vectored handler (name "nxn1x_av", dump while dump_n > 0); one at a time
 static volatile LONG c1_busy;

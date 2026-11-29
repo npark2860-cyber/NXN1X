@@ -92,21 +92,20 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     const GPUVAddr base_addr{maxwell3d->regs.program_region.Address()};
     const bool native = maxwell3d->GetNativeMacroEngine().native_turing;
     const bool mesh{native && maxwell3d->regs.IsMeshEnabled()};
+    // A rejected stage must not leave hashes from the previous draw in the remaining slots.
+    unique_hashes.fill(0);
     for (size_t index = 0; index < Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram; ++index) {
         if (!maxwell3d->regs.IsShaderConfigEnabled(index)) {
-            unique_hashes[index] = 0;
             continue;
         }
         const auto& shader_config{maxwell3d->regs.pipelines[index]};
         const auto program{static_cast<Tegra::Engines::Maxwell3D::Regs::ShaderType>(index)};
         if (program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Pixel &&
             !maxwell3d->regs.rasterize_enable) {
-            unique_hashes[index] = 0;
             continue;
         }
         if (mesh && program == Tegra::Engines::Maxwell3D::Regs::ShaderType::Geometry) {
             // A header without code: the mesh program's environment reads its output map.
-            unique_hashes[index] = 0;
             continue;
         }
         const GPUVAddr shader_addr{native

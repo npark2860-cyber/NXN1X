@@ -78,8 +78,6 @@ static OS DetectOS() {
     return OS::Windows;
 #elif defined(__FIREOS__)
     return OS::FireOS;
-#elif defined(__ANDROID__)
-    return OS::Android;
 #elif defined(__OHOS__)
     return OS::HarmonyOS;
 #elif defined(__HAIKU__)
@@ -104,8 +102,6 @@ static OS DetectOS() {
     return OS::FreeBSD;
 #elif defined(__sun) && defined(__SVR4)
     return OS::Solaris;
-#elif defined(__linux__)
-    return OS::Linux;
 #else
     return OS::Unknown;
 #endif

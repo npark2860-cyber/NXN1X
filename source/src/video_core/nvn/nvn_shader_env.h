@@ -90,6 +90,8 @@ public:
     }
 
     u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
+    bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
+    bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) override;
     Shader::TextureType ReadTextureType(u32 handle) override;
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32 handle) override;
     bool IsTexturePixelFormatInteger(u32 handle) override;
@@ -101,6 +103,12 @@ public:
     }
     [[nodiscard]] bool EarlyFragmentTests() const noexcept {
         return early_fragment;
+    }
+    [[nodiscard]] u32 NvnComputeStorageBufferBase() const override {
+        return nvn2_cs_ssbo_base;
+    }
+    [[nodiscard]] u32 NvnComputeStorageBufferCount() const override {
+        return nvn2_cs_ssbo_count;
     }
 
     // VkFormat -> PixelFormat, set once by the bridge from the device (maxwell_to_vk SurfaceFormat).
@@ -116,6 +124,8 @@ private:
     const nvn_eden_query* query{};
     std::vector<u8> c1;
     int nvn_stage{};
+    u32 nvn2_cs_ssbo_base{0x310u};
+    u32 nvn2_cs_ssbo_count{16u};
     bool nvn2_draw_parameters{};
     bool early_fragment{};
 };

@@ -22,6 +22,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "core/arm/nce/diagnostics.h"
 
 namespace Core::NCE::X18HostFpcr {
 
@@ -72,11 +73,6 @@ enum class Mode : u32 {
 #endif
 }
 
-// Log the first four events, then every power of two.
-[[nodiscard]] inline bool Sample(u64 count) {
-    return count <= 4 || (count & (count - 1)) == 0;
-}
-
 constexpr u32 UnsetFpcr = 0xFFFFFFFFU;
 
 struct Counters {
@@ -106,7 +102,7 @@ inline void NoteEntry(u32 guest_fpcr, u32 host_fpcr, u32 live_fpcr) {
     const u64 guest_ne = bump(c.guest_ne_host, guest_fpcr != host_fpcr);
     const u64 live_ne = bump(c.live_ne_host, live_fpcr != host_fpcr);
     const u64 changed = bump(c.host_changed, host_fpcr != first);
-    if (Sample(call) || guest_ne == 1 || live_ne == 1 || changed == 1) {
+    if (Diagnostics::ShouldLogSample(call) || guest_ne == 1 || live_ne == 1 || changed == 1) {
         LOG_WARNING(Core_ARM,
                     "NCE_X18_HOST_FPCR calls={} guest_ne_host={} live_ne_host={} host_changed={} "
                     "halts={} guest=0x{:x} host=0x{:x} live=0x{:x} first_host=0x{:x}",
@@ -124,7 +120,7 @@ inline void NoteResult(u64 result, u32 host_fpcr, u32 live_fpcr) {
         return;
     }
     const u64 halt = Get().halts.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (Sample(halt)) {
+    if (Diagnostics::ShouldLogSample(halt)) {
         LOG_WARNING(Core_ARM,
                     "NCE_X18_HOST_FPCR halts={} result=0x{:x} host=0x{:x} live=0x{:x}", halt,
                     result, host_fpcr, live_fpcr);

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.0
+# NXN1X 2.5
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -8,7 +8,7 @@ Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X
 
 ## 무엇인가
 
-- **뼈대: SnapRYU 2.0.** NXN1X 2.0은 SnapRYU 2.0을 뼈대로 만들었습니다. SnapRYU 2.0은 이름만 남았고 Ryujinx 기반이 아닙니다. 다만 대상 기기가 다르고(SnapRYU: Snapdragon X Elite / Adreno, NXN1X: NVIDIA N1X), NCE 실행 경로(명령 처리, x18/FPCR, 패처)는 NXN1X가 따로 고친 별개 구현입니다.
+- **뼈대: SnapRYU 2.0.** NXN1X 2.5는 SnapRYU 2.0을 뼈대로 만들었습니다. SnapRYU 2.0은 이름만 남았고 Ryujinx 기반이 아닙니다. 다만 대상 기기가 다르고(SnapRYU: Snapdragon X Elite / Adreno, NXN1X: NVIDIA N1X), NCE 실행 경로(명령 처리, x18/FPCR, 패처)는 NXN1X가 따로 고친 별개 구현입니다.
 - **에뮬레이터 코어: Eden**(yuzu 계열). 게임 로더, HLE 서비스, 셰이더 변환기, Vulkan 렌더러가 여기서 왔습니다.
 - **NVN 호스트 레이어: nxnative 계열**(`host/`). 게임의 NVN/NVN2 그래픽 호출을 받아 Windows Vulkan으로 재생합니다.
 
@@ -54,8 +54,12 @@ ninja -C build/release
 
 ## 문서
 
+- [Windows 실험 스위치 표](docs/EXPERIMENT_SWITCHES_WINDOWS.md)
+- [Windows 코드 정리 내역과 검증 결과](docs/PLATFORM_CLEANUP_2026-11-27.md)
 - [NXN1X 2.0 기술 문서 (한국어)](docs/NXN1X_2.0_TECHNICAL.md) / [English](docs/NXN1X_2.0_TECHNICAL_EN.md)
 - [2.0 변경 사항 (2026-11-22)](docs/RELEASE_2026-11-22.md)
+- [2.1 변경 사항 (2026-11-24)](docs/RELEASE_2026-11-24.md): 오카리나 흰 번쩍임(ubosnap), 조명·그림자 떨림(expage), 오프닝·플레이 버벅임(eventfd)
+- [2.5 변경 사항 (2026-11-29)](docs/RELEASE_2026-11-29.md): 오카리나 조명, 2X 30→60 DLSS-G 보간(제노블레이드 3, 젤다 왕국의 눈물, 베요네타 3), 제노블레이드 3 2X 벽, 마리오 파티 잼버리 무비, F10 보간
 - 설계 문서: [`design/`](design/)
 
 ## 라이선스
@@ -66,13 +70,13 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.0 (English)
+# NXN1X 2.5 (English)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
 ## What it is
 
-- **Skeleton: SnapRYU 2.0.** NXN1X 2.0 is built on the SnapRYU 2.0 skeleton. SnapRYU 2.0 keeps only the name and is not Ryujinx-based. The target device differs (SnapRYU: Snapdragon X Elite / Adreno; NXN1X: NVIDIA N1X), and the NCE execution path (instruction handling, x18/FPCR, patcher) is NXN1X's own separate implementation.
+- **Skeleton: SnapRYU 2.0.** NXN1X 2.5 is built on the SnapRYU 2.0 skeleton. SnapRYU 2.0 keeps only the name and is not Ryujinx-based. The target device differs (SnapRYU: Snapdragon X Elite / Adreno; NXN1X: NVIDIA N1X), and the NCE execution path (instruction handling, x18/FPCR, patcher) is NXN1X's own separate implementation.
 - **Emulator core: Eden** (yuzu lineage): loaders, HLE services, shader recompiler, Vulkan renderer.
 - **NVN host layer: derived from nxnative** (`host/`): takes the game's NVN/NVN2 graphics calls and replays them on Windows Vulkan.
 
@@ -118,8 +122,12 @@ Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (lo
 
 ## Documents
 
+- [Windows experiment switches (Korean)](docs/EXPERIMENT_SWITCHES_WINDOWS.md)
+- [Windows cleanup and verification (Korean)](docs/PLATFORM_CLEANUP_2026-11-27.md)
 - [NXN1X 2.0 technical document (English)](docs/NXN1X_2.0_TECHNICAL_EN.md) / [한국어](docs/NXN1X_2.0_TECHNICAL.md)
 - [2.0 changes (2026-11-22)](docs/RELEASE_2026-11-22.md)
+- [2.1 changes (2026-11-24)](docs/RELEASE_2026-11-24.md): Ocarina white flash (ubosnap), lighting and shadow trembling (expage), opening and play stutter (eventfd)
+- [2.5 changes (2026-11-29)](docs/RELEASE_2026-11-29.md): Ocarina lighting, 2X 30-to-60 DLSS-G frame generation (Xenoblade 3, Tears of the Kingdom, Bayonetta 3), Xenoblade 3 2X walls, Mario Party Jamboree movie, F10 frame generation
 - Design documents: [`design/`](design/)
 
 ## License

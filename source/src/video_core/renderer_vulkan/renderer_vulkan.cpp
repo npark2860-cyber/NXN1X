@@ -19,6 +19,7 @@
 
 #include <fmt/ranges.h>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
@@ -239,8 +240,9 @@ try
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
-    // Create surface
-    , surface(CreateSurface(instance, render_window.GetWindowInfo()))
+    // Create surface (and start watching display HDR state before swapchain creation)
+    , surface((Common::DisplayHdrMonitor::Instance().Watch(render_window.GetWindowInfo().render_surface),
+               CreateSurface(instance, render_window.GetWindowInfo())))
     , device(CreateDevice(instance, dld, *surface))
     , memory_allocator(device)
     , state_tracker()
@@ -445,6 +447,28 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
 #endif
 
     scheduler.RequestOutsideRenderPassOperationContext();
+    // PQ the game encoded itself passes through: the NVN host layer's RGB10A2 image, or in the
+    // emulated path a native image the game presents as RGB10A2 in BT.2020 PQ (told HDR)
+    const bool emulated_pq = framebuffers.size() == 1 && framebuffers.front().nvn_image == 0 &&
+                             framebuffers.front().pixel_format ==
+                                 Service::android::PixelFormat::Rgba1010102 &&
+                             framebuffers.front().color_space == Tegra::ColorSpace::RGB2020_PQ;
+    const bool nvn_pq = framebuffers.size() == 1 && framebuffers.front().nvn_image != 0 &&
+                        (framebuffers.front().nvn_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                         framebuffers.front().nvn_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+    frame->is_native_hdr_pq =
+        swapchain.IsHdr() && Settings::CurrentProgramIsSwitch2() && (nvn_pq || emulated_pq);
+    if (swapchain.IsHdr()) {
+        static int last_hdr_route = -1;
+        const int route = frame->is_native_hdr_pq ? 1 : 0;
+        if (route != last_hdr_route) {
+            last_hdr_route = route;
+            LOG_INFO(Render_Vulkan, "HDR10 routing active: {} (Switch2={}, nvn_format={})",
+                     route ? "Native HDR10 PQ passthrough" : "RTX HDR SDR-to-HDR10 expansion",
+                     Settings::CurrentProgramIsSwitch2(),
+                     framebuffers.empty() ? 0u : framebuffers.front().nvn_format);
+        }
+    }
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                output_layout, swapchain.GetImageCount(),
                                swapchain.GetImageViewFormat());
@@ -563,6 +587,7 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
 }
 
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+extern "C" int dm_sdk_ounce(void);
 s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::FramebufferLayout& layout) {
     using Clock = std::chrono::steady_clock;
     const auto now = Clock::now();
@@ -593,14 +618,47 @@ s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::Framebuf
     }
     if (ticket == optical_cadence.ticket) return 0;
     optical_cadence.Observe(ticket, now);
-    const unsigned target = NvnStreamline::OpticalTarget(original->nvn_fg_ticket);
+    unsigned target = NvnStreamline::OpticalTarget(original->nvn_fg_ticket);
     const s64 start = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    // fg2x (NPARK 11-29: "it does not work too often"; Longshot gpu/vk/vk_framegen.cpp as the model): when the originals run at a whole fraction of the
+    // target (30 for 60, 60 for 120), every original gets the same number of in-between frames, spaced evenly over the originals' own interval, about
+    // one original behind the game. Before, the frames only filled the target's slots the originals left (60 - 50 fps: 10 a second, at uneven times), and a
+    // Switch 1 game had to run near 60 for a 120 target. Originals more than 100 ms apart (loading) get none. Between whole fractions (45 for 60) the fill
+    // below stays. Only with NXN1X_FG_FIXED=1
+    // Off unless NXN1X_FG_FIXED=1: optical interpolation is a fallback only, and an XC3 boot hung once it ran 2 frames per original at a 120 target
+    static const bool fixed_on = [] { const char* e = std::getenv("NXN1X_FG_FIXED"); return e && *e == '1'; }();
+    constexpr s64 fixed_gap_ns = 100000000;
+    const s64 fixed_elapsed = start - fixed_prev_ns;
+    const bool fixed_next = fixed_prev_ticket && ticket == fixed_prev_ticket + 1 && fixed_elapsed > 0 && fixed_elapsed <= fixed_gap_ns;
+    fixed_interval_ns = fixed_next ? (fixed_interval_ns ? (fixed_interval_ns * 3 + fixed_elapsed) / 4 : fixed_elapsed) : 0;
+    fixed_prev_ns = start;
+    fixed_prev_ticket = ticket;
+    unsigned fixed_mult = 0;
+    if (fixed_on && target && fixed_interval_ns) {
+        // the whole multiple of the originals' rate that the target allows (1 % slack for 29.97 / 59.94), at most 4
+        const double ratio = double(target) * double(fixed_interval_ns) / 1e9;
+        fixed_mult = unsigned(std::clamp(std::floor(ratio * 1.01), 1.0, 4.0));
+        if (fixed_mult < 2) fixed_mult = 0;
+    }
+    if (!dm_sdk_ounce() && !fixed_mult) {
+        // Switch 1, fill mode: only 60 -> 120 (a fill below 120 interleaved originals and made frames unevenly)
+        if (target < 120 || optical_cadence.fps < 50.0) {
+            target = 0;
+        }
+    }
+    if (fixed_mult != fixed_mult_last) {
+        LOG_INFO(Render_Vulkan, "fg2x: {} (target {} fps, originals every {:.1f} ms; NXN1X_FG_FIXED=1 on)",
+                 fixed_mult ? fmt::format("{} frames per original, evenly spaced", fixed_mult) : std::string("fill up to the target"),
+                 target, fixed_interval_ns / 1e6);
+        fixed_mult_last = fixed_mult;
+    }
     if (optical_budget.target != target || ticket != optical_budget.ticket + 1 ||
         start - optical_budget.previous_ns > 250000000) {
         flow_due_ns = 0;
         flow_last_ticket = 0;
     }
-    const unsigned requested = optical_budget.Advance(ticket, start, target);
+    const unsigned fill_requested = optical_budget.Advance(ticket, start, target);
+    const unsigned requested = fixed_mult ? fixed_mult - 1 : fill_requested;
     if (!target) { od_target++;
         flow_last_ticket = 0;
         return 0;
@@ -630,7 +688,8 @@ s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::Framebuf
                           consecutive && requested);
     if (!consecutive) return 0;
 
-    const s64 spacing = 1000000000LL / target;
+    // fill: the target's slot; fg2x: the originals' own interval split evenly
+    const s64 spacing = fixed_mult ? fixed_interval_ns / fixed_mult : 1000000000LL / target;
     // Anchor successive groups to presentation time. Bound the lead so a run of
     // fast originals cannot accumulate latency or throttle native rendering.
     const s64 first_due = std::clamp(flow_due_ns + spacing, start, start + spacing);
@@ -643,6 +702,7 @@ s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::Framebuf
             flow_misses[static_cast<unsigned>(why)] += requested - submitted;
             break;
         }
+        extra->is_native_hdr_pq = original->is_native_hdr_pq;
         optical_flow->Generate(device, scheduler, *extra->image, *extra->storage_view,
                                float(i) / float(requested + 1), 1.f);
         scheduler.Flush(*extra->render_ready);
@@ -650,7 +710,7 @@ s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::Framebuf
         scheduler.DispatchWork();
         ++submitted;
     }
-    optical_budget.RetryOne(requested - submitted);
+    if (!fixed_mult) optical_budget.RetryOne(requested - submitted);
     flow_submitted += submitted;
     if (submitted) original->nvn_fg_ticket = 0;
     if (now - flow_report >= std::chrono::seconds(2)) {
@@ -661,7 +721,7 @@ s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::Framebuf
         flow_requested = flow_submitted = 0;
         flow_misses = {};
     }
-    if (!requested && optical_cadence.fps > target * 1.01) {
+    if (!fixed_mult && !requested && optical_cadence.fps > target * 1.01) {
         flow_due_ns = start;
         return 0;
     }

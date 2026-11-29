@@ -157,6 +157,22 @@ void NvnEnvironment::InitNvn2(const NvnShaderSource& source, std::shared_ptr<con
     viewport_transform_state = 1;
     stage = StageFromNvn(nvn_stage);
     if (stage == Shader::Stage::Compute) {
+        // csbase (NPARK 11-27: OoT's market overexposed after nxn1x_gem's translator came in; landwait's meter reads with no writer known went 33% -> 67%, meterzero's
+        // game writes found 89% -> 0%): nxn1x_gem read a compute shader's storage buffer table from the program's control words instead of c0+0x310 x 16, and OoT's
+        // exposure dispatches then bound other buffers. Off: the fixed table, as before gem; DM_VK_CS_SSBO_CTRL=1 takes gem's reading
+        static const bool cs_ssbo_ctrl = [] {
+            const char* const e = std::getenv("DM_VK_CS_SSBO_CTRL");
+            return e && e[0] == '1';
+        }();
+        if (cs_ssbo_ctrl && source.control_size >= Control2::READ_SIZE) {
+            const u32 push = ((u32{source.control[Control2::PUSH_WORDS]} * 4u) + 15u) & ~15u;
+            const u32 ubo = source.control[Control2::C0_UBOS];
+            const u32 ssbo = source.control[Control2::C0_SSBOS];
+            if (ssbo != 0) {
+                nvn2_cs_ssbo_base = 0x10u + push + 16u * ubo;
+                nvn2_cs_ssbo_count = ssbo;
+            }
+        }
         workgroup_size = {source.ControlWord(Control2::WORKGROUP), source.ControlWord(Control2::WORKGROUP + 4),
                           source.ControlWord(Control2::WORKGROUP + 8)};
         // the host's rounding (shader_split.py:2964: (sh + 15) // 16 * 16); the field is not yet seen nonzero there
@@ -192,9 +208,10 @@ void NvnEnvironment::InitNvn2(const NvnShaderSource& source, std::shared_ptr<con
         const u32 threads = configuration & 0xffff;
         const u32 lines = ((configuration >> 16) + 127) / 128;
         const u32 limits = source.ControlWord(0x60);
+        const u32 most = (std::min)((std::max)(limits & 0x1ffu, (limits >> 16) & 0x3ffu), 0x100u);
         const u32 vertices_per_primitive = source.control[0x5f];
         const u32 topology = vertices_per_primitive == 3 ? 4 : vertices_per_primitive == 2 ? 1 : 0;
-        mesh_registers = {topology | ((limits & 0x1ff) << 4) | (((limits >> 16) & 0x3ff) << 13),
+        mesh_registers = {topology | (most << 4) | (most << 13),
                           threads << 20, threads | (lines << 12) | (lines << 22)};
         const size_t offset = source.ControlWord(0x64);
         if ((source.ControlWord(0x68) & 0x80) && offset <= host_program.size() &&
@@ -288,6 +305,51 @@ u32 NvnEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     }
     cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
     return value;
+}
+
+bool NvnEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
+    if (!IsNativeProgram()) {
+        return true;
+    }
+    const u64 key = MakeCbufKey(index, offset);
+    if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
+        return it->second != 0;
+    }
+    bool mapped = true;
+    if (query && query->is_gpu_ptr) {
+        const u64 address = u64{ReadCbufValue(index, offset)} |
+                            (u64{ReadCbufValue(index, offset + 4)} << 32);
+        mapped = address != 0 && (address & 3) == 0 &&
+                 query->is_gpu_ptr(query->user, address) != 0;
+    }
+    storage_pointer_types.emplace(key, static_cast<u8>(mapped));
+    return mapped;
+}
+
+bool NvnEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) {
+    if (!IsNativeProgram()) {
+        return true;
+    }
+    const u64 key = (u64{1} << 63) | (static_cast<u64>(indirect & 0x3fffff) << 40) |
+                    MakeCbufKey(index, offset);
+    if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
+        return it->second != 0;
+    }
+    bool mapped = true;
+    if (query && query->is_gpu_ptr && query->read_gpu_u64) {
+        mapped = false;
+        if (IsCbufStorageBufferPointer(index, offset)) {
+            const u64 holder = u64{ReadCbufValue(index, offset)} |
+                               (u64{ReadCbufValue(index, offset + 4)} << 32);
+            const u64 address = holder != 0 && holder <= UINT64_MAX - indirect
+                                    ? query->read_gpu_u64(query->user, holder + indirect)
+                                    : 0;
+            mapped = address != 0 && (address & 3) == 0 &&
+                     query->is_gpu_ptr(query->user, address) != 0;
+        }
+    }
+    storage_pointer_types.emplace(key, static_cast<u8>(mapped));
+    return mapped;
 }
 
 bool NvnEnvironment::QueryTexture(u32 handle, int& target, int& vk_format) const {

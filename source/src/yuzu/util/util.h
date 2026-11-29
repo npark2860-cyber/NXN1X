@@ -13,6 +13,9 @@
 /// Returns a QFont object appropriate to use as a monospace font for debugging widgets, etc.
 [[nodiscard]] QFont GetMonospaceFont();
 
+/// Registers the bundled Pretendard Std weights once and returns their font family.
+[[nodiscard]] QString GetPretendardFamily();
+
 /**
  * Prompt the user for a profile ID. If there is only one valid profile, returns that profile.
  * @return The selected profile, or an std::nullopt if none were selected

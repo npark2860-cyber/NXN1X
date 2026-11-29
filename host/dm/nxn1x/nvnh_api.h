@@ -12,6 +12,9 @@ extern "C" {
 // ---- entry (NVN_HOST_BRIDGE.md §4.1) ----
 // Number of NVN functions in the host's name table (nvn_names, dm/gfx/nvn/names.txt order)
 unsigned nvnh_nfunc(void);
+// Normal guest-memory writers only. Order a CPU store against already submitted
+// GPU writes to the same guest address. Never call from a fault or writeback hook.
+uint64_t nvnh_acquire_guest_store(uint64_t address, uint64_t size);
 int nvnh_xcx_legacy_sectors(void);
 const char *nvnh_name(unsigned i);
 // &nvn_slot[i]: what the gate puts in x16 before calling (*(void **)(slot + 8)), as the host's own thunks do (nvn_thunks.S); the unimplemented and big-stack entries read x16
@@ -91,8 +94,6 @@ void nvnh_present_done(uint64_t n);
 
 // z1: the SDK major version read from the game's sdk module at load (nvn_gate.cpp; 0 = unknown). The NVN API version follows it (hle_nvn.c nvn_api)
 void nvnh_set_sdk_major(int major);
-// s69: Eden's use_asynchronous_shaders (per game) for the NVN path: 1 = a draw whose Eden pipeline is still being built is skipped (gfx_vk_eden.inc eden_async)
-void nvnh_set_eden_async(int on);
 // NVN2: the sdk module's build spec (1 = "spec: Ounce") and the constants of the cases of NVN2's own nvnDeviceGetInteger, read at load for Switch 2
 // programs (nvn_gate.cpp ReadNvn2; known[i] = 0 where item i's case is not a constant). hle_nvn.c dm_sdk_ounce / dm_sdk_nvn2_item answer from them
 void nvnh_set_nvn2(int ounce, const int *values, const unsigned char *known, unsigned count);
@@ -101,6 +102,7 @@ void nvnh_set_nvn2(int ounce, const int *values, const unsigned char *known, uns
 // (nvn_output.cpp SetNx2NativeImages); NULL clears it
 typedef int (*nvnh_native_image_fn)(uint32_t handle, uint8_t **mem, uint64_t *size, uint32_t *w, uint32_t *h, uint32_t *stride, int *gob_h);
 void nvnh_set_native_image(nvnh_native_image_fn fn);
+nvnh_native_image_fn nvnh_get_native_image(void);
 
 #ifdef __cplusplus
 }

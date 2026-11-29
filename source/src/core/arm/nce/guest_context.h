@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 
 #include "common/common_funcs.h"
@@ -19,10 +20,8 @@ struct HostContext {
     alignas(16) std::array<u64, 12> host_saved_regs{};
     alignas(16) std::array<u128, 8> host_saved_vregs{};
     u64 host_sp{};
-    void* host_tpidr_el0{};
-#if defined(_WIN32)
+    u64 reserved{}; // Keep host_fpcr at the offset used by windows_nce_entry.asm.
     u32 host_fpcr{};
-#endif
 };
 
 struct GuestContext {
@@ -41,7 +40,6 @@ struct GuestContext {
     u32 svc{};
     System* system{};
     ArmNce* parent{};
-#if defined(_WIN32)
     // Windows NCE transition metadata. These are prepared while host SP is active and consumed
     // only by leaf host<->guest stack handoff code; guest architectural state does not own them.
     u64 windows_guest_stack_base{};
@@ -49,24 +47,19 @@ struct GuestContext {
     u64 windows_host_stack_base{};
     u64 windows_host_stack_limit{};
     void* windows_native_execution_parameters{};
-#endif
 };
 
 // Verify assembly offsets.
 static_assert(offsetof(GuestContext, sp) == GuestContextSp);
 static_assert(offsetof(GuestContext, host_ctx) == GuestContextHostContext);
-static_assert(offsetof(HostContext, host_sp) == HostContextSpTpidrEl0);
-static_assert(offsetof(HostContext, host_tpidr_el0) - 8 == HostContextSpTpidrEl0);
-static_assert(offsetof(HostContext, host_tpidr_el0) == HostContextTpidrEl0);
+static_assert(offsetof(HostContext, host_sp) == HostContextSp);
 static_assert(offsetof(HostContext, host_saved_regs) == HostContextRegs);
 static_assert(offsetof(HostContext, host_saved_vregs) == HostContextVregs);
-#if defined(_WIN32)
 static_assert(offsetof(HostContext, host_fpcr) == HostContextFpcr);
 static_assert(offsetof(GuestContext, windows_guest_stack_base) == 0x450);
 static_assert(offsetof(GuestContext, windows_guest_stack_limit) == 0x458);
 static_assert(offsetof(GuestContext, windows_host_stack_base) == 0x460);
 static_assert(offsetof(GuestContext, windows_host_stack_limit) == 0x468);
 static_assert(offsetof(GuestContext, windows_native_execution_parameters) == 0x470);
-#endif
 
 } // namespace Core

@@ -21,6 +21,9 @@ typedef struct nvn_eden_query {
     // the texture registered under the handle's texture ID (handle & 0xfffff): its NVN target
     // (NVNtextureTarget) and the VkFormat the replay views it in. Returns 0 if none is registered.
     int (*texture)(void* user, uint32_t handle, int* nvn_target, int* vk_format);
+    // NVN2: whether `addr` lies in a registered GPU memory pool, and reading an 8-byte pointer from pool memory.
+    int (*is_gpu_ptr)(void* user, uint64_t addr);
+    uint64_t (*read_gpu_u64)(void* user, uint64_t addr);
 } nvn_eden_query;
 
 // The fixed-function state of one NVN draw, as the NVN driver would program it, in NVN values
@@ -169,6 +172,10 @@ typedef struct nvn_eden_pipeline_info {
     // vtxpull: 1 = the vertex stage reads its inputs through the fetch table: no vertex buffers; the table's address goes in with
     // nvn_eden_cmd_vertex_table before each draw (per stream {u64 address, u32 stride, u32 size}, 16 bytes, stream s at 16 s)
     int vertex_pull;
+    int vertex_buffer_sizes;         // device accepts explicit vertex ranges, even with static stride
+    // quickpipe: 1 = pipeline is the quick one (made with the optimizer off, wait 2); nvn_eden_pipeline_full gives the full one once built
+    int quick;
+    int viewport_indexed;
 } nvn_eden_pipeline_info;
 
 enum {   // nvn_eden_pipeline_info.dyn (vk_graphics_pipeline.cpp MakePipeline's dynamic states)
@@ -193,7 +200,13 @@ int nvn_eden_dump_ir(nvn_eden_shader* shader, const nvn_eden_query* query, uint6
 // NVN2 memory report (host gfx_vk_core.c): graphics and compute pipelines the bridge has recorded so far (they are kept for the run)
 void nvn_eden_pipeline_counts(uint64_t out[2]);
 // fills info; returns 0 for a NULL pipeline
+// wait 2 (quickpipe, graphics): a pipeline not built yet is made now with the optimizer off (info->quick) instead of waited for;
+// when none can be made it waits as wait 1
 int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, int wait);
+// quickpipe: the full VkPipeline of a graphics pipeline once it is built, NULL before
+void* nvn_eden_pipeline_full(nvn_eden_pipeline* p);
+// pipeskip: 1 when a binding of the pipeline writes memory (a written storage buffer, a storage image or texel buffer); known from its record, built or not
+int nvn_eden_pipeline_writes(nvn_eden_pipeline* p);
 
 // ---- recording a draw or dispatch of an Eden pipeline (SHADER_EDEN_B.md B4b) ----
 // cmdbuf is the replay's VkCommandBuffer; the calls go through Eden's dispatch table (the device
@@ -202,10 +215,12 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
 // The replay's own values where its conventions differ from the draw state's (Vulkan values;
 // -1 = from the draw state, as Eden's RasterizerVulkan::UpdateDynamicStates takes it).
 int nvn_eden_resolution_x2(void);
+int nvn_eden_color_is_integer(int vk_format);
 
 typedef struct nvn_eden_dyn {
     uint32_t scaled_target;
     uint32_t scaled_textures[4];
+    uint32_t scaled_images[2];       // storage images read from their 4K copy (Eden's image scaling words, after the texture words)
     int32_t cull_mode;               // VkCullModeFlags
     int32_t front_face;              // VkFrontFace (the replay's viewport flips decide the winding)
     int32_t depth_test, depth_write, depth_compare;   // depth_compare: VkCompareOp
@@ -222,10 +237,11 @@ typedef struct nvn_eden_dyn {
 void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_state* draw,
                         const nvn_eden_dyn* dyn);
 // Vertex buffers, with their strides (from the draw state's streams) when the pipeline takes them
-// dynamically. buffers: VkBuffer each.
+// dynamically. buffers: VkBuffer each. sizes: the bytes the game gave each stream (0: to the buffer's end), so
+// a fetch past the stream reads zero as on the console instead of the next data in the same VkBuffer.
 void nvn_eden_cmd_vertex_buffers(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_state* draw,
                                  uint32_t first, uint32_t count, void* const* buffers,
-                                 const uint64_t* offsets);
+                                 const uint64_t* offsets, const uint64_t* sizes);
 // vtxpull: the fetch table's device address for a vertex_pull pipeline (push constant at VERTEX_PULL_TABLE_OFFSET; the other push constants are
 // nvn_eden_cmd_state's and stay as they are)
 void nvn_eden_cmd_vertex_table(void* cmdbuf, nvn_eden_pipeline* p, uint64_t address);

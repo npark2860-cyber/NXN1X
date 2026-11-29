@@ -8,9 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 
-#if defined(_WIN32)
 #include <windows.h>
-#endif
 
 #include "core/hle/kernel/k_thread.h"
 
@@ -33,7 +31,6 @@ public:
     static constexpr std::uint32_t EventInstall = 1;
     static constexpr std::uint32_t EventClear = 2;
 
-#if defined(_WIN32)
     // Generated Windows NCE code runs with physical x18 = TEB. Mirroring the current parameters
     // pointer into a TEB TLS slot lets it be loaded with a single LDR [X18, #slot] instead of a
     // C ABI call. TebTlsSlotsOffset is TEB64::TlsSlots (identical on x64 and ARM64).
@@ -84,20 +81,15 @@ public:
         (void)ScratchSlotIndex(0); // initializes both scratch slots
         (void)S55SlotIndex();
     }
-#endif
 
     static void Install(Parameters* parameters, std::uint32_t site = 0) noexcept {
         current = parameters;
-#if defined(_WIN32)
         if (HasTebSlot()) {
             TlsSetValue(TebSlotIndex(), parameters);
         }
 #if NXN1X_DIAGNOSTICS   // the history (QPC per native entry/exit) feeds the null-context crash record only (windows_nce_transition.cpp)
         Record(EventInstall, parameters, site);
         Trace("install", parameters);
-#else
-        (void)site;
-#endif
 #else
         (void)site;
 #endif
@@ -108,7 +100,6 @@ public:
     }
 
     static void Clear(std::uint32_t site = 0) noexcept {
-#if defined(_WIN32)
         if (HasTebSlot()) {
             TlsSetValue(TebSlotIndex(), nullptr);
         }
@@ -118,13 +109,9 @@ public:
 #else
         (void)site;
 #endif
-#else
-        (void)site;
-#endif
         current = nullptr;
     }
 
-#if defined(_WIN32)
     [[nodiscard]] static const std::array<Event, HistorySize>& History() noexcept {
         return history;
     }
@@ -132,10 +119,8 @@ public:
     [[nodiscard]] static std::uint32_t HistoryPosition() noexcept {
         return history_pos;
     }
-#endif
 
 private:
-#if defined(_WIN32)
     static void Record(std::uint32_t kind, Parameters* parameters, std::uint32_t site) noexcept {
         LARGE_INTEGER tick{};
         QueryPerformanceCounter(&tick);
@@ -158,7 +143,6 @@ private:
 
     inline static thread_local std::array<Event, HistorySize> history{};
     inline static thread_local std::uint32_t history_pos{};
-#endif
 
     inline static thread_local Parameters* current{};
 };

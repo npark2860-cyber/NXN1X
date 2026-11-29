@@ -14,6 +14,8 @@ if(LIBVA_FOUND)
 endif()
 
 add_library(video_core STATIC
+    drawdiff.cpp
+    drawdiff.h
     native_lowering.cpp
     native_lowering.h
     shader_jobs.cpp
@@ -67,6 +69,7 @@ add_library(video_core STATIC
     engines/sw_blitter/converter.cpp
     engines/sw_blitter/converter.h
     engines/const_buffer_info.h
+    engines/copy_trace.h
     engines/draw_manager.cpp
     engines/engine_interface.h
     engines/engine_upload.cpp
@@ -204,6 +207,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_present_manager.h
     renderer_vulkan/vk_query_cache.cpp
     renderer_vulkan/vk_query_cache.h
+    renderer_vulkan/vk_drawdiff.cpp
     renderer_vulkan/vk_rasterizer.cpp
     renderer_vulkan/vk_rasterizer.h
     renderer_vulkan/vk_render_pass_cache.cpp
@@ -507,10 +511,6 @@ endif()
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64)
     target_link_libraries(video_core PRIVATE dynarmic::dynarmic)
-endif()
-
-if (ANDROID AND ARCHITECTURE_arm64)
-    target_link_libraries(video_core PRIVATE adrenotools)
 endif()
 
 create_target_directory_groups(video_core)

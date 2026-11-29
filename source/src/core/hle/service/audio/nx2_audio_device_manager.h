@@ -239,8 +239,8 @@ private:
     void DetachStream(HLERequestContext& ctx) {
         IPC::RequestParser rp{ctx};
         const auto stream_id = rp.Pop<u32>();
-        LOG_INFO(Service_Audio, "detach stream {}", stream_id);
         const auto result = streams->SetEngaged(stream_id, false, ctx.GetThread().GetOwnerProcess());
+        LOG_INFO(Service_Audio, "detach stream {} -> {:#x}", stream_id, result.raw);
         IPC::ResponseBuilder rb{ctx, 2};
         rb.Push(result);
     }
@@ -385,12 +385,15 @@ private:
         rb.Push(result);
     }
 
-    /// Discard requested input frames and return only the count actually purged.
+    /// Discard requested frames and return only the count actually purged.
     void PurgeStream(HLERequestContext& ctx) {
         IPC::RequestParser rp{ctx};
         const auto frames = rp.Pop<u32>();
         u32 purged{};
         const auto result = stream->Purge(frames, purged);
+        if (result.IsFailure()) {
+            LOG_WARNING(Service_Audio, "purge {} frames failed: {:#x}", frames, result.raw);
+        }
         IPC::ResponseBuilder rb{ctx, 3};
         rb.Push(result);
         rb.Push(purged);

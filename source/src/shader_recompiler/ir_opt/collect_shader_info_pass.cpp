@@ -110,7 +110,8 @@ void CheckCBufNVN(Info& info, IR::Inst& inst) {
     }
     const u32 offset{cbuf_offset.U32()};
     const u32 descriptor_size{0x10};
-    const u32 upper_limit{info.nvn_buffer_base + descriptor_size * 16};
+    const u32 count{(std::min<u32>)(info.nvn_buffer_count, 16u)};
+    const u32 upper_limit{info.nvn_buffer_base + descriptor_size * count};
     if (offset >= info.nvn_buffer_base && offset < upper_limit) {
         const std::size_t nvn_index{(offset - info.nvn_buffer_base) / descriptor_size};
         info.nvn_buffer_used.set(nvn_index, true);
@@ -463,10 +464,24 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::DemoteToHelperInvocation:
         info.uses_demote_to_helper_invocation = true;
         break;
-    case IR::Opcode::GetAttribute:
-    case IR::Opcode::GetAttributeU32:
-        info.loads.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
+    case IR::Opcode::GetAttribute: {
+        const IR::Attribute attr{inst.Arg(0).Attribute()};
+        info.loads.mask[static_cast<size_t>(attr)] = true;
+        if (attr == IR::Attribute::BaryCoordU || attr == IR::Attribute::BaryCoordV ||
+            attr == IR::Attribute::BaryCoordNoPerspU || attr == IR::Attribute::BaryCoordNoPerspV) {
+            info.uses_fragment_shader_barycentric = true;
+        }
         break;
+    }
+    case IR::Opcode::GetAttributeU32: {
+        const IR::Attribute attr{inst.Arg(0).Attribute()};
+        info.loads.mask[static_cast<size_t>(attr)] = true;
+        if (IR::IsGeneric(attr)) {
+            info.uses_fragment_shader_barycentric = true;
+            info.per_vertex_generics.set(IR::GenericAttributeIndex(attr));
+        }
+        break;
+    }
     case IR::Opcode::SetAttribute:
         info.stores.mask[static_cast<size_t>(inst.Arg(0).Attribute())] = true;
         break;
@@ -1014,11 +1029,14 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         case Stage::Fragment:
             return 0x510u;
         case Stage::Compute:
-            return 0x310u;
+            return info.nvn_buffer_base;
         }
         throw InvalidArgument("Invalid stage {}", program.stage);
     }()};
     info.nvn_buffer_base = base;
+    info.nvn_buffer_count = program.stage == Stage::Compute
+                                ? (std::min<u32>)(info.nvn_buffer_count, 16u)
+                                : 16u;
     if (program.stage == Stage::Task || program.stage == Stage::Mesh) {
         // The stage buffer reads the workgroup index; the epilogue splits work by invocation.
         info.uses_workgroup_id = true;

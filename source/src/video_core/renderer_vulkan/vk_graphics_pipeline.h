@@ -105,6 +105,8 @@ public:
         return stage_infos[0].is_task || stage_infos[0].is_mesh;
     }
 
+    [[nodiscard]] bool DrawDiffViewportIndexed() const noexcept;
+
     /// vtxpull: the vertex stage reads its inputs through the fetch table (push constant at VERTEX_PULL_TABLE_OFFSET), no vertex buffers
     [[nodiscard]] bool PullsVertices() const noexcept {
         return pulls_vertices;
@@ -162,13 +164,17 @@ private:
                        const RenderAreaPushConstant& render_are,
                        std::span<const VideoCommon::ImageViewInOut> fragment_barrier_views);
 
-    void MakePipeline(VkRenderPass render_pass);
+    void MakePipeline(VkRenderPass render_pass, bool quick = false);
+    void NvnReleaseModules();   // quickpipe: the modules dropped under quick_mutex (no quick build after it)
 
 public:
     // NVN path (video_core/nvn, NXN1X docs/lane_b/SHADER_EDEN_B.md B4b): the replay binds
     // this pipeline on its own command buffer and fills set 0 in this layout's order
     // (DescriptorLayoutBuilder: per stage uniform, storage, texture buffers, image buffers,
     // textures, images). It never calls Configure. The pipeline handle is null until IsBuilt().
+    // quickpipe (Longshot quick_pipe.h): a pipeline made now with the driver's optimizer off, for a draw that cannot be left out while
+    // the full one builds. The full one once it is built; VK_NULL_HANDLE when none can be made (modules released, a build error)
+    VkPipeline NvnQuickPipeline();
     [[nodiscard]] VkPipeline NvnPipeline() const noexcept {
         return *pipeline;
     }
@@ -256,6 +262,11 @@ private:
     vk::PipelineLayout pipeline_layout;
     vk::DescriptorUpdateTemplate descriptor_update_template;
     vk::Pipeline pipeline;
+    vk::Pipeline quick_pipeline;   // quickpipe: kept until the pipeline goes (command buffers may still use it)
+    std::mutex quick_mutex;
+    bool quick_failed{};
+    bool modules_gone{};
+    RenderPassCache* render_pass_cache_ptr{};
 
     DescriptorBufferLayout descriptor_buffer_layout;
     std::vector<DescriptorUpdateEntry> last_descriptor_payload;

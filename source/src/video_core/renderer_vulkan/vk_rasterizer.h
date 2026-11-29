@@ -7,11 +7,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_types.h"
 #include "video_core/control/channel_state_cache.h"
+#include "video_core/drawdiff.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/rasterizer_interface.h"
@@ -89,6 +91,8 @@ public:
     ~RasterizerVulkan() override;
 
     void Draw(bool is_indexed, u32 instance_count) override;
+    void EmuCbDump(const GraphicsPipeline* pipeline, u32 num_vertices);   // emucb (NXN1X_EMU_CBDUMP, log only)
+    void EmuCbDrawLine(u32 num_vertices);                                 // emucb4
     void DrawIndirect() override;
     void DrawTexture() override;
     void Clear(u32 layer_count) override;
@@ -163,7 +167,19 @@ private:
     static constexpr VkDeviceSize DEFAULT_BUFFER_SIZE = 4 * sizeof(float);
 
     template <typename Func>
-    void PrepareDraw(bool is_indexed, Func&&);
+    void PrepareDraw(bool is_indexed, u32 instances, Func&&, std::vector<dd_draw>* indirect = nullptr);
+
+    void RecordDrawDiffCommand(const GraphicsPipeline* pipeline, u64 frame, bool indexed,
+                               u32 instances, const std::vector<dd_draw>* indirect,
+                               const char* skipped, bool before_sync = false);
+    void RecordDrawDiff(const GraphicsPipeline* pipeline, dd_draw draw, u64 frame,
+                        const char* skipped, bool before_sync);
+    void RecordDrawDiffViewports(dd_record* record);
+    bool PrimitiveRestartEnabled(const Tegra::Engines::Maxwell3D::Regs& regs) const;
+    std::vector<dd_draw> ReadDrawDiffIndirect(bool allow_gpu_readback);
+    bool ReadDrawDiffBytes(DAddr address, std::span<u8> out);
+    void SnapshotDrawDiffInputs(const GraphicsPipeline& pipeline, bool is_indexed,
+                                std::span<const dd_draw> indirect);
 
     void FlushWork();
 
@@ -237,6 +253,17 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
+    bool drawdiff_configured{};
+    u64 drawdiff_frame{};
+    std::atomic<u64> drawdiff_active_frame{UINT64_MAX};
+    std::unique_ptr<VideoCommon::GraphicsUniformSpans> drawdiff_uploads;
+    struct DrawDiffRange {
+        DAddr address;
+        std::vector<u8> bytes;
+    };
+    std::vector<DrawDiffRange> drawdiff_ranges;
+    vk::Buffer drawdiff_staging;
+    size_t drawdiff_staging_size{};
 };
 
 } // namespace Vulkan

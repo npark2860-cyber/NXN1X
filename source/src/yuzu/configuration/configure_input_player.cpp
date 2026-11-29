@@ -24,6 +24,7 @@
 #include "ui_configure_input_player.h"
 #include "yuzu/bootmanager.h"
 #include "yuzu/configuration/configure_input_player.h"
+#include "yuzu/configuration/input_mapping_text.h"
 #include "yuzu/configuration/configure_input_player_widget.h"
 #include "yuzu/configuration/configure_mouse_panning.h"
 #include "yuzu/configuration/input_profiles.h"
@@ -38,21 +39,6 @@ const std::array<std::string, ConfigureInputPlayer::ANALOG_SUB_BUTTONS_NUM>
     }};
 
 namespace {
-
-QString GetKeyName(int key_code) {
-    switch (key_code) {
-    case Qt::Key_Shift:
-        return QObject::tr("Shift");
-    case Qt::Key_Control:
-        return QObject::tr("Ctrl");
-    case Qt::Key_Alt:
-        return QObject::tr("Alt");
-    case Qt::Key_Meta:
-        return {};
-    default:
-        return QKeySequence(key_code).toString();
-    }
-}
 
 QString GetButtonName(Common::Input::ButtonNames button_name) {
     switch (button_name) {
@@ -160,22 +146,6 @@ QString GetDirectionName(const std::string& direction) {
     return QString::fromStdString(direction);
 }
 
-void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackage& analog_param,
-                    const std::string& button_name) {
-    // The poller returned a complete axis, so set all the buttons
-    if (input_param.Has("axis_x") && input_param.Has("axis_y")) {
-        analog_param = input_param;
-        return;
-    }
-    // Check if the current configuration has either no engine or an axis binding.
-    // Clears out the old binding and adds one with analog_from_button.
-    if (!analog_param.Has("engine") || analog_param.Has("axis_x") || analog_param.Has("axis_y")) {
-        analog_param = {
-            {"engine", "analog_from_button"},
-        };
-    }
-    analog_param.Set(button_name, input_param.Serialize());
-}
 } // namespace
 
 QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
@@ -191,7 +161,7 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
 
     // Retrieve the names from Qt
     if (param.Get("engine", "") == "keyboard") {
-        const QString button_str = GetKeyName(param.Get("code", 0));
+        const QString button_str = InputMapping::GetKeyName(param.Get("code", 0));
         return QObject::tr("%1%2%3%4").arg(turbo, toggle, inverted, button_str);
     }
 
@@ -247,46 +217,9 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
 
 QString ConfigureInputPlayer::AnalogToText(const Common::ParamPackage& param,
                                            const std::string& dir) {
-    if (!param.Has("engine")) {
-        return QObject::tr("[not set]");
-    }
-
-    if (param.Get("engine", "") == "analog_from_button") {
-        return ButtonToText(Common::ParamPackage{param.Get(dir, "")});
-    }
-
-    if (!param.Has("axis_x") || !param.Has("axis_y")) {
-        return QObject::tr("[unknown]");
-    }
-
-    const auto engine_str = param.Get("engine", "");
-    const QString axis_x_str = QString::fromStdString(param.Get("axis_x", ""));
-    const QString axis_y_str = QString::fromStdString(param.Get("axis_y", ""));
-    const bool invert_x = param.Get("invert_x", "+") == "-";
-    const bool invert_y = param.Get("invert_y", "+") == "-";
-
-    if (dir == "modifier") {
-        return QObject::tr("[unused]");
-    }
-
-    if (dir == "left") {
-        const QString invert_x_str = QString::fromStdString(invert_x ? "+" : "-");
-        return QObject::tr("Axis %1%2").arg(axis_x_str, invert_x_str);
-    }
-    if (dir == "right") {
-        const QString invert_x_str = QString::fromStdString(invert_x ? "-" : "+");
-        return QObject::tr("Axis %1%2").arg(axis_x_str, invert_x_str);
-    }
-    if (dir == "up") {
-        const QString invert_y_str = QString::fromStdString(invert_y ? "-" : "+");
-        return QObject::tr("Axis %1%2").arg(axis_y_str, invert_y_str);
-    }
-    if (dir == "down") {
-        const QString invert_y_str = QString::fromStdString(invert_y ? "+" : "-");
-        return QObject::tr("Axis %1%2").arg(axis_y_str, invert_y_str);
-    }
-
-    return QObject::tr("[unknown]");
+    return InputMapping::AnalogToText(param, dir, [this](const Common::ParamPackage& button) {
+        return ButtonToText(button);
+    });
 }
 
 ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_index_,
@@ -536,7 +469,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                     analog_map_buttons[analog_id][sub_button_id], analog_id,
                     [=, this](const Common::ParamPackage& params) {
                         Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
-                        SetAnalogParam(params, param, analog_sub_buttons[sub_button_id]);
+                        InputMapping::SetAnalogParam(params, param, analog_sub_buttons[sub_button_id]);
                         // Correct axis direction for inverted sticks
                         if (input_subsystem->IsStickInverted(param)) {
                             switch (analog_id) {
@@ -1425,7 +1358,7 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
             for (int sub_button_id = 0; sub_button_id < ANALOG_SUB_BUTTONS_NUM; ++sub_button_id) {
                 Common::ParamPackage params{InputCommon::GenerateKeyboardParam(
                     QtConfig::default_analogs[analog_id][sub_button_id])};
-                SetAnalogParam(params, analog_param, analog_sub_buttons[sub_button_id]);
+                InputMapping::SetAnalogParam(params, analog_param, analog_sub_buttons[sub_button_id]);
             }
 
             analog_param.Set("modifier", InputCommon::GenerateKeyboardParam(

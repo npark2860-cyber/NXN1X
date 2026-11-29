@@ -91,7 +91,7 @@ bool BuildRecoveryTable(Core::NCE::WindowsPatchRecoveryTable& out,
 
 bool ApplyImpl(NroNcePatch& out, Kernel::KernelCore& kernel, Kernel::KProcess* process,
                u64 base_address, u64 nro_size, u64 bss_size, u64 rx_size,
-               const std::array<u8, 0x20>& module_id, NroPatchStats& stats) {
+               NroPatchStats& stats) {
     if (process == nullptr || !process->IsApplication() || !Settings::IsNceEnabled()) {
         stats.status = "nce-off";
         return false;
@@ -114,7 +114,6 @@ bool ApplyImpl(NroNcePatch& out, Kernel::KernelCore& kernel, Kernel::KProcess* p
     code.size = static_cast<u32>(rx_size);
 
     Core::NCE::Patcher patcher{};
-    patcher.SetModuleID(module_id);
     if (!patcher.PatchText(image, code) ||
         patcher.GetPatchMode() != Core::NCE::PatchMode::PostData) {
         stats.status = "mode";
@@ -215,12 +214,10 @@ bool ApplyImpl(NroNcePatch& out, Kernel::KernelCore& kernel, Kernel::KProcess* p
 } // namespace
 
 bool ApplyNroNcePatch(NroNcePatch& out, Kernel::KernelCore& kernel, Kernel::KProcess* process,
-                      u64 base_address, u64 nro_size, u64 bss_size, u64 rx_size,
-                      const std::array<u8, 0x20>& module_id) {
+                      u64 base_address, u64 nro_size, u64 bss_size, u64 rx_size) {
     out = {};
     NroPatchStats stats{};
-    const bool patched = ApplyImpl(out, kernel, process, base_address, nro_size, bss_size, rx_size,
-                                   module_id, stats);
+    const bool patched = ApplyImpl(out, kernel, process, base_address, nro_size, bss_size, rx_size, stats);
 #if NXN1X_DIAGNOSTICS
     LOG_INFO(Render_Vulkan,
              "NRO_NCE_PATCH base={:#x} text={:#x} bss={:#x} patch={:#x} x18_sites={} "

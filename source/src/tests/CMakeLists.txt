@@ -5,6 +5,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 add_executable(tests
+    audio_core/command_processing_time_estimator.cpp
+    audio_core/effect_updates.cpp
     common/bit_field.cpp
     common/cityhash.cpp
     common/container_hash.cpp
@@ -23,6 +25,7 @@ add_executable(tests
     video_core/ampere_i2f.cpp
     video_core/ampere_lowering.cpp
     video_core/ampere_returns.cpp
+    video_core/maxwell_texture_operands.cpp
     video_core/texture_layout.cpp
     video_core/memory_tracker.cpp
     video_core/pending_downloads.cpp
@@ -34,6 +37,11 @@ create_target_directory_groups(tests)
 
 target_link_libraries(tests PRIVATE common core input_common video_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+
+if (HAS_NCE)
+    target_sources(tests PRIVATE core/nce_patcher.cpp)
+    target_link_libraries(tests PRIVATE merry::oaknut)
+endif()
 
 add_test(NAME tests COMMAND tests)
 

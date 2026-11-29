@@ -31,11 +31,17 @@ public:
     static constexpr u32 BreakpointInstruction =
         0xD4200000u | (BreakpointImmediate << 5);
     static constexpr u64 MetadataKeyBit = 1ull << 63;
+    // A site no patch area reaches: BRK #0xF000 there, RedirectKey(pc) names where execution goes on
+    static constexpr u64 RedirectKeyBit = 1ull << 62;
     static constexpr u32 MetadataMagic = 0x58313836u; // "X186"
     static constexpr u64 MetadataMayAccessMemoryBit = 1ull << 63;
 
     [[nodiscard]] static constexpr u64 MetadataKey(u64 runtime_pc) noexcept {
         return runtime_pc | MetadataKeyBit;
+    }
+
+    [[nodiscard]] static constexpr u64 RedirectKey(u64 runtime_pc) noexcept {
+        return runtime_pc | RedirectKeyBit;
     }
 
     [[nodiscard]] static constexpr u64 MetadataValue(u32 instruction,

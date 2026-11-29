@@ -267,53 +267,7 @@ Result NPadResource::GetMaskedSupportedNpadStyleSet(Core::HID::NpadStyleSet& out
         return ResultSuccess;
     }
 
-    const u64 aruid_index = GetIndexFromAruid(aruid);
-    if (aruid_index >= AruidIndexMax) {
-        return ResultNpadNotConnected;
-    }
-
-    auto& data = state[aruid_index].data;
-    if (!data.GetNpadStatus().is_supported_styleset_set) {
-        return ResultUndefinedStyleset;
-    }
-
-    Core::HID::NpadStyleSet mask{Core::HID::NpadStyleSet::None};
-    out_style_set = data.GetSupportedNpadStyleSet();
-
-    switch (state[aruid_index].npad_revision) {
-    case NpadRevision::Revision1:
-        mask = Core::HID::NpadStyleSet::Fullkey | Core::HID::NpadStyleSet::Handheld |
-               Core::HID::NpadStyleSet::JoyDual | Core::HID::NpadStyleSet::JoyLeft |
-               Core::HID::NpadStyleSet::JoyRight | Core::HID::NpadStyleSet::Gc |
-               Core::HID::NpadStyleSet::Palma | Core::HID::NpadStyleSet::SystemExt |
-               Core::HID::NpadStyleSet::System;
-        break;
-    case NpadRevision::Revision2:
-        mask = Core::HID::NpadStyleSet::Fullkey | Core::HID::NpadStyleSet::Handheld |
-               Core::HID::NpadStyleSet::JoyDual | Core::HID::NpadStyleSet::JoyLeft |
-               Core::HID::NpadStyleSet::JoyRight | Core::HID::NpadStyleSet::Gc |
-               Core::HID::NpadStyleSet::Palma | Core::HID::NpadStyleSet::Lark |
-               Core::HID::NpadStyleSet::SystemExt | Core::HID::NpadStyleSet::System;
-        break;
-    case NpadRevision::Revision3:
-        mask = Core::HID::NpadStyleSet::Fullkey | Core::HID::NpadStyleSet::Handheld |
-               Core::HID::NpadStyleSet::JoyDual | Core::HID::NpadStyleSet::JoyLeft |
-               Core::HID::NpadStyleSet::JoyRight | Core::HID::NpadStyleSet::Gc |
-               Core::HID::NpadStyleSet::Palma | Core::HID::NpadStyleSet::Lark |
-               Core::HID::NpadStyleSet::HandheldLark | Core::HID::NpadStyleSet::Lucia |
-               Core::HID::NpadStyleSet::Lagoon | Core::HID::NpadStyleSet::Lager |
-               Core::HID::NpadStyleSet::SystemExt | Core::HID::NpadStyleSet::System;
-        break;
-    default:
-        mask = Core::HID::NpadStyleSet::Fullkey | Core::HID::NpadStyleSet::Handheld |
-               Core::HID::NpadStyleSet::JoyDual | Core::HID::NpadStyleSet::JoyLeft |
-               Core::HID::NpadStyleSet::JoyRight | Core::HID::NpadStyleSet::SystemExt |
-               Core::HID::NpadStyleSet::System;
-        break;
-    }
-
-    out_style_set = out_style_set & mask;
-    return ResultSuccess;
+    return GetAvailableStyleset(out_style_set, aruid);
 }
 
 Result NPadResource::GetAvailableStyleset(Core::HID::NpadStyleSet& out_style_set, u64 aruid) const {

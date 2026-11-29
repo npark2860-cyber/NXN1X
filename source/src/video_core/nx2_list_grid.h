@@ -65,12 +65,15 @@ inline constexpr u32 DataUploadMethod = 0x6d;
 /// The compute engine's copy of the inline QMD starts at 0xc8: words 12 to 14 are its grid.
 inline constexpr u32 QmdGridRegister = 0xc8 + 12;
 
-/// EDEN_NX2_LIST_HLE_VERIFY=1 (verify mode, off by default).
-inline bool g_verify = std::getenv("EDEN_NX2_LIST_HLE_VERIFY") != nullptr;
+[[nodiscard]] inline bool VerifySwitchSet() {
+    return std::getenv("EDEN_NX2_LIST_HLE_VERIFY") != nullptr;
+}
+
+inline bool g_verify = VerifySwitchSet();
 
 /// Called by VideoCore::CreateGPU, after the frontend loaded nx2_switches.txt.
 inline void ReadSwitch() {
-    g_verify = std::getenv("EDEN_NX2_LIST_HLE_VERIFY") != nullptr;
+    g_verify = VerifySwitchSet();
 }
 
 /// A compute macro taken without reading its list words, by TuringMacroInterpreter::CodeHash,

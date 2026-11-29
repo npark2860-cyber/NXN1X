@@ -68,7 +68,7 @@ static void fg_auto_draw(void) {
             continue;
         ++fg_counts.buffers;
         float data[1024];
-        vk_ubd_read(u->addr, bytes, (uint8_t *)data);
+        ubo_read_bound(0, (int)bank, 0, bytes, (uint8_t *)data);   // ubosnap4
         fg_offsets o = fg_auto.offsets;
         if (!fg_auto.shader) {
             if (!fg_find_camera(data, bytes / 4, &o))

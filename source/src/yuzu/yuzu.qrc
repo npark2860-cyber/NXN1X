@@ -13,5 +13,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
         <file alias="PretendardStd-Medium.otf">../../dist/fonts/pretendard/PretendardStd-Medium.otf</file>
         <file alias="PretendardStd-SemiBold.otf">../../dist/fonts/pretendard/PretendardStd-SemiBold.otf</file>
         <file alias="PretendardStd-Bold.otf">../../dist/fonts/pretendard/PretendardStd-Bold.otf</file>
+        <file alias="LoadingHangul-Medium.otf">../../dist/fonts/pretendard/LoadingHangul-Medium.otf</file>
     </qresource>
 </RCC>

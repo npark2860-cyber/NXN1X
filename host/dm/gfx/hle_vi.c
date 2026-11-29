@@ -82,14 +82,34 @@ HLE_FORCE("_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE", "close display; host static 
 HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi service", void, h_vi_Fini, void) {}
 
 // ---------- Switch 2 SDKs: HDR, VRR and extended swap intervals ----------
-// The SDK's versions check the display against its own default display object and forward the layer to vi2, whose layer object the host never made (Donkey Kong Bananza: a call
-// through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). The host's output is SDR at a fixed refresh rate: no HDR output, no VRR, and the layer metadata has
-// nothing to apply to. HdrOutputFormat 0 is SDR; paper white is the BT.2408 reference, 203 nits, read only when HDR is on
-HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: SDR output (the host presents SDR)", Result, h_vi_HdrStatus,
+// Queries the host bridge for active HDR10 swapchain output on Switch 2 (Channel 2). Switch 1 returns SDR (0) and uses host RTX HDR expansion.
+__attribute__((weak)) void nvnh_query_display_hdr(int *out_on, uint32_t *out_fmt, uint16_t *out_peak, uint16_t *out_white) {
+    if (out_on) *out_on = 0;
+    if (out_fmt) *out_fmt = 0;
+    if (out_peak) *out_peak = 0;
+    if (out_white) *out_white = 203;
+}
+HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: bridged to host HDR10 swapchain state on Switch 2", Result, h_vi_HdrStatus,
           uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
-    (void)disp; if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408); HDR is off", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
-    (void)disp; if (nits) *nits = 203; return RES_OK; }
+    (void)disp;
+    int hdr_on = 0; uint32_t hdr_fmt = 0; uint16_t hdr_peak = 0, hdr_white = 203;
+    nvnh_query_display_hdr(&hdr_on, &hdr_fmt, &hdr_peak, &hdr_white);
+    static _Atomic uint64_t last_logged = ~0ull;
+    uint64_t key = ((uint64_t)(hdr_on != 0) << 32) | ((uint64_t)hdr_peak << 16) | hdr_white;
+    if (atomic_exchange(&last_logged, key) != key)
+        LOG("vi::QueryDisplayHdrStatus: %s (fmt=%u, peak=%u nits, paper_white=%u nits)", hdr_on ? "HDR10" : "SDR", hdr_fmt, hdr_peak, hdr_white);
+    if (on) *on = (uint8_t)(hdr_on != 0);
+    if (fmt) *fmt = hdr_on ? hdr_fmt : 0;
+    if (peak) *peak = hdr_on ? hdr_peak : 0;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: bridged to host HDR settings", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
+    (void)disp;
+    uint16_t hdr_white = 203;
+    nvnh_query_display_hdr(NULL, NULL, NULL, &hdr_white);
+    if (nits) *nits = hdr_white;
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: not supported (fixed refresh rate)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp; if (on) *on = 0; return RES_OK; }
 HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: the host has no VRR", Result, h_vi_SetVrr, void *disp, unsigned on) {

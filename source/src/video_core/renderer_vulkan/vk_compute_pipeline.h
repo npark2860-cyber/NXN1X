@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -96,6 +97,14 @@ public:
         return is_built.load(std::memory_order_acquire);
     }
 
+    // buildnow (NPARK 11-27: the replay stood still 0.8-3.9 s waiting for a compute pipeline queued behind hundreds of graphics builds): the replay that needs this
+    // pipeline takes its build out of the worker queue and runs it itself (a compute build is 4-6 ms). Returns whether it is built; *queued_ms: how long it had
+    // waited in the queue, *build_ms: the build here, or the wait for a worker that had already started it (*on_worker)
+    bool NvnBuildNow(double* queued_ms, double* build_ms, bool* on_worker);
+    [[nodiscard]] u64 NvnShaderHash() const noexcept {
+        return shader_hash;
+    }
+
 private:
     const Device& device;
     vk::PipelineCache& pipeline_cache;
@@ -120,6 +129,9 @@ private:
     std::condition_variable build_condvar;
     std::mutex build_mutex;
     std::atomic_bool is_built{false};
+    std::atomic_bool build_claimed{false};   // buildnow: whoever sets it runs build_body (the worker or the replay)
+    std::function<void()> build_body;
+    std::chrono::steady_clock::time_point queued_at{};
 };
 
 } // namespace Vulkan

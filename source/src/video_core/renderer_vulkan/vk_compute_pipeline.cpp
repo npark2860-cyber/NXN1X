@@ -175,11 +175,32 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             shader_notify->MarkShaderComplete();
         }
     }};
+    build_body = std::move(func);
     if (thread_worker) {
-        thread_worker->QueueWork(std::move(func));
+        queued_at = std::chrono::steady_clock::now();
+        thread_worker->QueueWork([this] {
+            if (!build_claimed.exchange(true)) {   // buildnow: not already taken by the replay
+                build_body();
+            }
+        });
     } else {
-        func();
+        build_claimed = true;
+        build_body();
     }
+}
+
+bool ComputePipeline::NvnBuildNow(double* queued_ms, double* build_ms, bool* on_worker) {
+    const auto now = std::chrono::steady_clock::now();
+    *queued_ms = queued_at.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - queued_at).count() : 0.0;
+    *on_worker = build_claimed.exchange(true);
+    if (!*on_worker) {
+        build_body();
+        *build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+        return NvnIsBuilt();
+    }
+    const bool built = NvnWaitForBuild();
+    *build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count();
+    return built;
 }
 
 bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,

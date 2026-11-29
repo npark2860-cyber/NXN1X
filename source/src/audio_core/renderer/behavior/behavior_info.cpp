@@ -109,8 +109,8 @@ bool BehaviorInfo::IsCommandProcessingTimeEstimatorVersion4Supported() const {
 }
 
 bool BehaviorInfo::IsCommandProcessingTimeEstimatorVersion5Supported() const {
-    return CheckFeatureSupported(SupportTags::CommandProcessingTimeEstimatorVersion4,
-                                 user_revision);
+    // Both estimators currently use the REV10 feature gate.
+    return IsCommandProcessingTimeEstimatorVersion4Supported();
 }
 
 bool BehaviorInfo::IsAudioRendererProcessingTimeLimit70PercentSupported() const {

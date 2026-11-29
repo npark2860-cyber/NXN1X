@@ -47,6 +47,9 @@ struct Frame {
     s64 original_after_ns{};
     bool generated{};
     bool discard{};
+    bool is_native_hdr_pq{};
+    VkDescriptorSet hdr_desc_set{};
+    VkImageView hdr_bound_view{};
     u64 nvn_fg_ticket{}, nvn_original_ticket{};
     std::array<u32, 4> nvn_fg_region{}; // top, left, width, height in final color
 };
@@ -117,6 +120,7 @@ private:
     void RecreateSwapchain(Frame* frame, const char* why = "unknown");
 
     void SetImageCount();
+    void EnsureHdrResources();
 #if NXN1X_DIAGNOSTICS
     void ReportPresentationSpacing(const Frame* frame);
     std::chrono::steady_clock::time_point perf_present_window{}, perf_last_present{};
@@ -155,6 +159,18 @@ private:
     bool storage_supported;
     bool use_present_thread;
     std::size_t image_count{};
+
+    vk::Sampler hdr_sampler;
+    vk::DescriptorPool hdr_descriptor_pool;
+    vk::DescriptorSetLayout hdr_descriptor_layout;
+    vk::PipelineLayout hdr_pipeline_layout;
+    vk::RenderPass hdr_render_pass;
+    vk::ShaderModule hdr_vert_shader;
+    vk::ShaderModule hdr_frag_shader;
+    vk::Pipeline hdr_pipeline;
+    VkFormat hdr_pass_format{VK_FORMAT_UNDEFINED};
+    VkExtent2D hdr_fb_extent{};
+    std::vector<vk::Framebuffer> hdr_swapchain_fbs;
 };
 
 } // namespace Vulkan

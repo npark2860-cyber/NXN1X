@@ -35,8 +35,10 @@ int nvnh_range_views(const void *mem, uint64_t size, uint64_t *cut, int max);
 void *nvnh_import_alias(const void *mem, uint64_t size);
 // NVN2 s24 guard: 1 when every page of [mem, mem + size) is committed and readable (VirtualQuery, region by region, at most 4096 regions; 0 past that)
 int nvnh_range_readable(const void *mem, uint64_t size);
+int nvnh_range_writable(const void *mem, uint64_t size);
 // NVN2 s24 guard: the guest mapping generation (common/host_memory.cpp nxn1x_host_map_gen): it moves with every map, unmap and no-read protect of guest memory
 uint64_t nvnh_map_gen(void);
+uint64_t nvnh_title_session(void);
 
 #ifdef __cplusplus
 }

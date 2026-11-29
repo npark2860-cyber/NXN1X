@@ -125,6 +125,10 @@ public:
 
     [[nodiscard]] virtual bool HasNativeInstructions() const { return false; }
 
+    /// NVN2 compute c0 storage buffer table offset and slot count (Maxwell default: 0x310, 16).
+    [[nodiscard]] virtual u32 NvnComputeStorageBufferBase() const { return 0x310u; }
+    [[nodiscard]] virtual u32 NvnComputeStorageBufferCount() const { return 16u; }
+
     [[nodiscard]] virtual std::optional<ReplaceConstant> GetReplaceConstBuffer(u32 bank,
                                                                                u32 offset) = 0;
 

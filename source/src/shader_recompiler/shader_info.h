@@ -324,6 +324,8 @@ struct Info {
     std::map<IR::Attribute, IR::Attribute> legacy_stores_mapping;
 
     bool loads_indexed_attributes{};
+    bool uses_fragment_shader_barycentric{};
+    std::bitset<32> per_vertex_generics{};
 
     std::array<bool, 8> stores_frag_color{};
     /// Components (bit 0 = R ... bit 3 = A) of each render target the fragment shader writes
@@ -400,6 +402,7 @@ struct Info {
     u32 constant_buffer_mask{};
     std::array<u32, MAX_CBUFS> constant_buffer_used_sizes{};
     u32 nvn_buffer_base{};
+    u32 nvn_buffer_count{16};
     std::bitset<16> nvn_buffer_used{};
 
     bool requires_layer_emulation{};

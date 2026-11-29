@@ -8,7 +8,7 @@
 include_directories(.)
 
 # Dynarmic
-if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64) AND NOT YUZU_STATIC_ROOM)
+if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)
     add_subdirectory(dynarmic)
     add_library(dynarmic::dynarmic ALIAS dynarmic)
 endif()
@@ -26,16 +26,10 @@ if (NIGHTLY_BUILD)
     add_compile_definitions(NIGHTLY_BUILD)
 endif()
 
-# Legacy (android only)
+# Compatibility path for older GPUs
 if (YUZU_LEGACY)
     message(WARNING "Making legacy build. Performance may suffer.")
     add_compile_definitions(YUZU_LEGACY)
-endif()
-
-# Genshin Spoof (android only)
-if (GENSHIN_SPOOF)
-    message(WARNING "Making Genshin spoof build")
-    add_compile_definitions(GENSHIN_SPOOF)
 endif()
 
 # Build ID (mingw only right now)
@@ -193,7 +187,7 @@ else()
 
     if (ARCHITECTURE_x86_64)
         add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
-        if (LINUX OR FREEBSD)
+        if (FREEBSD)
             add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mtls-dialect=gnu2>)
         endif()
     endif()
@@ -217,7 +211,7 @@ else()
     # On modern Unixes, this is typically already the case. The lone exception is
     # glibc, which may default to 32 bits. glibc allows this to be configured
     # by setting _FILE_OFFSET_BITS.
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MINGW)
+    if(MINGW)
         add_compile_definitions(_FILE_OFFSET_BITS=64)
     endif()
 
@@ -238,7 +232,7 @@ else()
         endif()
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MINGW)
+    if(MINGW)
         # GNU ar: Create thin archive files.
         # Requires binutils-2.19 or later.
         set(CMAKE_C_ARCHIVE_CREATE   "<CMAKE_AR> qcTP <TARGET> <LINK_FLAGS> <OBJECTS>")
@@ -260,12 +254,8 @@ if (YUZU_ROOM_STANDALONE)
     set_target_properties(yuzu-room PROPERTIES OUTPUT_NAME "eden-room")
 endif()
 
-if (YUZU_STATIC_ROOM)
-    return()
-endif()
-
 # NVN host layer (NXN1X/host, NVN_HOST_BRIDGE.md §5): the native host's NVN implementation and Vulkan backend, Windows ARM64 NCE only
-if (HAS_NCE AND WIN32 AND ARCHITECTURE_arm64 AND EXISTS "${PROJECT_SOURCE_DIR}/../host/dm/gfx/nvn/hle_nvn.c")
+if (HAS_NCE AND EXISTS "${PROJECT_SOURCE_DIR}/../host/dm/gfx/nvn/hle_nvn.c")
     add_subdirectory(nvn_host)
 endif()
 add_subdirectory(core)
@@ -292,11 +282,6 @@ endif()
 
 if (ENABLE_WEB_SERVICE)
     add_subdirectory(web_service)
-endif()
-
-if (ANDROID)
-    add_subdirectory(android/app/src/main/jni)
-    target_include_directories(yuzu-android PRIVATE android/app/src/main)
 endif()
 
 include(GenerateDepHashes)

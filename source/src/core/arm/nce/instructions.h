@@ -11,6 +11,17 @@
 
 namespace Core::NCE {
 
+[[nodiscard]] constexpr u32 ReplaceRegisterField(u32 instruction, u32 shift, u32 reg) noexcept {
+    constexpr u32 RegisterMask = 0x1FU;
+    const u32 mask = RegisterMask << shift;
+    return (instruction & ~mask) | ((reg & RegisterMask) << shift);
+}
+
+// CASP, CASPA, CASPL and CASPAL share this encoding across ordering variants.
+[[nodiscard]] constexpr bool IsCaspInstruction(u32 instruction) noexcept {
+    return (instruction & 0xBFA07C00U) == 0x08207C00U;
+}
+
 enum SystemRegister : u32 {
     CtrEl0 = 0x5801,
     TpidrEl0 = 0x5E82,
@@ -232,12 +243,6 @@ union Exclusive {
     u32 raw;
 
 private:
-    static constexpr u32 ReplaceRegisterField(u32 value, u32 shift, u32 reg) {
-        constexpr u32 RegisterMask = 0x1FU;
-        const u32 mask = RegisterMask << shift;
-        return (value & ~mask) | ((reg & RegisterMask) << shift);
-    }
-
     BitField<0, 5, u32> rt;    // memory operand
     BitField<5, 5, u32> rn;    // register operand 1
     BitField<10, 5, u32> rt2;  // register operand 2

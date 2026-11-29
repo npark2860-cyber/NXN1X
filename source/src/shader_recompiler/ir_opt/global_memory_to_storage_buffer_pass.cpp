@@ -21,6 +21,8 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/settings.h"
+#include <cstdlib>
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -66,6 +68,10 @@ using StorageInstVector = small_vector<StorageInst, 24>;
 using StorageWritesSet =
     flat_set<StorageBufferAddr, std::less<StorageBufferAddr>, small_vector<StorageBufferAddr, 16>>;
 
+struct AddrOrigins {
+    bool cbuf{}, load{}, branch{}, split{};
+};
+
 struct StorageInfo {
     StorageBufferSet set;
     StorageInstVector to_replace;
@@ -81,10 +87,13 @@ struct StorageInfo {
     /// instructions (the IR does not change while storage buffers are collected).
     std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> biased_tracks;
     std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> unbiased_tracks;
+    std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> unbiased_no_c1_tracks;
     /// Instructions from which a search with (or without) the bias cannot succeed, so later
     /// searches from other addresses skip what failed ones walked.
     std::unordered_set<const IR::Inst*> biased_exhausted;
     std::unordered_set<const IR::Inst*> unbiased_exhausted;
+    std::unordered_set<const IR::Inst*> unbiased_no_c1_exhausted;
+    std::unordered_map<const IR::Inst*, AddrOrigins> origins;
     std::unordered_map<const IR::Inst*, small_vector<StorageBufferAddr, 4>> native_candidates;
     /// Native accesses whose candidates include slots of a dynamically indexed pointer array.
     std::unordered_set<const IR::Inst*> native_dynamic;
@@ -430,8 +439,9 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
 
 /// Tries to track the storage buffer address used by a global memory instruction
 std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
-                                       std::unordered_set<const IR::Inst*>& exhausted) {
-    const auto pred{[bias](const IR::Inst* inst) -> std::optional<StorageBufferAddr> {
+                                       std::unordered_set<const IR::Inst*>& exhausted,
+                                       bool skip_c1 = false) {
+    const auto pred{[bias, skip_c1](const IR::Inst* inst) -> std::optional<StorageBufferAddr> {
         if (inst->GetOpcode() != IR::Opcode::GetCbufU32 &&
             inst->GetOpcode() != IR::Opcode::GetCbufU32x2) {
             return std::nullopt;
@@ -451,6 +461,9 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
             .index = index.U32(),
             .offset = offset.U32(),
         };
+        if (skip_c1 && storage_buffer.index == 1) {
+            return std::nullopt;
+        }
         const u32 alignment{bias ? bias->alignment : 8U};
         if (!Common::IsAligned(storage_buffer.offset, alignment)) {
             // The SSBO pointer has to be aligned
@@ -476,7 +489,7 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
 
 /// Finds the one constant buffer word added directly into the low address, which is the base
 /// pointer even when other constant buffer reads feed the computed offset
-std::optional<StorageBufferAddr> TrackAddend(const IR::Value& value) {
+std::optional<StorageBufferAddr> TrackAddend(const IR::Value& value, bool skip_c1 = false) {
     std::optional<StorageBufferAddr> result;
     bool ambiguous{};
     const auto visit{[&](const auto& self, const IR::Value& term) -> void {
@@ -491,6 +504,9 @@ std::optional<StorageBufferAddr> TrackAddend(const IR::Value& value) {
         }
         if (inst->GetOpcode() != IR::Opcode::GetCbufU32 || !inst->Arg(0).IsImmediate() ||
             !inst->Arg(1).IsImmediate() || !Common::IsAligned(inst->Arg(1).U32(), 8)) {
+            return;
+        }
+        if (skip_c1 && inst->Arg(0).U32() == 1) {
             return;
         }
         const StorageBufferAddr found{.index = inst->Arg(0).U32(), .offset = inst->Arg(1).U32()};
@@ -1349,30 +1365,158 @@ small_vector<StorageBufferAddr, 4> NativePointerCandidates(const IR::U32& low_ad
     return candidates;
 }
 
+AddrOrigins Origins(const IR::Value& root,
+                    std::unordered_map<const IR::Inst*, AddrOrigins>& cache) {
+    if (root.IsImmediate()) {
+        return {};
+    }
+    const IR::Inst* const top{root.InstRecursive()};
+    if (const auto it{cache.find(top)}; it != cache.end()) {
+        return it->second;
+    }
+    const auto is_cbuf{[](IR::Opcode op) {
+        return op == IR::Opcode::GetCbufU32 || op == IR::Opcode::GetCbufU32x2;
+    }};
+    const auto first_arg{[](IR::Opcode op) -> size_t {
+        return op == IR::Opcode::SelectU32 || op == IR::Opcode::SelectU64 ? 1 : 0;
+    }};
+    struct Frame {
+        const IR::Inst* inst;
+        size_t next;
+    };
+    std::vector<Frame> stack{{top, first_arg(top->GetOpcode())}};
+    std::unordered_set<const IR::Inst*> walking{top};
+    while (!stack.empty()) {
+        const IR::Inst* const inst{stack.back().inst};
+        const IR::Opcode op{inst->GetOpcode()};
+        const bool source{is_cbuf(op) || IsGlobalMemory(*inst)};
+        const IR::Inst* child{};
+        while (!source && !child && stack.back().next < inst->NumArgs()) {
+            const IR::Value arg{inst->Arg(stack.back().next++)};
+            if (arg.IsImmediate()) {
+                continue;
+            }
+            const IR::Inst* const a{arg.InstRecursive()};
+            if (!cache.contains(a) && !walking.contains(a)) {
+                child = a;
+            }
+        }
+        if (child) {
+            stack.push_back({child, first_arg(child->GetOpcode())});
+            walking.insert(child);
+            continue;
+        }
+        AddrOrigins o;
+        if (is_cbuf(op)) {
+            o.cbuf = true;
+        } else if (IsGlobalMemory(*inst)) {
+            o.load = true;
+        } else {
+            const size_t first{first_arg(op)};
+            const bool joins{op == IR::Opcode::Phi || first == 1};
+            bool cbuf_only{}, from_memory{};
+            o.branch = joins;
+            for (size_t i = first; i < inst->NumArgs(); ++i) {
+                const IR::Value arg{inst->Arg(i)};
+                if (arg.IsImmediate()) {
+                    continue;
+                }
+                const auto it{cache.find(arg.InstRecursive())};
+                if (it == cache.end()) {
+                    continue;
+                }
+                const AddrOrigins& side{it->second};
+                o.cbuf |= side.cbuf;
+                o.load |= side.load;
+                o.branch |= side.branch;
+                o.split |= side.split;
+                cbuf_only |= side.cbuf && !side.load;
+                from_memory |= side.load;
+            }
+            o.split |= joins && cbuf_only && from_memory;
+        }
+        cache.emplace(inst, o);
+        walking.erase(inst);
+        stack.pop_back();
+    }
+    return cache[top];
+}
+
+bool MixesLoadedPointer(const IR::Value& value) {
+    if (value.IsImmediate()) {
+        return false;
+    }
+    std::vector<const IR::Inst*> todo{value.InstRecursive()};
+    std::unordered_set<const IR::Inst*> seen;
+    bool merge{}, loaded{};
+    while (!todo.empty() && seen.size() < 96) {
+        const IR::Inst* const inst{todo.back()};
+        todo.pop_back();
+        if (!seen.insert(inst).second) {
+            continue;
+        }
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::Phi:
+        case IR::Opcode::SelectU32:
+        case IR::Opcode::SelectU64:
+            merge = true;
+            break;
+        case IR::Opcode::LoadStorage32:
+        case IR::Opcode::LoadStorage64:
+        case IR::Opcode::LoadStorage128:
+        case IR::Opcode::LoadGlobal32:
+        case IR::Opcode::LoadGlobal64:
+        case IR::Opcode::LoadGlobal128:
+            loaded = true;
+            continue;
+        default:
+            break;
+        }
+        for (size_t i = 0; i < inst->NumArgs(); ++i) {
+            const IR::Value arg{inst->Arg(i)};
+            if (!arg.IsImmediate()) {
+                todo.push_back(arg.InstRecursive());
+            }
+        }
+    }
+    return merge && loaded;
+}
+
 /// Collects the storage buffer used by a global memory instruction and the instruction itself.
 /// Returns false when the access stays global without a buffer.
 bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, Environment& env,
-                           const TrackingConditions& conditions) {
-    // NVN puts storage buffers in a specific range, we have to bias towards these addresses to
-    // avoid getting false positives
-    static constexpr Bias nvn_bias{
-        .index = 0,
-        .offset_begin = 0x100,
-        .offset_end = 0x700,
-        .alignment = 16,
-    };
+                           const TrackingConditions& conditions, const Bias& active_bias) {
     // Track the low address of the instruction
     const std::optional<LowAddrInfo> low_addr_info{TrackLowAddress(&inst)};
     if (!low_addr_info) {
         // Failed to track the low address, use NVN fallbacks
         return false;
     }
+    static const int gm_legacy_env = [] {
+        const char* const v = std::getenv("EDEN_NX2_GM_LEGACY");
+        return (v && *v) ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    const bool gm_legacy =
+        env.HasNativeInstructions() &&
+        (gm_legacy_env >= 0 ? (gm_legacy_env != 0)
+                            : (Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL));
+    if (gm_legacy && env.ShaderStage() == Stage::Compute) {
+        const IR::Opcode op{inst.GetOpcode()};
+        if ((op == IR::Opcode::LoadGlobal32 || op == IR::Opcode::LoadGlobal64 ||
+             op == IR::Opcode::LoadGlobal128) &&
+            MixesLoadedPointer(low_addr_info->value)) {
+            return false;
+        }
+    }
     // First try to find storage buffers in the NVN address
     const IR::U32 low_addr{low_addr_info->value};
-    const std::optional<StorageBufferAddr> paired_pointer{
-        TrackPointerAddend(*low_addr_info, info.iterator_words, conditions)};
-    std::optional<StorageBufferAddr> storage_buffer{paired_pointer};
-    const bool native = env.IsNativeProgram();
+    std::optional<StorageBufferAddr> paired_pointer;
+    std::optional<StorageBufferAddr> storage_buffer;
+    const bool native = !gm_legacy && env.IsNativeProgram();
+    if (!gm_legacy) {
+        paired_pointer = TrackPointerAddend(*low_addr_info, info.iterator_words, conditions);
+        storage_buffer = paired_pointer;
+    }
     if (native && storage_buffer &&
         !env.IsCbufStorageBufferPointer(storage_buffer->index, storage_buffer->offset)) {
         storage_buffer.reset();
@@ -1471,30 +1615,38 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         }
         storage_buffer = paired_pointer;
     }
-    const auto cached_track = [&](const Bias* bias, auto& cache, auto& exhausted) {
+    const auto cached_track = [&](const Bias* bias, auto& cache, auto& exhausted,
+                                  bool skip_c1 = false) {
         if (low_addr.IsImmediate()) {
-            return Track(low_addr, bias, exhausted);
+            return Track(low_addr, bias, exhausted, skip_c1);
         }
         const IR::Inst* const start{low_addr.InstRecursive()};
         if (const auto it = cache.find(start); it != cache.end()) {
             return it->second;
         }
-        const std::optional<StorageBufferAddr> result{Track(low_addr, bias, exhausted)};
+        const std::optional<StorageBufferAddr> result{Track(low_addr, bias, exhausted, skip_c1)};
         cache.emplace(start, result);
         return result;
     };
-    if (!storage_buffer) {
+    const bool skip_c1 = gm_legacy || env.HasNativeInstructions();
+    if (!gm_legacy && !storage_buffer) {
         storage_buffer = TrackPointerAddend(*low_addr_info, info.iterator_words, conditions, true);
     }
-    if (!storage_buffer) {
-        storage_buffer = TrackAddend(low_addr);
+    if (!gm_legacy && !storage_buffer) {
+        storage_buffer = TrackAddend(low_addr, skip_c1);
     }
     if (!storage_buffer) {
-        storage_buffer = cached_track(&nvn_bias, info.biased_tracks, info.biased_exhausted);
+        storage_buffer = cached_track(&active_bias, info.biased_tracks, info.biased_exhausted);
     }
     if (!storage_buffer) {
-        // If it fails, track without a bias
-        storage_buffer = cached_track(nullptr, info.unbiased_tracks, info.unbiased_exhausted);
+        // If it fails, track without a bias (for native Ampere & gm_legacy: skip c1 user constant
+        // offsets so scalar terms in c[1] are never bound as storage buffer addresses)
+        if (skip_c1) {
+            storage_buffer = cached_track(nullptr, info.unbiased_no_c1_tracks,
+                                          info.unbiased_no_c1_exhausted, true);
+        } else {
+            storage_buffer = cached_track(nullptr, info.unbiased_tracks, info.unbiased_exhausted);
+        }
         if (!storage_buffer) {
             // If that also fails, use NVN fallbacks
             LOG_WARNING(Shader, "Storage buffer failed to track, using global memory fallbacks");
@@ -1542,7 +1694,7 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         int drivers = 0;
         bool chosen_among = false;
         for (const StorageBufferAddr& w : words) {
-            if (MeetsBias(w, nvn_bias) && Common::IsAligned(w.offset, nvn_bias.alignment)) {
+            if (MeetsBias(w, active_bias) && Common::IsAligned(w.offset, active_bias.alignment)) {
                 if (!driver || driver->offset != w.offset) {
                     ++drivers;
                 }
@@ -1568,6 +1720,26 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                          env.StartAddress(), storage_buffer->index, storage_buffer->offset, driver->offset);
             }
             storage_buffer = driver;
+        }
+    }
+    if (gm_legacy) {
+        const AddrOrigins origins{Origins(inst.Arg(0), info.origins)};
+        const bool geometry_stage = env.ShaderStage() != Stage::Compute &&
+                                    env.ShaderStage() != Stage::Fragment;
+        if (storage_buffer->index != 0 && geometry_stage && origins.load) {
+            return false;
+        }
+        if (origins.split && info.bind_competing_loaded && IsRuntimeRoutable(inst)) {
+            info.competing_loaded_bound = true;
+            info.set.insert(*storage_buffer);
+            if (IsGlobalMemoryWrite(inst)) {
+                info.writes.insert(*storage_buffer);
+                info.unbounded_writes.insert(*storage_buffer);
+            }
+            if (IsGlobalAtomic(inst)) {
+                info.atomics.insert(*storage_buffer);
+            }
+            return true;
         }
     }
     // Collect storage buffer and the instruction
@@ -2191,6 +2363,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         return;
     }
     const size_t max_ssbos{StorageBufferLimit(host_info)};
+    // The pointer tracker and descriptor collection must agree on the driver's c0 table.
+    Bias active_bias{.index = 0, .offset_begin = 0x100, .offset_end = 0x700, .alignment = 16};
+    if (env.ShaderStage() == Stage::Compute && env.HasNativeInstructions()) {
+        active_bias.offset_begin = program.info.nvn_buffer_base;
+        active_bias.offset_end = active_bias.offset_begin + 16 * program.info.nvn_buffer_count;
+    }
     TrackingConditions conditions{program};
     StorageInfo info;
     // Without 64-bit integers the backend cannot route global accesses among bound buffers.
@@ -2204,7 +2382,7 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                     continue;
                 }
                 conditions.current = block;
-                const bool bound{CollectStorageBuffers(*block, inst, info, env, conditions)};
+                const bool bound{CollectStorageBuffers(*block, inst, info, env, conditions, active_bias)};
                 info.untracked_writes |= !bound && IsGlobalMemoryWrite(inst);
             }
         }

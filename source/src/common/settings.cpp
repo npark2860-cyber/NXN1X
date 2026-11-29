@@ -29,10 +29,6 @@
 #include "common/npu_fg_settings.h"
 #include "common/time_zone.h"
 
-#if defined(__linux__ ) && defined(ARCHITECTURE_arm64)
-#include <unistd.h>
-#endif
-
 namespace Settings {
 
 // Clang 14 and earlier have errors when explicitly instantiating these classes
@@ -209,11 +205,7 @@ bool IsFastmemEnabled() {
         return bool(values.cpuopt_fastmem);
     else if (values.cpu_accuracy.GetValue() == CpuAccuracy::Unsafe)
         return bool(values.cpuopt_unsafe_host_mmu);
-#if defined(__linux__) && defined(ARCHITECTURE_arm64)
-    // Only 4kb systems support host MMU right now
-    // TODO: Support this
-    return getpagesize() == 4096;
-#elif !defined(__APPLE__) && !defined(__ANDROID__) && !defined(_WIN32) && !defined(__linux__) && !defined(__FreeBSD__)
+#if !defined(__APPLE__) && !defined(_WIN32) && !defined(__FreeBSD__)
     return false;
 #else
     return true;
@@ -222,7 +214,8 @@ bool IsFastmemEnabled() {
 
 static bool is_nce_enabled = false;
 
-void SetNceEnabled(bool is_39bit) {
+void SetNceEnabled([[maybe_unused]] bool is_39bit) {
+#ifdef HAS_NCE
     const bool is_nce_selected = values.cpu_backend.GetValue() == CpuBackend::Nce;
     if (is_nce_selected && !IsFastmemEnabled()) {
         LOG_WARNING(Common, "Fastmem is required to natively execute code in a performant manner, "
@@ -234,6 +227,7 @@ void SetNceEnabled(bool is_39bit) {
             "Program does not utilize 39-bit address space, unable to natively execute code");
     }
     is_nce_enabled = IsFastmemEnabled() && is_nce_selected && is_39bit;
+#endif
 }
 
 bool IsNceEnabled() {

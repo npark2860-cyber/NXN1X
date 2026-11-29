@@ -87,6 +87,9 @@ constexpr std::array SlowNames{
     "nvnQueueFinish",            "nvnQueuePresentTexture",     "nvnQueueAcquireTexture",  "nvnWindowInitialize",
     "nvnWindowFinalize",         "nvnWindowAcquireTexture",    "nvnMemoryPoolInitialize", "nvnTextureReadTexels",
     "nvnTextureReadTexelsStrided", "nvnTextureInvalidateTexels", "nvnSyncWait",
+    // makes an nvmap handle at the first texture of a pool (LockForMapDeviceAddressSpace may wait on the page table lock): on the H gate the
+    // guest thread came back with an empty NCE TLS slot and the gate's unlock wrote to 0x18 (Jamboree 11-29, Astra)
+    "nvnTextureGetNvRmSurfaceNVX",
 };
 
 // What an entry puts in x16, laid out as the host's nvn_slot_t: the count at +0, the function at +8
@@ -733,11 +736,6 @@ static void ReadSdkVersion(std::span<const u8> image) {
         }
     }
     nvnh_set_sdk_major(major);
-    {   // s69: the NVN path skips draws whose Eden pipeline is still being built when the (per-game) asynchronous shader option is on
-        const bool async = Settings::values.use_asynchronous_shaders.GetValue();
-        nvnh_set_eden_async(async ? 1 : 0);
-        LOG_INFO(Core, "s69: use_asynchronous_shaders = {} for the NVN path (DM_VK_EDEN_ASYNC overrides)", async ? 1 : 0);
-    }
     if (major != 0) {
         LOG_INFO(Core, "z1: sdk module: NintendoSDK nnSdk-{} (major {}): NVN device API {}", shown, major, major <= 10 ? "53.313" : "55.15");
     } else {

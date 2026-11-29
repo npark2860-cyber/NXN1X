@@ -81,11 +81,8 @@ void ReleaseLoop(std::stop_token stop) {
             next = g.releases.front();
         }
         MasterSemaphore& semaphore = g.scheduler->GetMasterSemaphore();
-        while (!semaphore.IsFree(next.tick) && !stop.stop_requested()) {
-            semaphore.Refresh();
-            if (!semaphore.IsFree(next.tick)) {
-                std::this_thread::sleep_for(std::chrono::microseconds(250));
-            }
+        if (!semaphore.IsFree(next.tick) && !stop.stop_requested()) {
+            semaphore.Wait(next.tick);
         }
         if (stop.stop_requested()) {
             return;
@@ -213,7 +210,9 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
                 .image = dst,
                 .subresourceRange = range,
             };
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, after);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, after);
         });
         g.fresh = false;
         g.copied_ticket = config.nvn_ticket;

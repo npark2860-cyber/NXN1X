@@ -71,12 +71,7 @@ struct Memory::Impl {
             current_page_table->fastmem_arena = nullptr;
         }
 
-#ifdef __ANDROID__
-        heap_tracker.emplace(system.DeviceMemory().buffer);
-        host_buffer = std::addressof(*heap_tracker);
-#else
         host_buffer = std::addressof(system.DeviceMemory().buffer);
-#endif
     }
 
     void MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,
@@ -1045,12 +1040,7 @@ struct Memory::Impl {
     std::mutex sys_core_guard;
     std::mutex read_guard_mutex;
     Common::VirtualBuffer<u64> read_guard_bits;
-#ifdef __ANDROID__
-    std::optional<Common::HeapTracker> heap_tracker;
-    Common::HeapTracker* host_buffer{};
-#else
     Common::HostMemory* host_buffer{};
-#endif
 };
 
 Memory::Memory(Core::System& system_) : system{system_} {
@@ -1141,7 +1131,7 @@ u64 Memory::Read64(const Common::ProcessAddress addr) {
 
 void Memory::Write8(Common::ProcessAddress addr, u8 data) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a: written through the backing view: the write watch is told first, as WriteBlock does
 #endif
     impl->Write8(addr, data);
@@ -1149,7 +1139,7 @@ void Memory::Write8(Common::ProcessAddress addr, u8 data) {
 
 void Memory::Write16(Common::ProcessAddress addr, u16 data) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
 #endif
     impl->Write16(addr, data);
@@ -1157,7 +1147,7 @@ void Memory::Write16(Common::ProcessAddress addr, u16 data) {
 
 void Memory::Write32(Common::ProcessAddress addr, u32 data) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
 #endif
     impl->Write32(addr, data);
@@ -1165,7 +1155,7 @@ void Memory::Write32(Common::ProcessAddress addr, u32 data) {
 
 void Memory::Write64(Common::ProcessAddress addr, u64 data) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as Write8)
 #endif
     impl->Write64(addr, data);
@@ -1173,7 +1163,7 @@ void Memory::Write64(Common::ProcessAddress addr, u64 data) {
 
 bool Memory::WriteExclusive8(Common::ProcessAddress addr, u8 data, u8 expected) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     const bool stored = impl->WriteExclusive8(addr, data, expected);
     if (stored) Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a: a store that happened marks its page (a failed one wrote nothing)
     return stored;
@@ -1184,7 +1174,7 @@ bool Memory::WriteExclusive8(Common::ProcessAddress addr, u8 data, u8 expected) 
 
 bool Memory::WriteExclusive16(Common::ProcessAddress addr, u16 data, u16 expected) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     const bool stored = impl->WriteExclusive16(addr, data, expected);
     if (stored) Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
     return stored;
@@ -1195,7 +1185,7 @@ bool Memory::WriteExclusive16(Common::ProcessAddress addr, u16 data, u16 expecte
 
 bool Memory::WriteExclusive32(Common::ProcessAddress addr, u32 data, u32 expected) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     const bool stored = impl->WriteExclusive32(addr, data, expected);
     if (stored) Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
     return stored;
@@ -1206,7 +1196,7 @@ bool Memory::WriteExclusive32(Common::ProcessAddress addr, u32 data, u32 expecte
 
 bool Memory::WriteExclusive64(Common::ProcessAddress addr, u64 data, u64 expected) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     const bool stored = impl->WriteExclusive64(addr, data, expected);
     if (stored) Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
     return stored;
@@ -1217,7 +1207,7 @@ bool Memory::WriteExclusive64(Common::ProcessAddress addr, u64 data, u64 expecte
 
 bool Memory::WriteExclusive128(Common::ProcessAddress addr, u128 data, u128 expected) {
 #ifdef HAS_NCE
-    Core::NvnLayer::ObserveGuestWrite(GetInteger(addr), sizeof(data));
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(addr), sizeof(data));
     const bool stored = impl->WriteExclusive128(addr, data, expected);
     if (stored) Core::NvnLayer::BeforeGuestWrite(GetInteger(addr), sizeof(data));   // stage2a (as WriteExclusive8)
     return stored;
@@ -1253,6 +1243,7 @@ u8* Memory::GetSpan(const VAddr src_addr, const std::size_t size) {
 bool Memory::WriteBlock(const Common::ProcessAddress dest_addr, const void* src_buffer,
                         const std::size_t size) {
 #ifdef HAS_NCE
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(dest_addr), size);
     Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
 #endif
     return impl->WriteBlockImpl(dest_addr, src_buffer, size, false);
@@ -1261,6 +1252,7 @@ bool Memory::WriteBlock(const Common::ProcessAddress dest_addr, const void* src_
 bool Memory::WriteBlockUnsafe(const Common::ProcessAddress dest_addr, const void* src_buffer,
                               const std::size_t size) {
 #ifdef HAS_NCE
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(dest_addr), size);
     Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
 #endif
     return impl->WriteBlockImpl(dest_addr, src_buffer, size, true);
@@ -1269,6 +1261,7 @@ bool Memory::WriteBlockUnsafe(const Common::ProcessAddress dest_addr, const void
 bool Memory::CopyBlock(Common::ProcessAddress dest_addr, Common::ProcessAddress src_addr,
                        const std::size_t size) {
 #ifdef HAS_NCE
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(dest_addr), size);
     Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
 #endif
     return impl->CopyBlock(dest_addr, src_addr, size);
@@ -1276,6 +1269,7 @@ bool Memory::CopyBlock(Common::ProcessAddress dest_addr, Common::ProcessAddress 
 
 bool Memory::ZeroBlock(Common::ProcessAddress dest_addr, const std::size_t size) {
 #ifdef HAS_NCE
+    Core::NvnLayer::AcquireGuestWrite(GetInteger(dest_addr), size);
     Core::NvnLayer::BeforeGuestWrite(GetInteger(dest_addr), size);
 #endif
     return impl->ZeroBlock(dest_addr, size);
@@ -1341,21 +1335,11 @@ bool Memory::InvalidateNCE(Common::ProcessAddress vaddr, size_t size) {
         impl->InvalidateGPUMemory(ptr, size);
     }
 
-#ifdef __ANDROID__
-    if (!rasterizer && mapped) {
-        impl->host_buffer->DeferredMapSeparateHeap(GetInteger(vaddr));
-    }
-#endif
-
     return mapped && ptr != nullptr;
 }
 
 bool Memory::InvalidateSeparateHeap(void* fault_address) {
-#ifdef __ANDROID__
-    return impl->host_buffer->DeferredMapSeparateHeap(static_cast<u8*>(fault_address));
-#else
     return false;
-#endif
 }
 
 } // namespace Core::Memory

@@ -51,6 +51,8 @@ extern "C" {
 #define COMPILED_HAS_SSE41 0
 #endif
 
+extern "C" __attribute__((weak)) void nvnh_vic_output_written(void);   // host dm/windows/gfx_vk_tex.c (NXN1X)
+
 namespace Tegra::Host1x {
 namespace {
 
@@ -166,6 +168,10 @@ void Vic::Execute() noexcept {
     default:
         UNIMPLEMENTED_MSG("Unknown video pixel format {}", format.Value());
         break;
+    }
+    // NXN1X NVN mode: the host NVN layer reloads the textures VIC writes movie frames into (gfx_vk_tex.c nvnh_vic_output_written; a no-op without them)
+    if (nvnh_vic_output_written) {
+        nvnh_vic_output_written();
     }
 }
 

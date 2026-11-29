@@ -1417,8 +1417,8 @@ void MainWindow::InitializeHotkeys() {
     });
 
     // fgtoggle (11-21, NPARK: as SnapRyu's F10): frame generation on and off while the game runs. The presenter reads the setting at every present
-    // (nvn_streamline.cpp OpticalTarget, BeforePresent, nvn_fg_collecting); DLSS-G itself is loaded only when the setting was on at the start, so a run started
-    // with it off gets the optical interpolation from F10. The overlay's FG row shows the state; the setting is not saved by this key
+    // (nvn_streamline.cpp OpticalTarget, BeforePresent, nvn_fg_collecting). DLSS-G is loaded at the start whenever the source allows it (nvn_streamline.cpp
+    // Open), so F10 turns it on in a run started with it off. The overlay's FG row shows the state; the setting is not saved by this key
     connect_shortcut(QStringLiteral("Toggle Frame Generation"), [] {
         const bool on = !Settings::dlss_frame_generation.GetValue();
         Settings::dlss_frame_generation.SetValue(on);
@@ -1825,17 +1825,10 @@ void MainWindow::SetupPrepareForSleep() {
 #ifdef __unix__
     if (auto bus = QDBusConnection::systemBus(); bus.isConnected()) {
         // See https://github.com/ConsoleKit2/ConsoleKit2/issues/150
-#ifdef __linux__
-        const auto dbus_logind_service = QStringLiteral("org.freedesktop.login1");
-        const auto dbus_logind_path = QStringLiteral("/org/freedesktop/login1");
-        const auto dbus_logind_manager_if = QStringLiteral("org.freedesktop.login1.Manager");
-        // const auto dbus_logind_session_if = QStringLiteral("org.freedesktop.login1.Session");
-#else
         const auto dbus_logind_service = QStringLiteral("org.freedesktop.ConsoleKit");
         const auto dbus_logind_path = QStringLiteral("/org/freedesktop/ConsoleKit/Manager");
         const auto dbus_logind_manager_if = QStringLiteral("org.freedesktop.ConsoleKit.Manager");
         // const auto dbus_logind_session_if = QStringLiteral("org.freedesktop.ConsoleKit.Session");
-#endif
         const bool success = bus.connect(dbus_logind_service, dbus_logind_path,
                                          dbus_logind_manager_if, QStringLiteral("PrepareForSleep"),
                                          QStringLiteral("b"), this, SLOT(OnPrepareForSleep(bool)));

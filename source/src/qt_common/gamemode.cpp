@@ -20,11 +20,7 @@ void Start() noexcept {
     if (UISettings::values.enable_gamemode) {
 #ifdef __unix__
         if (gamemode_request_start() < 0) {
-#ifdef __linux__
-            LOG_WARNING(Frontend, "{}", gamemode_error_string());
-#else
             LOG_INFO(Frontend, "{}", gamemode_error_string());
-#endif
         } else {
             LOG_INFO(Frontend, "Done");
         }
@@ -37,11 +33,7 @@ void Stop() noexcept {
     if (UISettings::values.enable_gamemode) {
 #ifdef __unix__
         if (gamemode_request_end() < 0) {
-#ifdef __linux__
-            LOG_WARNING(Frontend, "{}", gamemode_error_string());
-#else
             LOG_INFO(Frontend, "{}", gamemode_error_string());
-#endif
         } else {
             LOG_INFO(Frontend, "Done");
         }

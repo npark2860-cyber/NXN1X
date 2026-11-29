@@ -11,6 +11,8 @@
 !/docs/
 !/design/
 !/tools/
+!/RUN_DRAWDIFF_NVN.cmd
+!/RUN_DRAWDIFF_EMU.cmd
 
 # dependency caches and build trees
 /tools/cpm/
@@ -63,3 +65,8 @@ desktop.ini
 /docs/nvn-memory/
 /docs/lsfg-audit-*/
 /tools/build_turnip_*
+
+# source folders whose names match the patterns above (a clean checkout of v2.1 could not configure: audio_core/out was never committed)
+!/source/src/audio_core/out/
+!/source/docs/build/
+!/source/docs/user/

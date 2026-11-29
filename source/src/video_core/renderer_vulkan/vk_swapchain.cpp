@@ -13,6 +13,7 @@
 #include <android/api-level.h>
 #endif
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -72,12 +73,37 @@ bool SwapchainWaitFlushes() {
 }
 #endif
 
-VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats) {
+bool WantsHdrSwapchain() {
+    const auto mode = Settings::values.hdr_mode.GetValue();
+    if (mode == Settings::HdrMode::Off) {
+        return false;
+    }
+    if (mode == Settings::HdrMode::On) {
+        return true;
+    }
+    const auto info = Common::DisplayHdrMonitor::Instance().Current();
+    return info && info->hdr_enabled;
+}
+
+VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats, bool want_hdr,
+                                           bool& out_hdr_available, bool& out_is_hdr) {
+    out_hdr_available = false;
+    out_is_hdr = false;
     if (formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED) {
         VkSurfaceFormatKHR format;
         format.format = VK_FORMAT_B8G8R8A8_UNORM;
         format.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
         return format;
+    }
+    const auto hdr_found = std::find_if(formats.begin(), formats.end(), [](const auto& format) {
+        return (format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                format.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+               format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    });
+    out_hdr_available = hdr_found != formats.end();
+    if (want_hdr && out_hdr_available) {
+        out_is_hdr = true;
+        return *hdr_found;
     }
     const auto& found = std::find_if(formats.begin(), formats.end(), [](const auto& format) {
         return format.format == VK_FORMAT_B8G8R8A8_UNORM &&
@@ -177,7 +203,10 @@ Swapchain::Swapchain(
     Create(surface, width_, height_);
 }
 
-Swapchain::~Swapchain() = default;
+Swapchain::~Swapchain() {
+    Common::DisplayHdrMonitor::Instance().SetPresentingHdr(false);
+    Destroy();
+}
 
 void Swapchain::Create(
     VkSurfaceKHR_T* surface_,
@@ -288,6 +317,7 @@ bool Swapchain::AcquireNextImage() {
 }
 
 bool Swapchain::Present(VkSemaphore render_semaphore) {
+    UpdateHdrMetadata(false);
     const auto present_queue{device.GetPresentQueue()};
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -350,20 +380,21 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                                  VK_PRESENT_MODE_FIFO_RELAXED_KHR) != present_modes.end();
 
     const VkCompositeAlphaFlagBitsKHR alpha_flags{ChooseAlphaFlags(capabilities)};
-    surface_format = ChooseSwapSurfaceFormat(formats);
+    hdr_monitor_gen = Common::DisplayHdrMonitor::Instance().Generation();
+    surface_format = ChooseSwapSurfaceFormat(formats, WantsHdrSwapchain(), hdr_available, is_hdr);
     present_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
 
     u32 requested_image_count{capabilities.minImageCount + 1};
-    // Ensure Triple buffering if possible.
+    // Request 4 swapchain images where allowed so Windows 11 DWM DirectFlip never stalls AcquireNextImageKHR at 60 FPS.
     if (capabilities.maxImageCount > 0) {
         if (requested_image_count > capabilities.maxImageCount) {
             requested_image_count = capabilities.maxImageCount;
         } else {
             requested_image_count =
-                (std::max)(requested_image_count, (std::min)(3U, capabilities.maxImageCount));
+                (std::max)(requested_image_count, (std::min)(4U, capabilities.maxImageCount));
         }
     } else {
-        requested_image_count = (std::max)(requested_image_count, 3U);
+        requested_image_count = (std::max)(requested_image_count, 4U);
     }
     VkSwapchainCreateInfoKHR swapchain_ci{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -387,7 +418,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 #endif
         .compositeAlpha = alpha_flags,
         .presentMode = present_mode,
-        .clipped = VK_FALSE,
+        .clipped = VK_TRUE,
         .oldSwapchain = VkSwapchainKHR{},
     };
     const u32 graphics_family{device.GetGraphicsFamily()};
@@ -398,8 +429,9 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         swapchain_ci.queueFamilyIndexCount = static_cast<u32>(queue_indices.size());
         swapchain_ci.pQueueFamilyIndices = queue_indices.data();
     }
-    // According to Vulkan spec, when using VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR,
-    // the base format (imageFormat) MUST be included in pViewFormats
+    // According to Vulkan spec (VUID-VkSwapchainCreateInfoKHR-pNext-04099), mutable view formats
+    // must be size-compatible with swapchain_ci.imageFormat. Only attach 8-bit BGRA/RGBA mutable
+    // formats on SDR swapchains; HDR10 (A2B10G10R10_UNORM_PACK32) uses its native 10-bit format.
     const std::array view_formats{
         swapchain_ci.imageFormat,  // Base format MUST be first
         VK_FORMAT_B8G8R8A8_UNORM,
@@ -415,7 +447,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         .viewFormatCount = static_cast<u32>(view_formats.size()),
         .pViewFormats = view_formats.data(),
     };
-    if (device.IsKhrSwapchainMutableFormatEnabled()) {
+    if (!is_hdr && device.IsKhrSwapchainMutableFormatEnabled()) {
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
     }
@@ -429,12 +461,43 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 
     images = swapchain.GetImages();
     image_count = static_cast<u32>(images.size());
+    if (is_hdr) {
+        image_view_format = surface_format.format;
+    } else {
 #ifdef __ANDROID__
-    // Android is already ordered the same as Switch.
-    image_view_format = VK_FORMAT_R8G8B8A8_UNORM;
+        // Android is already ordered the same as Switch.
+        image_view_format = VK_FORMAT_R8G8B8A8_UNORM;
 #else
-    image_view_format = VK_FORMAT_B8G8R8A8_UNORM;
+        image_view_format = VK_FORMAT_B8G8R8A8_UNORM;
 #endif
+    }
+    CreateImageViews();
+    Common::DisplayHdrMonitor::Instance().SetPresentingHdr(is_hdr);
+    applied_hdr_peak = 0;
+    applied_hdr_white = 0;
+    UpdateHdrMetadata(true);
+    LOG_INFO(Render_Vulkan,
+             "Swapchain configured: {}x{}, images={}, format={}, colorSpace={}, hdr10={} (available={})",
+             extent.width, extent.height, image_count, static_cast<int>(surface_format.format),
+             static_cast<int>(surface_format.colorSpace), is_hdr, hdr_available);
+}
+
+void Swapchain::CreateImageViews() {
+    image_views.clear();
+    image_views.reserve(image_count);
+    for (std::size_t i = 0; i < image_count; ++i) {
+        image_views.push_back(device.GetLogical().CreateImageView({
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = images[i],
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = surface_format.format,
+            .components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                           VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        }));
+    }
 }
 
 void Swapchain::CreateSemaphores() {
@@ -450,12 +513,54 @@ void Swapchain::Destroy() {
     frame_index = 0;
     present_semaphores.clear();
     render_semaphores.clear();
+    image_views.clear();
     swapchain.reset();
 }
 
 bool Swapchain::NeedsPresentModeUpdate() const {
     const auto requested_mode = ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed);
     return present_mode != requested_mode;
+}
+
+bool Swapchain::NeedsHdrUpdate() const {
+    const bool want = WantsHdrSwapchain();
+    if (want && !is_hdr) {
+        return hdr_available ||
+               Common::DisplayHdrMonitor::Instance().Generation() != hdr_monitor_gen;
+    }
+    if (!want && is_hdr) {
+        return true;
+    }
+    return false;
+}
+
+void Swapchain::UpdateHdrMetadata(bool force) {
+    if (!is_hdr || !device.IsExtHdrMetadataSupported() || !swapchain) {
+        return;
+    }
+    const auto out = Common::ResolveHdrOutput(
+        Common::DisplayHdrMonitor::Instance().Current(), Settings::HdrMode::On,
+        Settings::values.hdr_peak_luminance.GetValue(),
+        Settings::values.hdr_reference_white.GetValue());
+    if (!force && out.peak_luminance == applied_hdr_peak &&
+        out.reference_white == applied_hdr_white) {
+        return;
+    }
+    applied_hdr_peak = out.peak_luminance;
+    applied_hdr_white = out.reference_white;
+    const VkHdrMetadataEXT metadata{
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .pNext = nullptr,
+        .displayPrimaryRed = {0.708f, 0.292f},
+        .displayPrimaryGreen = {0.170f, 0.797f},
+        .displayPrimaryBlue = {0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = static_cast<float>(out.peak_luminance),
+        .minLuminance = 0.001f,
+        .maxContentLightLevel = static_cast<float>(out.peak_luminance),
+        .maxFrameAverageLightLevel = static_cast<float>(out.reference_white),
+    };
+    device.GetLogical().SetHdrMetadataEXT(*swapchain, metadata);
 }
 
 } // namespace Vulkan

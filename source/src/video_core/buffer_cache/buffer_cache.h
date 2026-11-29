@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/shader_bisect.h"
 #include "common/range_sets.inc"
 #include "video_core/buffer_cache/buffer_cache_base.h"
+#include "video_core/drawdiff.h"
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/texture_cache/util.h"
@@ -489,6 +490,14 @@ bool BufferCache<P>::DMACopy(GPUVAddr src_address, GPUVAddr dest_address, u64 am
     Tegra::Memory::DeviceGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite>
         tmp(device_memory, *cpu_src_address, amount, &tmp_buffer);
     tmp.SetAddressAndSize(*cpu_dest_address, amount);
+    if constexpr (!IS_OPENGL) {
+        if (observe_query_copies) [[unlikely]] {
+            if (gpu_memory->IsContinuousRange(src_address, amount) &&
+                gpu_memory->IsContinuousRange(dest_address, amount)) {
+                dd_report_copy(DD_EMU, *cpu_src_address, *cpu_dest_address, amount);
+            }
+        }
+    }
     return true;
 }
 
@@ -511,6 +520,11 @@ bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
     Buffer& dest_buffer = slot_buffers[buffer];
     const u32 offset = dest_buffer.Offset(*cpu_dst_address);
     runtime.ClearBuffer(dest_buffer, offset, size, value);
+    if constexpr (!IS_OPENGL) {
+        if (observe_query_copies) [[unlikely]] {
+            dd_report_overwrite(DD_EMU, *cpu_dst_address, size);
+        }
+    }
     dest_buffer.MarkUsage(offset, size);
 #if NXN1X_DIAGNOSTICS
     BufTrace::HostWrote(*cpu_dst_address, size, frame_tick);
@@ -1128,11 +1142,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
     const BufTrace::KindScope buf_trace_kind{BufTrace::Kind::Vertex};
 #endif
 
-#ifdef __ANDROID__
-    const bool use_optimized_vertex_buffers = Settings::values.use_optimized_vertex_buffers.GetValue();
-#else
     constexpr bool use_optimized_vertex_buffers = true;
-#endif
 
     if (use_optimized_vertex_buffers) {
         auto& flags = maxwell3d->dirty.flags;
@@ -1322,6 +1332,11 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
         // EDEN_UB_KEEP: bytes as they were when this draw's command list was pushed.
         Common::UbKeep::FastRead(device_addr, span.data(), size);
+        if constexpr (!IS_OPENGL) {
+            if (observed_uniform_uploads) [[unlikely]] {
+                (*observed_uniform_uploads)[stage][index] = span;
+            }
+        }
         if (cgt_op != 0) [[unlikely]] {
             // STREAM_WRITTEN: the bytes this draw's shader reads from the stream buffer.
             Common::CGT::UbFast(cgt_op, static_cast<u32>(stage), index, binding_index, device_addr,
@@ -1330,6 +1345,11 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         return;
     }
     // Classic cached path
+    if constexpr (!IS_OPENGL) {
+        if (observed_uniform_uploads) [[unlikely]] {
+            (*observed_uniform_uploads)[stage][index] = {};
+        }
+    }
     const bool synced = SynchronizeBuffer(buffer, device_addr, size);
     if (synced) {
         ++channel_state->uniform_cache_hits[0];

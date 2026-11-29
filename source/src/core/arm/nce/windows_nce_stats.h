@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <mutex>
@@ -20,6 +19,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "core/arm/nce/diagnostics.h"
 
 namespace Core::NCE::Stats {
 
@@ -96,15 +96,9 @@ inline void RecordTrapSite(u64 pc, u32 instruction) {
 }
 inline std::atomic<s64> g_last_report_ns{0};
 
-[[nodiscard]] inline s64 SteadyNanos() noexcept {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 // Returns 0 when disabled so callers can unconditionally compute Now() deltas.
 [[nodiscard]] inline u64 Now() noexcept {
-    return Enabled() ? static_cast<u64>(SteadyNanos()) : 0;
+    return Enabled() ? static_cast<u64>(Diagnostics::SteadyClockNanoseconds()) : 0;
 }
 
 inline void Add(Counter counter, u64 value = 1) noexcept {
@@ -126,7 +120,7 @@ inline void MaybeReport() noexcept {
         return;
     }
     constexpr s64 Interval = 1'000'000'000;
-    const s64 now = SteadyNanos();
+    const s64 now = Diagnostics::SteadyClockNanoseconds();
     s64 next = g_next_report_ns.load(std::memory_order_relaxed);
     if (now < next) {
         return;

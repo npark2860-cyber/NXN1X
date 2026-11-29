@@ -24,8 +24,7 @@ enum class WindowSystemType {
     X11,
     Wayland,
     Cocoa,
-    Android,
-    Xcb,
+    Xcb = 6,
 };
 
 /**

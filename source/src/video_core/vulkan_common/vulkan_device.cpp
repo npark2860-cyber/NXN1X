@@ -831,6 +831,32 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                  loaded_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME));
     }
 
+    const bool has_bary_khr =
+        supported_extensions.contains(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    const bool has_bary_nv =
+        !has_bary_khr &&
+        supported_extensions.contains(VK_NV_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    if (has_bary_khr || has_bary_nv) {
+        fragment_shader_barycentric = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+            .pNext = nullptr,
+        };
+        VkPhysicalDeviceFeatures2 bary_support{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &fragment_shader_barycentric,
+        };
+        physical.GetFeatures2(bary_support);
+        if (fragment_shader_barycentric.fragmentShaderBarycentric != VK_FALSE) {
+            loaded_extensions.insert(has_bary_khr
+                                         ? VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+                                         : VK_NV_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+            fragment_shader_barycentric.pNext = const_cast<void*>(first_next);
+            first_next = &fragment_shader_barycentric;
+            has_fragment_shader_barycentric = true;
+            has_nv_fragment_shader_barycentric_only = has_bary_nv;
+        }
+    }
+
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
     VkPhysicalDevicePrivateDataFeatures private_data{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES};
     VkPhysicalDevicePresentIdFeaturesKHR present_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
@@ -1509,7 +1535,6 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.depth_clip_control = features.depth_clip_control.depthClipControl;
     RemoveExtensionFeatureIfUnsuitable(extensions.depth_clip_control, features.depth_clip_control,
                                        VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-
     // VK_EXT_descriptor_buffer
     extensions.descriptor_buffer = features.descriptor_buffer.descriptorBuffer;
     RemoveExtensionFeatureIfUnsuitable(extensions.descriptor_buffer, features.descriptor_buffer,
@@ -1726,6 +1751,11 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.synchronization2 = features.synchronization2.synchronization2;
     RemoveExtensionFeatureIfUnsuitable(extensions.synchronization2, features.synchronization2,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+
+    // VK_KHR_cooperative_matrix
+    extensions.cooperative_matrix = features.cooperative_matrix.cooperativeMatrix;
+    RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix, features.cooperative_matrix,
+                                       VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 }
 
 void Device::SetupFamilies(VkSurfaceKHR surface) {

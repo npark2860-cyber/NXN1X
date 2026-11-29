@@ -143,6 +143,10 @@ private:
     u64 flow_last_ticket{};
     NvnStreamline::OpticalCadence optical_budget;
     s64 flow_due_ns{};
+    // fg2x (PresentOpticalFrames): the originals' interval (a running mean), the last original seen and the multiple in use
+    s64 fixed_interval_ns{}, fixed_prev_ns{};
+    u64 fixed_prev_ticket{};
+    unsigned fixed_mult_last{};
     unsigned flow_requested{}, flow_submitted{};
     std::array<unsigned, 4> flow_misses{};
     std::chrono::steady_clock::time_point flow_report{};
