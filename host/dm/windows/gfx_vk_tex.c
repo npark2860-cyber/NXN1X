@@ -2922,10 +2922,23 @@ static VkComponentSwizzle apply(VkComponentSwizzle outer, const VkComponentMappi
     }
 }
 static VkImageView image_view(vkimg_t *, const tex_t *, const view_t *, int, int, int);
+// 2X for 2D array targets (11-29, Hyrule Warriors: Age of Calamity's 5-layer 1440x810 target): before, a pass with such an attachment stayed at 1X while
+// the passes around it ran at 2X, its other targets written back to 1X and enlarged again (horizontal lines over the ground at 2X only). The 4K copy has
+// the same layers and every copy between the two takes all of them. Whether a pass takes it is decided in choose_pass_scale (gfx_vk_exec.c). Off: NXN1X_SCALE2X_ARRAY=0
+// Only full-screen-sized arrays (as the 2X fallback report's 960x540): Tears of the Kingdom's 2-layer bloom levels (400x224, 800x448) scaled too made its
+// highlights look low resolution (11-29 21:02 run); they stay at 1X with their passes, as before
+enum { SCALE2X_ARRAY_MAX_LAYERS = 16, SCALE2X_ARRAY_MIN_W = 960, SCALE2X_ARRAY_MIN_H = 540 };
+int vk_rescale_array_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NXN1X_SCALE2X_ARRAY"); on = !(e && *e == '0'); }
+    return on;
+}
 int vk_rescale_eligible(vkimg_t *im) {
     // Overlapping guest allocations with different descriptions have independent Vulkan
     // images. Reusing a guest memory range does not change this image's blit support.
-    if (!im || im->vtype != VK_IMAGE_VIEW_TYPE_2D || im->levels != 1 || im->layers != 1 ||
+    const int array_ok = im && im->vtype == VK_IMAGE_VIEW_TYPE_2D_ARRAY && im->layers >= 1 && im->layers <= SCALE2X_ARRAY_MAX_LAYERS &&
+        im->w >= SCALE2X_ARRAY_MIN_W && im->h >= SCALE2X_ARRAY_MIN_H && vk_rescale_array_on();
+    if (!im || (im->vtype != VK_IMAGE_VIEW_TYPE_2D && !array_ok) || im->levels != 1 || (im->layers != 1 && !array_ok) ||
         im->samples != 1 || im->s2t ||
         (im->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
                       NVN_TEXTURE_FLAGS_SPARSE)) ||
@@ -2969,7 +2982,7 @@ void vk_rescale_blit(VkCommandBuffer cb, vkimg_t *im, int enlarge, VkImageAspect
                      .dstOffsets = {{x*b,y*b,0}, {right*b,bottom*b,1}}};
     for (unsigned bit = 1; bit <= VK_IMAGE_ASPECT_STENCIL_BIT; bit <<= 1) {
         if (!(aspects & bit)) continue;
-        r.srcSubresource = r.dstSubresource = (VkImageSubresourceLayers){bit,0,0,1};
+        r.srcSubresource = r.dstSubresource = (VkImageSubresourceLayers){bit, 0, 0, im->layers ? im->layers : 1};   // every layer of an array target
         // Keep one rendered sample per guest texel when writing back intermediate targets.
         VkFilter filter = enlarge && im->scale_caps == 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL,

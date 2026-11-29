@@ -70,6 +70,7 @@ std::atomic_bool discovery_quit{};
 // fgrecon (gfx_vk_fg_recon.inc): a title whose inputs a host path hands over itself keeps collecting; fgquit would stop it before its first scene
 std::atomic_bool explicit_source{};
 std::atomic_bool keep_on_resize{};   // fgcamera: a scene size change keeps DLSS-G's history (TotK's dynamic resolution; its inputs are sub-rectangles of fixed images)
+std::atomic<int64_t> last_ready_ns{};   // fghold: the last present whose DLSS-G inputs were complete (steady clock ns)
 std::atomic<uint64_t> discovery_presents{};
 uint64_t FgQuitLimit() {
     static const uint64_t limit = [] {
@@ -469,6 +470,19 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
 extern "C" int nvn_dlss_sr_wanted(void) { return Settings::dlss_upscale.GetValue() ? 1 : 0; }   // dlsstoggle: the setting (and its hotkey), read live by gfx_vk_exec.c ootdl_on
 extern "C" void nvn_fg_explicit_source(void) { explicit_source.store(true, std::memory_order_relaxed); }   // fgrecon: no fgquit for this title
 extern "C" void nvn_fg_keep_history_on_resize(void) { keep_on_resize.store(true, std::memory_order_relaxed); }   // fgcamera (gfx_vk_fg_camera.inc)
+// fghold (Ocarina 11-29: with F10 on, DLSS-G generated only while the originals stayed under half the target; at 31-45 fps the 2x multiple went over 60,
+// generation turned off and on again every few seconds, which read as the interpolation failing). While DLSS-G has the game's inputs and a fixed target, the
+// game is held to the target divided by the multiple (60 -> 30), so the multiple stays put: the 2X / 30 -> 60 rule, for every title on its own.
+// 0: no hold (frame generation off, no target, optical only, inputs not seen in the last second). An explicit NXN1X_FPS_CAP wins (hle_nvn.c fps_cap_wait)
+extern "C" double nvn_fg_hold_fps(void) {
+    if (!Active() || !Settings::dlss_frame_generation.GetValue() || Settings::dlss_fg_source.GetValue() == 2) return 0;
+    const unsigned target = Settings::dlss_target_fps.GetValue();
+    if (!target) return 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    const int64_t seen = last_ready_ns.load(std::memory_order_relaxed);
+    if (!seen || now - seen > 1'000'000'000) return 0;
+    return target / 2.0;
+}
 extern "C" int nvn_fg_collecting() {
 #ifdef NXN1X_STREAMLINE_SDK
     // fgtoggle: the setting is read live (F10), so with frame generation switched off the replay collects nothing for it and its segments may go to the workers
@@ -609,6 +623,7 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
         !CameraConstants(f, c) ? "camera-constants" :
         constants(c, *f.token, sl::ViewportHandle{0}) != sl::Result::eOk ? "sdk-constants" : "ready";
     bool valid = std::string_view(present_stage) == "ready";
+    if (valid) last_ready_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
     if (valid) {
         sl::Extent area{region[0], region[1], region[2], region[3]};
         sl::ResourceTag color{nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &area};

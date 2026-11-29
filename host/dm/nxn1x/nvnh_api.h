@@ -38,6 +38,8 @@ int nvnh_guest_calls(void);
 // not on a guest thread, or one already owed in this call). NULL (DM_S55=0) = never asked
 typedef int (*nvnh_defer_fn)(void *cb, void *cmd, int event, size_t size, void *data);
 void nvnh_set_defer_call(nvnh_defer_fn fn);
+// s55order: 1 while this thread's host call has a guest call owed that the gate has not run yet (records written now still precede the callback)
+void nvnh_set_defer_pending(int (*fn)(void));
 // s52: a guest-kernel sleep of ns (NXN1X sleeps the calling guest thread as svc SleepThread, releasing its core) when the thread is inside an S-gate call;
 // returns 1 if it slept, 0 if not allowed there (the host then waits as before)
 void nvnh_set_ksleep(int (*fn)(uint64_t ns));

@@ -536,9 +536,6 @@ static int g_x_nosetc, g_x_nodrvc, g_x_landcut, g_x_nokeep, g_x_nobc, g_xfb_on =
 static int g_x_nosetmemo, g_x_setverify;   // DM_VK_X_NOSETMEMO=1 (live, A/B): no per-stage set memo; DM_VK_X_SETVERIFY=1 (live): one memo hit in 64 checked (see stage_set)
 static int g_cmp_fix; static uint64_t g_cmp_n;   // r46 (cmp_check)
 static uint32_t g_vsres_count; static int32_t g_vsres_base, g_vsres_itype; static uint64_t g_vsres_ibuf;   // vsres: the draw being prepared (count, base vertex or first, index buffer and type; -1 none)
-static const void *g_vbt_draw;   // vbtrace: the draw record being replayed
-static const void *g_vbt_call;   // vbtrace: the handle the replay is inside (innermost CALL)
-static const void *g_vbrec[16];   // vbtrace: the bind record each vertex stream took its range from (live replay state only)
 static int g_x_allmask; static uint64_t g_x_texfs, g_x_texfs_mask; static int g_rd_touch = 1, g_x_rdkeep, g_x_nskipvs; static uint64_t g_x_skipvs[8];   // DM_VK_RD_TOUCH, DM_VK_X_RDKEEP, DM_VK_X_SKIPVS (see prepare_draw)
 static char g_x_tracesize[40], g_x_traceframe[40]; static int g_x_traceframe_on;
 // DM_VK_WATCH=<pool offset, hex>[#n] (live): log the next n (20) uses of images at that offset of their pool (attachment, sampled, copy), with the pass and present
@@ -2128,6 +2125,15 @@ static void choose_pass_scale(void) {
 #ifdef DM_NXN1X
     if (!vk_eden_mode() || !nvn_eden_resolution_x2()) return;
     int ready = 0;
+    // An array target is taken at 2X only beside a one-layer target the pass also scales: a pass of arrays alone (shadow cascades) stays at 1X, as before
+    int arrays = 0, singles = 0;
+    for (int i = 0; i < 9; ++i) {
+        vkimg_t *im = P_att[i].im;
+        if (!im || !vk_rescale_eligible(im)) continue;
+        if (im->layers > 1) arrays++;
+        else singles++;
+    }
+    if (arrays && !singles) return;
     for (int i = 0; i < 9; ++i) {
         vkimg_t *im = P_att[i].im;
         if (!im) continue;
@@ -2164,7 +2170,23 @@ static void choose_pass_scale(void) {
         const view_t *view = i == 8 ? (S.rt_has_dview ? &S.rt_dview : NULL)
                                     : (S.rt_has_cview[i] ? &S.rt_cview[i] : NULL);
         views[i] = vk_rescaled_view(P_att[i].im, tex, view, 0xff, 0, 1);
-        if (!views[i]) return;
+        if (!views[i]) {
+            if (P_att[i].im->layers > 1) VKRED_ONCE(204, "2X array: no 4K view for a %ux%u target of %u layers (slot %d): the pass stays at 1X", P_att[i].im->w, P_att[i].im->h, P_att[i].im->layers, i);
+            return;
+        }
+    }
+    if (arrays) {
+        static struct { uint32_t w, h, layers, fmt; } seen[16];
+        static unsigned nseen;
+        for (int i = 0; i < 9; ++i) {
+            const vkimg_t *im = P_att[i].im;
+            if (!im || im->layers <= 1) continue;
+            unsigned j = 0;
+            while (j < nseen && !(seen[j].w == im->w && seen[j].h == im->h && seen[j].layers == im->layers && seen[j].fmt == (uint32_t)im->fmt)) j++;
+            if (j < nseen || nseen == 16) continue;
+            seen[nseen++] = (typeof(seen[0])){im->w, im->h, im->layers, (uint32_t)im->fmt};
+            VKLOG("2X array: %ux%u target of %u layers, format %u (slot %d), scaled with its pass (NXN1X_SCALE2X_ARRAY=0 off)", im->w, im->h, im->layers, (unsigned)im->fmt, i);
+        }
     }
     VkCommandBuffer cb = vk_cmd();
     int copied = 0;
@@ -7828,7 +7850,6 @@ static inline __attribute__((always_inline)) int state_op_on(rec_state_t *st, ui
         const p_bind_vbuf *v = vbuf_rec(op, a, &tv);
         for (int i = 0; i < v->n && v->first + i < 16; i++) {
             st->vbuf[v->first + i] = v->r[i];
-            if (live) g_vbrec[v->first + i] = a;
         }
         break; }
     case OP_BIND_UBO: case OP_BIND_UBO_SMALL: {
@@ -7963,7 +7984,7 @@ static void exec_ops(const uint8_t *p) {
         case OP_END: return;
         case OP_BEGIN: (void)state_op_on(&S, h.op, a, 1); break;   // (ubosnap: its markers; state_op_on ignores anything else)
         case OP_JUMP: { if (!g_wk) g_st_ser.jump_n++; const uint8_t *t; memcpy(&t, a, 8); if (!(g_seg_flow ? seg_flow_take(1, t) : dm_nvn_jump_ok(t))) return; g_rec_jump_from = p; g_rec_jump_to = t; p = t; continue; }   // jumpchk: a target that is no record list ends it
-        case OP_CALL: { if (!g_wk) g_st_ser.call_n++; uint64_t t; memcpy(&t, a, 8); if (g_seg_flow ? seg_flow_take(0, (const void *)(uintptr_t)t) : dm_nvn_call_check((const void *)(uintptr_t)t)) { g_par_depth++; const void *vbt_prev = g_vbt_call; g_vbt_call = (const void *)(uintptr_t)t; exec_ops((const uint8_t *)(uintptr_t)t); g_vbt_call = vbt_prev; g_par_depth--; if (g_seg_done) return; } break; }   // hle_nvn.c: skipped when the handle's bytes changed since it was recorded (S1b: the dry pass's decision when it walked the list; a piece's end unwinds)
+        case OP_CALL: { if (!g_wk) g_st_ser.call_n++; uint64_t t; memcpy(&t, a, 8); if (g_seg_flow ? seg_flow_take(0, (const void *)(uintptr_t)t) : dm_nvn_call_check((const void *)(uintptr_t)t)) { g_par_depth++; exec_ops((const uint8_t *)(uintptr_t)t); g_par_depth--; if (g_seg_done) return; } break; }   // hle_nvn.c: skipped when the handle's bytes changed since it was recorded (S1b: the dry pass's decision when it walked the list; a piece's end unwinds)
         case OP_SIGNAL_EVENT: { if (g_wk) { seg_wk_abort(WA_OP); break; }   // S1e (parallel recording): a post op (its place among the posts): never in a worker's segment (seg_dry_list)
             const uint64_t t0 = tick();
             volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v);
@@ -8020,7 +8041,7 @@ static void exec_ops(const uint8_t *p) {
             if (!g_wk) { const uint64_t dt = tick() - t0; if (d->ind || d->mdi_cnt) { g_st_ser.draw_ind_ns += dt; g_st_ser.draw_ind_n++; } else { g_st_ser.draw_dir_ns += dt; g_st_ser.draw_dir_n++; } }
             break;
         }
-        case OP_DRAW_IDX: { g_vbt_draw = a; const uint64_t t0 = !g_wk ? tick() : 0; g_oser++; if (!g_wk) g_occ_draws++; if (g_rc_skip) { if (!g_wk) { g_rc_n[6]++; g_rcd_drop_draw++; } break; }   /* (S1e) */ p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); if (!g_wk && d->ind && rcd_on()) { void vk_pool_kind_note(uint64_t, int); vk_pool_kind_note(d->ind, 0); } { void vk_pool_id_args(uint64_t, int, int); if (!g_wk && d->ind) vk_pool_id_args(d->ind, 20, 0); }   /* bak91c */ if (!g_wk && g_ia_on && d->ind) ind_args_sample(d->ind, 1); /* NVN2 diagnostic */ if (d->mdi_cnt && !d->mdi_i) mdi_scan(p + h.size, OP_DRAW_IDX, d->ind, d->mdi_cnt);
+        case OP_DRAW_IDX: { const uint64_t t0 = !g_wk ? tick() : 0; g_oser++; if (!g_wk) g_occ_draws++; if (g_rc_skip) { if (!g_wk) { g_rc_n[6]++; g_rcd_drop_draw++; } break; }   /* (S1e) */ p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); if (!g_wk && d->ind && rcd_on()) { void vk_pool_kind_note(uint64_t, int); vk_pool_kind_note(d->ind, 0); } { void vk_pool_id_args(uint64_t, int, int); if (!g_wk && d->ind) vk_pool_id_args(d->ind, 20, 0); }   /* bak91c */ if (!g_wk && g_ia_on && d->ind) ind_args_sample(d->ind, 1); /* NVN2 diagnostic */ if (d->mdi_cnt && !d->mdi_i) mdi_scan(p + h.size, OP_DRAW_IDX, d->ind, d->mdi_cnt);
             if (!d->mdi_cnt) { n1x_atomic_begin(); fst_begin(d->ibuf, d->ind); } else if (!g_wk) fst_flush();   // fstage: direct and indirect draws (windowed)
             draw_idx(d);
             n1x_atomic_end(); fst_end();

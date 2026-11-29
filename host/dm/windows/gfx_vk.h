@@ -288,6 +288,7 @@ int vk_drawdiff_texel_matches(VkBufferView view, VkBuffer buffer, VkDeviceSize o
 VkImageView vk_rescaled_view(vkimg_t *im, const tex_t *tex, const view_t *view, int dim, int arrayed, int attachment);
 void vk_before_native_readback(const vkimg_t *im);
 int vk_rescale_eligible(vkimg_t *im);
+int vk_rescale_array_on(void);   // NXN1X_SCALE2X_ARRAY (gfx_vk_tex.c)
 #define VK_TS_SCALE_WRITEBACK 0xC0FFEFu
 void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws);
 void vk_rescale_blit(VkCommandBuffer cb, vkimg_t *im, int enlarge, VkImageAspectFlags aspects, VkRect2D native);

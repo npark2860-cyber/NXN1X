@@ -68,6 +68,7 @@ int CoreState(int* waiter);
 } // namespace S52
 namespace S55 {   // s55: defined below, after S52
 int Defer(void* cb, void* cmd, int event, size_t size, void* data);
+int IsOwed();   // s55order: an owed call the gate has not run yet
 u32 SetUp();   // at the block build: the TEB offset of this thread's owed call (0 = s55 off)
 } // namespace S55
 
@@ -560,6 +561,7 @@ bool BuildOnce() {
     nvnh_set_ksleep(&S52::KSleep);         // s52
     nvnh_set_core_state(&S52::CoreState);  // s52
     nvnh_set_defer_call(g_s55_slot != 0 ? &S55::Defer : nullptr);   // s55
+    nvnh_set_defer_pending(g_s55_slot != 0 ? &S55::IsOwed : nullptr);   // s55order
     LOG_INFO(Core, "NVN gate block: {} function entries, {} hook entries, {} bytes at {}; calls {}counted{}", g_nfunc, MaxHooks,
              g_block_size, fmt::ptr(g_block), counting ? "" : "not ", g_trace ? ", first calls traced" : "");
     LOG_INFO(Core, "NVN gate: {} functions run on the core's host thread (S gate){}{}", slow_count, slow_count ? ": " : "",
@@ -1069,6 +1071,10 @@ int Defer(void* cb, void* cmd, int event, size_t size, void* data) {
     TlsSetValue(g_tls, &t_pending);
     t_pending.cb = reinterpret_cast<u64>(cb);
     return 1;
+}
+// The gate's return clears cb before it calls the owed function
+int IsOwed() {
+    return t_pending.cb != 0 ? 1 : 0;
 }
 } // namespace S55
 

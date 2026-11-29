@@ -150,6 +150,28 @@ NpadIdType HIDCore::GetLastActiveController() const {
     return last_active_controller;
 }
 
+void HIDCore::SetNmouseInUse(bool in_use) {
+    nmouse_in_use = in_use;
+}
+
+bool HIDCore::IsNmouseInUse() const {
+    return nmouse_in_use;
+}
+
+void HIDCore::AddNmouseMotion(float dx, float dy) {
+    std::scoped_lock lock{nmouse_motion_mutex};
+    nmouse_motion_x += dx;
+    nmouse_motion_y += dy;
+}
+
+std::pair<float, float> HIDCore::TakeNmouseMotion() {
+    std::scoped_lock lock{nmouse_motion_mutex};
+    const std::pair<float, float> motion{nmouse_motion_x, nmouse_motion_y};
+    nmouse_motion_x = 0.0f;
+    nmouse_motion_y = 0.0f;
+    return motion;
+}
+
 void HIDCore::EnableAllControllerConfiguration() {
     player_1->EnableConfiguration();
     player_2->EnableConfiguration();

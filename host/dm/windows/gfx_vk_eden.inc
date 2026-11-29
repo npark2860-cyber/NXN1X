@@ -1823,7 +1823,6 @@ static void ir_dump_graphics(void) {
         }
     }
 }
-static void vbtrace_line(uint32_t imax);
 // Called at every Eden draw, before the descriptor reuse (s45) that skips vsres_diag
 static void vsres_draw_line(void) {
     static uint64_t want[4];
@@ -1913,41 +1912,6 @@ static void vsres_draw_line(void) {
     }
     (void)pverts;
     VKLOG("vsres5: %s%s", g, past ? " [PAST THE STREAM]" : "");
-    if (past) vbtrace_line(imax);
-}
-// vbtrace (NXN1X_VBTRACE=1 with NXN1X_VSRES_DIAG): for a draw past its streams, the bind record each short stream took its range from, what the game wrote
-// there (hle_nvn.c), and whether that record is in the game's command memory or a host-lent segment
-int nvn_vbtrace_find(const void *rec, uint64_t *addr, uint64_t *size, uint64_t *frame, int *writes, uint64_t *site, uint64_t *src);
-int nvn_in_hostseg(const void *p);
-int nvn_vbtrace_draw_find(const void *rec, uint64_t *addr0, uint64_t *size0);
-int nvn_vbtrace_handle(const void *h, char *out, size_t cap);
-static void vbtrace_line(uint32_t imax) {
-    extern uint64_t g_tex_frame;
-    char hd[400];
-    if (nvn_vbtrace_handle(g_vbt_call, hd, sizeof hd) > 0) VKLOG("vbtrace handle: %s", hd);
-    else VKLOG("vbtrace handle: the draw is not inside a called handle");
-    uint64_t ra = 0, rn = 0;
-    const int rf = g_vbt_draw && nvn_vbtrace_draw_find(g_vbt_draw, &ra, &rn);
-    VKLOG("vbtrace draw: record %p: stream 0 at the record %s %#llx +%llu, at the replay %#llx +%llu%s", g_vbt_draw, rf ? "was" : "(not in the ring)",
-          (unsigned long long)ra, (unsigned long long)rn, (unsigned long long)S.vbuf[0].address, (unsigned long long)S.vbuf[0].size,
-          rf && (ra != S.vbuf[0].address || rn != S.vbuf[0].size) ? " [REPLAY STATE DIFFERS]" : "");
-    for (int l = 0; l < 16; l++) {
-        va_st av;
-        memcpy(&av, &S.vattr[l], 4);
-        const unsigned s = av.stream & 15u;
-        const int st = S.vstream[s].stride;
-        if (!av.fmt || st <= 0) continue;
-        const uint64_t verts = S.vbuf[s].size / (uint64_t)st;
-        if ((uint64_t)imax + (uint64_t)(int64_t)g_vsres_base < verts) continue;
-        const void *rec = g_vbrec[s];
-        uint64_t a = 0, n = 0, f = 0, site = 0, src = 0;
-        int writes = 0;
-        const int found = rec && nvn_vbtrace_find(rec, &a, &n, &f, &writes, &site, &src);
-        VKLOG("vbtrace: stream %u holds %#llx +%llu (%llu vertices, largest index %u), from the bind record at %p (%s); %s %#llx +%llu at frame %llu (%d writes there in the ring; the game's call at %#llx, its ranges at %#llx), replay frame %llu",
-              s, (unsigned long long)S.vbuf[s].address, (unsigned long long)S.vbuf[s].size, (unsigned long long)verts, imax, rec,
-              !rec ? "none" : nvn_in_hostseg(rec) ? "host-lent segment" : "game's command memory", found ? "the game wrote" : "no bind written there in the ring",
-              (unsigned long long)a, (unsigned long long)n, (unsigned long long)f, writes, (unsigned long long)site, (unsigned long long)src, (unsigned long long)g_tex_frame);
-    }
 }
 static void vsres_diag(const nvn_eden_pipeline_info *pi) {
     // vsres2: the first 2 draws of the vertex shader, and the first 4 whose fragment shader is NXN1X_VSRES_FS (the heavy G-buffer draws), each binding's registrations too

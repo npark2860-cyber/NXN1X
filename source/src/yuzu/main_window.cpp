@@ -2177,10 +2177,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     refresh_button->setDisabled(true);
     SetFPSSuffix();
 
-    if (UISettings::values.hide_mouse || Settings::values.mouse_panning) {
-        render_window->installEventFilter(render_window);
-        render_window->setAttribute(Qt::WA_Hover, true);
-    }
+    // Always: hover moves reach the render window only through this filter, and a game reading the Switch 2 mouse (Nmouse) needs them whatever
+    // hide_mouse and mouse panning say (bootmanager.cpp eventFilter decides what to do with each)
+    render_window->installEventFilter(render_window);
+    render_window->setAttribute(Qt::WA_Hover, true);
 
     if (UISettings::values.hide_mouse) {
         mouse_hide_timer.start();
@@ -4467,12 +4467,18 @@ void MainWindow::HideMouseCursor() {
 }
 
 void MainWindow::ShowMouseCursor() {
-    render_window->unsetCursor();
+    render_window->SetCursorHidden(false);
     if (QtCommon::emu_thread != nullptr && UISettings::values.hide_mouse)
         mouse_hide_timer.start();
 }
 
 void MainWindow::OnMouseActivity() {
+    // A game reading the Switch 2 mouse draws its own pointer: the host one would be a second
+    // cursor.
+    if (QtCommon::system->HIDCore().IsNmouseInUse()) {
+        render_window->SetCursorHidden(true);
+        return;
+    }
     if (!Settings::values.mouse_panning) {
         ShowMouseCursor();
     }

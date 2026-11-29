@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.5
+# NXN1X 2.5.1
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -60,6 +60,7 @@ ninja -C build/release
 - [2.0 변경 사항 (2026-11-22)](docs/RELEASE_2026-11-22.md)
 - [2.1 변경 사항 (2026-11-24)](docs/RELEASE_2026-11-24.md): 오카리나 흰 번쩍임(ubosnap), 조명·그림자 떨림(expage), 오프닝·플레이 버벅임(eventfd)
 - [2.5 변경 사항 (2026-11-29)](docs/RELEASE_2026-11-29.md): 오카리나 조명, 2X 30→60 DLSS-G 보간(제노블레이드 3, 젤다 왕국의 눈물, 베요네타 3), 제노블레이드 3 2X 벽, 마리오 파티 잼버리 무비, F10 보간
+- [2.5.1 핫픽스 (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 마우스 모드(레드 데드 리뎀션 조준), 마리오 테니스 피버 벽, 대재앙의 시대 2X 가로줄
 - 설계 문서: [`design/`](design/)
 
 ## 라이선스
@@ -70,7 +71,7 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.5 (English)
+# NXN1X 2.5.1 (English)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
@@ -128,6 +129,7 @@ Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (lo
 - [2.0 changes (2026-11-22)](docs/RELEASE_2026-11-22.md)
 - [2.1 changes (2026-11-24)](docs/RELEASE_2026-11-24.md): Ocarina white flash (ubosnap), lighting and shadow trembling (expage), opening and play stutter (eventfd)
 - [2.5 changes (2026-11-29)](docs/RELEASE_2026-11-29.md): Ocarina lighting, 2X 30-to-60 DLSS-G frame generation (Xenoblade 3, Tears of the Kingdom, Bayonetta 3), Xenoblade 3 2X walls, Mario Party Jamboree movie, F10 frame generation
+- [2.5.1 hotfix (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 mouse mode (Red Dead Redemption aiming), Mario Tennis Fever walls, Age of Calamity 2X lines
 - Design documents: [`design/`](design/)
 
 ## License
