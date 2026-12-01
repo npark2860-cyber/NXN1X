@@ -254,8 +254,10 @@ if (YUZU_ROOM_STANDALONE)
     set_target_properties(yuzu-room PROPERTIES OUTPUT_NAME "eden-room")
 endif()
 
-# NVN host layer (NXN1X/host, NVN_HOST_BRIDGE.md §5): the native host's NVN implementation and Vulkan backend, Windows ARM64 NCE only
-if (HAS_NCE AND EXISTS "${PROJECT_SOURCE_DIR}/../host/dm/gfx/nvn/hle_nvn.c")
+# NVN host layer (modular Switch 1 / Switch 2 backends, Windows ARM64 NCE only)
+if (HAS_NCE
+    AND EXISTS "${PROJECT_SOURCE_DIR}/../modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c"
+    AND EXISTS "${PROJECT_SOURCE_DIR}/../modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c")
     add_subdirectory(nvn_host)
 endif()
 add_subdirectory(core)

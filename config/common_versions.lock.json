@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "policy": "opt_in_pinned_per_core",
+  "shared_platform_modules": {},
+  "cores": {
+    "switch1": {
+      "cpmfile_path": "source/cpmfile.json",
+      "cpmfile_sha256": "24dca246b0a51110d5697324464f659fd39623f03c76085f874ab6e58683149e",
+      "ffmpeg_recipe_path": "tools/build_ffmpeg_av1.sh",
+      "ffmpeg_recipe_sha256": "201c6b3ef0af0c7858789e2fc35a278d26326d61f8babfdf1da6374b0a9e2ba3",
+      "streamline_sl_h_sha256": "e1e81a7428d15b30db37587e9469bd68a56d630d820a4accec0aee3b17e157dd",
+      "pinned_platform_modules": {}
+    },
+    "switch2": {
+      "cpmfile_path": "source/cpmfile.json",
+      "cpmfile_sha256": "24dca246b0a51110d5697324464f659fd39623f03c76085f874ab6e58683149e",
+      "ffmpeg_recipe_path": "tools/build_ffmpeg_av1.sh",
+      "ffmpeg_recipe_sha256": "201c6b3ef0af0c7858789e2fc35a278d26326d61f8babfdf1da6374b0a9e2ba3",
+      "streamline_sl_h_sha256": "e1e81a7428d15b30db37587e9469bd68a56d630d820a4accec0aee3b17e157dd",
+      "pinned_platform_modules": {}
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "architecture": "single_exe_modular_dlls",
+  "executable": "build/release/bin/NXN1X.exe",
+  "modules": {
+    "nvn_sw1": {
+      "module_id": "nvn_sw1",
+      "display_name": "Switch 1 NVN1 Backend Module (NXN1X 2.5 + 2X)",
+      "frozen": false,
+      "module_root": "modules/nvn_sw1/dm",
+      "cmake_target": "nxn1x_nvn_sw1",
+      "output_dll": "build/release/bin/nxn1x_nvn_sw1.dll",
+      "baseline_manifest": "baselines/switch1.json"
+    },
+    "nvn_sw2": {
+      "module_id": "nvn_sw2",
+      "display_name": "Switch 2 NVN2 Backend Module (054bb87 Frozen)",
+      "frozen": true,
+      "module_root": "modules/nvn_sw2/dm",
+      "cmake_target": "nxn1x_nvn_sw2",
+      "output_dll": "build/release/bin/nxn1x_nvn_sw2.dll",
+      "baseline_manifest": "baselines/switch2.json",
+      "freeze_sha256_file": "baselines/nvn_sw2_files.sha256"
+    }
+  }
+}

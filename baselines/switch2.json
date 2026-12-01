@@ -1,0 +1,11 @@
+{
+  "module_id": "nvn_sw2",
+  "status": "FROZEN",
+  "baseline_commit": "054bb87a3b74a35527c179f7f3bd77f310d76de7",
+  "module_root": "modules/nvn_sw2/dm",
+  "output_dll": "bin/nxn1x_nvn_sw2.dll",
+  "frozen_file_count": 1665,
+  "freeze_manifest": "baselines/nvn_sw2_files.sha256",
+  "freeze_manifest_sha256": "cdfca7aaa43f6b92c1aba1f7f057b115d4be3a1872b1d7a8b0acffcba0fd3b0a",
+  "hardware_validation": "PENDING"
+}

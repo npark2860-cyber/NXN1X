@@ -10,6 +10,7 @@
 #include <exception>
 #include <stdexcept>
 #endif
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <filesystem>
@@ -234,20 +235,20 @@ bool IsNceEnabled() {
     return is_nce_enabled;
 }
 
-static u64 current_program_id = 0;
+static std::atomic<u64> current_program_id{0};
 
 void SetCurrentProgramID(u64 program_id) {
-    current_program_id = program_id;
+    current_program_id.store(program_id, std::memory_order_release);
 }
 
 u64 GetCurrentProgramID() {
-    return current_program_id;
+    return current_program_id.load(std::memory_order_acquire);
 }
 
-static bool current_program_is_switch2 = false;
+static std::atomic<bool> current_program_is_switch2{false};
 
 void SetCurrentProgramIsSwitch2(bool is_switch2) {
-    current_program_is_switch2 = is_switch2;
+    current_program_is_switch2.store(is_switch2, std::memory_order_release);
 }
 
 bool ReactiveFlushing() {
@@ -255,7 +256,7 @@ bool ReactiveFlushing() {
 }
 
 bool CurrentProgramIsSwitch2() {
-    return current_program_is_switch2;
+    return current_program_is_switch2.load(std::memory_order_acquire);
 }
 
 static std::optional<AstcRecompression> astc_recompression_override;

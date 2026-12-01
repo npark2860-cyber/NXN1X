@@ -1,0 +1,31 @@
+name: Architecture & Isolation Check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  architecture-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run guardrail self-tests (positive & negative cases)
+        run: python -m unittest discover -s tests/architecture -p "test_*.py" -v
+
+      - name: Verify Switch 2 frozen core integrity
+        run: python tools/architecture/check_frozen_core.py
+
+      - name: Verify cross-core source/header/CMake isolation
+        run: python tools/architecture/check_core_dependencies.py
+
+      - name: Verify pinned common versions lock
+        run: python tools/architecture/check_common_versions.py

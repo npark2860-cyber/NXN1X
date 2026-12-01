@@ -22,7 +22,9 @@
 #include "common/string_util.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
+#include "core/nvn/nvn_layer.h"
 #include "core/nvn/sv1.h"
+#include "core/platform_policy/platform_policy.h"
 
 #include "launch_timestamp_cache.h"
 #include "core/core_timing.h"
@@ -395,41 +397,8 @@ struct System::Impl {
                                      params.program_id, params.program_index)
                 : std::nullopt;
         const bool switch2_program = switch2_program_id.has_value();
-        Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
-        Settings::SetCurrentProgramIsSwitch2(switch2_program);
-
-        if (const auto ram = Common::GetHostRam();
-            switch2_program && Common::IsBelowSwitch2RamMinimum(ram)) {
-            using namespace Common::Literals;
-            LOG_WARNING(Core,
-                        "Low host RAM: {:.3g} GB {}; Switch 2 titles need at least 16 GB (32 GB "
-                        "recommended)",
-                        static_cast<f64>(ram.bytes) / f64{1_GiB},
-                        ram.installed ? "installed" : "usable");
-        }
-
-        // Switch 2 titles size their heap from the total memory and need the 12 GiB layout. Set as
-        // a per-game value, so RestoreGlobalState brings back the configured layout afterwards.
-        if (switch2_program &&
-            Settings::values.memory_layout_mode.GetValue() != Settings::MemoryLayout::Memory_12Gb) {
-            LOG_INFO(Core, "Switch 2 program: using the 12 GiB memory layout");
-            Settings::values.memory_layout_mode.SetGlobal(false);
-            Settings::values.memory_layout_mode.SetValue(Settings::MemoryLayout::Memory_12Gb);
-        }
-
-        // The Switch 2 counter runs at 31.25 MHz and its SDK converts ticks with that constant.
-        // Switch 1 titles keep 19.2 MHz. EDEN_NX2_CNTFRQ=<Hz> overrides it for Switch 2 titles.
-        static const u64 forced_cntfrq = [] {
-            const char* value = std::getenv("EDEN_NX2_CNTFRQ");
-            return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
-        }();
-        const u64 cntfrq = !switch2_program        ? Common::WallClock::CNTFRQ
-                           : forced_cntfrq != 0    ? forced_cntfrq
-                                                   : Common::WallClock::Switch2CNTFRQ;
-        Common::g_wall_clock.SetGuestCNTFRQ(cntfrq);
-        if (switch2_program) {
-            LOG_INFO(Core, "Guest counter frequency: {} Hz", cntfrq);
-        }
+        const auto& boot_policy = PlatformPolicy::ForPlatform(switch2_program);
+        boot_policy.apply_boot_environment(switch2_program_id.value_or(0));
 
         InitializeKernel(system);
 
@@ -533,6 +502,7 @@ struct System::Impl {
 
         is_powered_on = false;
         Core::Sv1::StopWatchdog();   // combined1120: its threads hold this system
+        Core::NvnLayer::OnShutdown();
         exit_locked = false;
         exit_requested = false;
         if (gpu_core)
@@ -571,7 +541,7 @@ struct System::Impl {
         // The guest RAM section keeps every page the game touched until it is destroyed (up to
         // 12 GiB), and the next Load reuses it. Switch 2 only: Switch 1 keeps its behaviour.
         // InitializeKernel creates it again, sized for the next game.
-        if (Settings::CurrentProgramIsSwitch2()) {
+        if (PlatformPolicy::ForPlatform(Settings::CurrentProgramIsSwitch2()).release_device_memory_on_shutdown) {
             device_memory.reset();
             guest_memory_released = true;
         }

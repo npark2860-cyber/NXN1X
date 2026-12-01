@@ -144,42 +144,50 @@ Core::System* g_import_system{};
 } // namespace Service::Nvidia
 
 extern "C" uint32_t nxn1x_nvmap_import(uint64_t address, uint64_t size) {
-    using namespace Service::Nvidia;
-    Module* const module = g_import_module.load(std::memory_order_acquire);
-    if (!module || !g_import_system || !address || !size) {
+    try {
+        using namespace Service::Nvidia;
+        Module* const module = g_import_module.load(std::memory_order_acquire);
+        if (!module || !g_import_system || !address || !size) {
+            return 0;
+        }
+        Kernel::KProcess* const process = g_import_system->ApplicationProcess();
+        if (!process) {
+            return 0;
+        }
+        auto& container = module->GetContainer();
+        static std::mutex mutex;
+        static Kernel::KProcess* session_process{};
+        static NvCore::SessionId session{};
+        std::scoped_lock lock{mutex};
+        if (session_process != process) {
+            session = container.OpenSession(process);
+            session_process = process;
+        }
+        std::shared_ptr<NvCore::NvMap::Handle> handle;
+        if (container.GetNvMapFile().CreateHandle(Common::AlignUp(size, Core::Memory::YUZU_PAGESIZE), handle) != NvResult::Success || !handle) {
+            LOG_ERROR(Service_NVDRV, "nvmap import: no handle for {:#x} bytes at {:#x}", size, address);
+            return 0;
+        }
+        handle->orig_size = size;
+        NvCore::NvMap::Handle::Flags flags{};
+        flags.raw = 0;
+        if (handle->Alloc(flags, Core::Memory::YUZU_PAGESIZE, 0, address, session) != NvResult::Success) {
+            LOG_ERROR(Service_NVDRV, "nvmap import: handle {} not allocated at {:#x}", handle->id, address);
+            return 0;
+        }
+        bool is_out_io{};
+        const auto locked = process->GetPageTable().LockForMapDeviceAddressSpace(&is_out_io, handle->address, handle->size,
+                                                                                  Kernel::KMemoryPermission::None, true, false);
+        LOG_INFO(Service_NVDRV, "nvmap import: handle {} over {:#x} bytes of guest memory at {:#x}{}", handle->id, handle->size, address,
+                 locked.IsSuccess() ? "" : " (device address space lock refused)");
+        return handle->id;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Service_NVDRV, "nvmap import: exception at {:#x}: {}", address, e.what());
+        return 0;
+    } catch (...) {
+        LOG_ERROR(Service_NVDRV, "nvmap import: unknown exception at {:#x}", address);
         return 0;
     }
-    Kernel::KProcess* const process = g_import_system->ApplicationProcess();
-    if (!process) {
-        return 0;
-    }
-    auto& container = module->GetContainer();
-    static std::mutex mutex;
-    static Kernel::KProcess* session_process{};
-    static NvCore::SessionId session{};
-    std::scoped_lock lock{mutex};
-    if (session_process != process) {
-        session = container.OpenSession(process);
-        session_process = process;
-    }
-    std::shared_ptr<NvCore::NvMap::Handle> handle;
-    if (container.GetNvMapFile().CreateHandle(Common::AlignUp(size, Core::Memory::YUZU_PAGESIZE), handle) != NvResult::Success || !handle) {
-        LOG_ERROR(Service_NVDRV, "nvmap import: no handle for {:#x} bytes at {:#x}", size, address);
-        return 0;
-    }
-    handle->orig_size = size;
-    NvCore::NvMap::Handle::Flags flags{};
-    flags.raw = 0;
-    if (handle->Alloc(flags, Core::Memory::YUZU_PAGESIZE, 0, address, session) != NvResult::Success) {
-        LOG_ERROR(Service_NVDRV, "nvmap import: handle {} not allocated at {:#x}", handle->id, address);
-        return 0;
-    }
-    bool is_out_io{};
-    const auto locked = process->GetPageTable().LockForMapDeviceAddressSpace(&is_out_io, handle->address, handle->size,
-                                                                              Kernel::KMemoryPermission::None, true, false);
-    LOG_INFO(Service_NVDRV, "nvmap import: handle {} over {:#x} bytes of guest memory at {:#x}{}", handle->id, handle->size, address,
-             locked.IsSuccess() ? "" : " (device address space lock refused)");
-    return handle->id;
 }
 
 namespace Service::Nvidia {

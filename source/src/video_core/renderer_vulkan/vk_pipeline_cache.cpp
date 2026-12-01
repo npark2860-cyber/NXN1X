@@ -130,6 +130,38 @@ bool CoopmatOn(const Device& device) {
     return on;
 }
 constexpr std::array<char, 8> VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
+constexpr std::array<char, 8> RECIPE_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'};
+
+bool ValidateCacheHeader(const std::filesystem::path& path,
+                         const std::array<char, 8>& expected_magic,
+                         u32& out_version) {
+    out_version = 0;
+    std::ifstream file{path, std::ios::binary};
+    std::array<char, 8> magic{};
+    if (!file.read(magic.data(), magic.size()) ||
+        !file.read(reinterpret_cast<char*>(&out_version), sizeof(out_version))) {
+        return false;
+    }
+    return magic == expected_magic && out_version == CACHE_VERSION;
+}
+
+bool AtomicSeedCacheFile(const std::filesystem::path& src, const std::filesystem::path& dst) {
+    std::error_code ec;
+    auto tmp = dst;
+    tmp += ".seed.tmp";
+    std::filesystem::remove(tmp, ec);
+    ec.clear();
+    if (!std::filesystem::copy_file(src, tmp, std::filesystem::copy_options::overwrite_existing, ec)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
 
 // Recipes in vulkan.bin hold guest shaders and pipeline keys, not driver output, and keys the
 // current device cannot use are skipped at load. Start a new driver folder from the largest
@@ -140,24 +172,24 @@ void SeedRecipeCacheFromSiblings(const std::filesystem::path& base_dir,
     if (std::filesystem::exists(target, ec)) {
         return;
     }
-    static constexpr std::array<char, 8> recipe_magic{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'};
     std::filesystem::path best;
     std::uintmax_t best_size = 0;
     for (const auto& entry : std::filesystem::directory_iterator(base_dir.parent_path(), ec)) {
         if (!entry.is_directory(ec) || entry.path() == base_dir) {
             continue;
         }
-        const auto candidate = entry.path() / "vulkan.bin";
+        std::filesystem::path candidate = entry.path() / target.filename();
+        if (!std::filesystem::exists(candidate, ec)) {
+            ec.clear();
+            candidate = entry.path() / "vulkan.bin";
+        }
         const auto size = std::filesystem::file_size(candidate, ec);
         if (ec || size <= best_size) {
             ec.clear();
             continue;
         }
-        std::ifstream file{candidate, std::ios::binary};
-        std::array<char, 8> magic{};
         u32 version{};
-        file.read(magic.data(), magic.size()).read(reinterpret_cast<char*>(&version), sizeof(version));
-        if (file && magic == recipe_magic && version == CACHE_VERSION) {
+        if (ValidateCacheHeader(candidate, RECIPE_CACHE_MAGIC_NUMBER, version)) {
             best = candidate;
             best_size = size;
         }
@@ -165,37 +197,64 @@ void SeedRecipeCacheFromSiblings(const std::filesystem::path& base_dir,
     if (best.empty()) {
         return;
     }
-    if (std::filesystem::copy_file(best, target, ec)) {
+    if (AtomicSeedCacheFile(best, target)) {
         LOG_INFO(Render_Vulkan, "Seeded recipe cache from {} ({} bytes)",
                  Common::FS::PathToUTF8String(best), best_size);
     } else {
-        LOG_WARNING(Render_Vulkan, "Failed to seed recipe cache from {}: {}",
-                    Common::FS::PathToUTF8String(best), ec.message());
+        LOG_WARNING(Render_Vulkan, "Failed to seed recipe cache from {}",
+                    Common::FS::PathToUTF8String(best));
     }
 }
 
 // cachever (NPARK 11-27: a build of another cache version deleted this one's caches at boot, and the whole game was compiled again in play, stalls of 1-58 s): the
 // recipe and driver caches are one file per cache version (vulkan.v20.bin, vulkan_pipelines.v20.bin), so builds of different versions sharing the folder keep each
-// other's. A missing versioned file is started from the old shared name when that one is of this version (copied, the old file stays for the build that wrote
-// it). NXN1X_CACHE_FILES=shared: the old names, as before
+// other's. Switch 1 uses dedicated *.sw1.* filenames so Switch 1 changes never invalidate or pollute Switch 2 caches (AGENTS.md Rule 6).
 std::filesystem::path VersionedCacheFile(const std::filesystem::path& base_dir, const char* stem) {
+    const bool is_sw2 = Settings::CurrentProgramIsSwitch2();
+    const auto& expected_magic = std::strcmp(stem, "vulkan") == 0 ? RECIPE_CACHE_MAGIC_NUMBER
+                                                                  : VULKAN_CACHE_MAGIC_NUMBER;
     const char* const mode = std::getenv("NXN1X_CACHE_FILES");
     const auto shared = base_dir / fmt::format("{}.bin", stem);
     if (mode && std::strcmp(mode, "shared") == 0) {
-        return shared;
-    }
-    const auto own = base_dir / fmt::format("{}.v{}.bin", stem, CACHE_VERSION);
-    std::error_code ec;
-    if (!std::filesystem::exists(own, ec) && std::filesystem::exists(shared, ec)) {
-        std::ifstream file{shared, std::ios::binary};
-        std::array<char, 8> magic{};
+        if (is_sw2) {
+            return shared;
+        }
+        const auto sw1_shared = base_dir / fmt::format("{}.sw1.bin", stem);
+        std::error_code ec;
         u32 version{};
-        file.read(magic.data(), magic.size()).read(reinterpret_cast<char*>(&version), sizeof(version));
-        file.close();
-        if (version == CACHE_VERSION && std::filesystem::copy_file(shared, own, ec)) {
-            LOG_INFO(Render_Vulkan, "cachever: {} started from {} (cache version {})", Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared), version);
+        if (!std::filesystem::exists(sw1_shared, ec) && std::filesystem::exists(shared, ec) &&
+            ValidateCacheHeader(shared, expected_magic, version) &&
+            AtomicSeedCacheFile(shared, sw1_shared)) {
+            LOG_INFO(Render_Vulkan, "cachever: seeded Switch 1 shared cache {} from {}",
+                     Common::FS::PathToUTF8String(sw1_shared), Common::FS::PathToUTF8String(shared));
+        }
+        return sw1_shared;
+    }
+    const auto legacy_ver = base_dir / fmt::format("{}.v{}.bin", stem, CACHE_VERSION);
+    const auto own = is_sw2 ? legacy_ver
+                            : (base_dir / fmt::format("{}.sw1.v{}.bin", stem, CACHE_VERSION));
+    std::error_code ec;
+    u32 version{};
+    if (!is_sw2 && !std::filesystem::exists(own, ec) && std::filesystem::exists(legacy_ver, ec)) {
+        if (ValidateCacheHeader(legacy_ver, expected_magic, version) &&
+            AtomicSeedCacheFile(legacy_ver, own)) {
+            LOG_INFO(Render_Vulkan, "cachever: seeded isolated Switch 1 cache {} from {}",
+                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(legacy_ver));
+            return own;
+        }
+        ec.clear();
+    }
+    if (!std::filesystem::exists(own, ec) && std::filesystem::exists(shared, ec)) {
+        if (ValidateCacheHeader(shared, expected_magic, version) &&
+            AtomicSeedCacheFile(shared, own)) {
+            LOG_INFO(Render_Vulkan, "cachever: {} started from {} (cache version {})",
+                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared),
+                     version);
         } else {
-            LOG_INFO(Render_Vulkan, "cachever: {} is new; {} is cache version {}, left for the build that wrote it", Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared), version);
+            LOG_INFO(Render_Vulkan,
+                     "cachever: {} is new; {} is cache version {}, left for the build that wrote it",
+                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared),
+                     version);
         }
     }
     return own;

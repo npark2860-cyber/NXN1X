@@ -34,6 +34,10 @@ add_library(core STATIC
     constants.h
     core.cpp
     core.h
+    platform_policy/platform_policy.cpp
+    platform_policy/platform_policy.h
+    platform_policy/sw1_core_policy.cpp
+    platform_policy/sw2_core_policy.cpp
     game_settings.cpp
     game_settings.h
     core_timing.cpp

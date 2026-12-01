@@ -1,0 +1,10 @@
+{
+  "module_id": "nvn_sw1",
+  "status": "ACTIVE_MODULE",
+  "baseline_commit": "68d5e99185d086276e73eb43aa144fad468bf8b0",
+  "baseline_release": "NXN1X 2.5 (2026-11-29)",
+  "module_root": "modules/nvn_sw1/dm",
+  "output_dll": "bin/nxn1x_nvn_sw1.dll",
+  "baseline_file_count": 1656,
+  "hardware_validation": "PENDING"
+}

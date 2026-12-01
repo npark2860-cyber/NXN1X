@@ -41,6 +41,7 @@
 #include "core/memory.h"
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/sv1.h"
+#include "nvn_host/nvn_backend_loader.h"
 #include "nvnh_policy.h"
 #include "nvnh_api.h"
 #endif
@@ -280,8 +281,8 @@ void ReportLinkedOnce() {
     reported = true;
     nvnh_set_log(HostLogLine);
     InstallGuestClock();   // guestclk
-    nvnh_replay_thread_hook = ReplayThreadPolicy;   // s46pc
-    nvnh_cpu_class_hook = ReplayCpuClass;
+    __atomic_store_n(&nvnh_replay_thread_hook, ReplayThreadPolicy, __ATOMIC_RELEASE);   // s46pc
+    __atomic_store_n(&nvnh_cpu_class_hook, ReplayCpuClass, __ATOMIC_RELEASE);
     const nvnh_force_t* force{};
     const size_t nforce = nvnh_force_entries(&force);
     LOG_INFO(Core, "NVN host layer linked: {} NVN functions, {} take-overs by symbol (first: {})",
@@ -481,18 +482,27 @@ extern "C" void nvnh_query_display_hdr(int* out_on, uint32_t* out_fmt, uint16_t*
 #endif
 bool RanInProcess() {   // u1
 #if defined(NXN1X_NVN_HOST)
-    return nvnh_vk_active() != 0;
+    return Core::NvnBackend::IsLoaded() || nvnh_vk_active() != 0;
 #else
     return false;
 #endif
 }
 
-void OnAppLoad() {
-    g_wanted.store(false, std::memory_order_relaxed);
+void OnShutdown() {
 #if defined(NXN1X_NVN_HOST)
+    Core::NvnBackend::SetFpsState(nullptr);
+    g_guest_memory.store(nullptr, std::memory_order_release);
+    g_backing.store(nullptr, std::memory_order_release);
+    g_content_backing_id.fetch_add(1, std::memory_order_acq_rel);
+#endif
+}
+
+void OnAppLoad() {
+    g_wanted.store(false, std::memory_order_release);
+#if defined(NXN1X_NVN_HOST)
+    Core::NvnBackend::SetFpsState(nullptr);
     InstallThrowTraceOnce();
     GateBeginBoot();
-    ReportLinkedOnce();
     const char* const override_value = std::getenv("NXN1X_GPU_PATH");
     const std::string_view path = override_value ? override_value : "";
     if (path == "emulation") {
@@ -514,6 +524,11 @@ void OnAppLoad() {
         LOG_WARNING(Core, "GPU path: Emulation; NVN was asked for but the renderer is not Vulkan");
         return;
     }
+    if (!Core::NvnBackend::SelectAndLoad(Settings::CurrentProgramIsSwitch2())) {
+        LOG_WARNING(Core, "GPU path: Emulation; modular NVN backend DLL could not be loaded for this platform");
+        return;
+    }
+    ReportLinkedOnce();
     if (nvnh_vk_active()) {
         // vk_init ran on an earlier boot's device: the layer's pools, caches and threads are not reset between boots
         LOG_WARNING(Core, "GPU path: Emulation; the NVN layer already ran in this process (restart NXN1X to use NVN again)");
@@ -553,28 +568,31 @@ void OnAppLoad() {
 #endif
         LOG_INFO(Core, "GPU path: NVN host layer (Channel 1: Switch 1 / NVN1, mode={})", nvnh_mode_name(nvnh_mode()));
     }
-    g_wanted.store(true, std::memory_order_relaxed);
+    g_wanted.store(true, std::memory_order_release);
 #endif
 }
 
 // s31: the title for the layer's per-title profile defaults (render_cond for TotK)
 void SetTitleId(unsigned long long title_id) {
 #if defined(NXN1X_NVN_HOST)
-    nvnh_set_title(title_id);
+    if (Core::NvnBackend::IsLoaded()) {
+        nvnh_set_title(title_id);
+    }
 #else
     (void)title_id;
 #endif
 }
 
 bool Wanted() {
-    return g_wanted.load(std::memory_order_relaxed);
+    return g_wanted.load(std::memory_order_acquire);
 }
 
 void Refuse(std::string_view why) {
 #if defined(NXN1X_NVN_HOST)
-    if (!g_wanted.exchange(false, std::memory_order_relaxed)) {
+    if (!g_wanted.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    Core::NvnBackend::SetFpsState(nullptr);
     GateSetLive(false);
     LOG_WARNING(Core, "GPU path: Emulation; {}", why);
 #else
@@ -646,7 +664,7 @@ WatchFaultKinds GetWatchFaultKinds() {
 
 bool OnWatchedWrite(u64 address) {
 #if defined(NXN1X_NVN_HOST)
-    if (!g_wanted.load(std::memory_order_relaxed)) {
+    if (!g_wanted.load(std::memory_order_acquire)) {
         return false;
     }
     // nvn_dirty.c registers on_fault with its first pool; it reports only its own protected pages, and only for writes
@@ -717,7 +735,7 @@ WatchStats GetWatchStats() {
 
 void BeforeGuestWrite(u64 address, u64 size) {
 #if defined(NXN1X_NVN_HOST)
-    if (size == 0 || !g_wanted.load(std::memory_order_relaxed)) {
+    if (size == 0 || !g_wanted.load(std::memory_order_acquire)) {
         return;
     }
     // nvn_dirty.c registers prep_write with its first pool (nothing to do before that)
@@ -732,7 +750,7 @@ void BeforeGuestWrite(u64 address, u64 size) {
 
 void AcquireGuestWrite(u64 address, u64 size) {
 #if defined(NXN1X_NVN_HOST)
-    if (size && g_wanted.load(std::memory_order_relaxed)) {
+    if (size && g_wanted.load(std::memory_order_acquire)) {
         nvnh_acquire_guest_store(address, size);
         nvnc_cpu(address, size, NVNC_CPU_PRESTORE);
     }
@@ -760,9 +778,6 @@ void SetGuestMemory(Core::Memory::Memory& memory) {
 #endif
 }
 
-#if defined(NXN1X_NVN_HOST)
-extern "C" uint8_t* dm_fps_state;   // host dm/gfx/nvn/hle_nvn.c (weak): the frame step state page (r63 realtime: +0xc0 / +0xc4, rt_step_tick)
-#endif
 void SetRealtimeState(u64 address) {
 #if defined(NXN1X_NVN_HOST)
     Core::Memory::Memory* const memory = g_guest_memory.load(std::memory_order_acquire);
@@ -771,7 +786,7 @@ void SetRealtimeState(u64 address) {
         LOG_WARNING(Core, "realtime game step: the state page at {:#x} has no host pointer; the game keeps its own steps", address);
         return;
     }
-    dm_fps_state = p;
+    Core::NvnBackend::SetFpsState(p);
     LOG_INFO(Core, "realtime game step: the host's frame step state is the guest page at {:#x}", address);
 #else
     (void)address;

@@ -1,0 +1,36 @@
+// fgcamera (gfx_vk_fg_camera.inc): DLSS-G's depth and motion for a game that keeps no motion vectors of its own (Zelda: Tears of the Kingdom).
+// The camera's motion only, as totk_recomp runtime/shaders/dlaa_mv.comp: each pixel's depth goes through one matrix, this frame's clip space to
+// last frame's (last view-projection times the inverse of this one, made in double precision on the CPU), and the vector is last frame's window
+// position minus this one's, in render pixels. gl 1: OpenGL clip depth (z/w in -1..1, depth = z * 0.5 + 0.5: TotK); gl 0: z/w is the depth itself
+// (0..1: Bayonetta 3, as Witch-Time runtime/nvn_vk_fsr.c). Window y grows downwards from ndc y = +1. Objects moving on their own get the camera's motion only. The depth is copied to R32F for DLSS-G as it is
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth_in;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D depth_out;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D motion_out;
+
+layout(push_constant) uniform Params {
+    vec4 m[4];   // rows of this clip -> last clip
+    ivec2 size;
+    int gl;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    float d = texelFetch(depth_in, p, 0).r;
+    imageStore(depth_out, p, vec4(d));
+    vec2 size = vec2(pc.size);
+    vec2 win = vec2(p) + 0.5;
+    vec4 ndc = vec4(win.x / size.x * 2.0 - 1.0, 1.0 - win.y / size.y * 2.0, pc.gl != 0 ? d * 2.0 - 1.0 : d, 1.0);
+    vec4 c = vec4(dot(pc.m[0], ndc), dot(pc.m[1], ndc), dot(pc.m[2], ndc), dot(pc.m[3], ndc));
+    vec2 mv = vec2(0.0);
+    if (c.w > 1e-6) {
+        vec2 pn = c.xy / c.w;
+        vec2 pwin = vec2((pn.x * 0.5 + 0.5) * size.x, (0.5 - pn.y * 0.5) * size.y);
+        mv = pwin - win;
+    }
+    imageStore(motion_out, p, vec4(mv, 0.0, 0.0));
+}

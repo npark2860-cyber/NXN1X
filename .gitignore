@@ -1,27 +1,45 @@
-# NXN1X repository: source, host, docs and design only.
-# Everything else in this workspace (builds, backups, dumps, logs, measurement scratch, other projects' copies) stays local.
+# NXN1X repository: single NXN1X.exe core (source/) + modular NVN backends (modules/nvn_sw1, modules/nvn_sw2).
+# Local builds, backups (old/, refer/), dumps, logs, keys and measurement scratch stay local.
 
 /*
 !/.gitignore
+!/.github/
+!/AGENTS.md
+!/CLAUDE.md
 !/README.md
 !/LICENSE
 !/NOTICE.md
-!/source/
-!/host/
-!/docs/
+!/baselines/
+!/config/
 !/design/
+!/docs/
+!/modules/
+!/source/
+!/tests/
 !/tools/
 
-# internal: Astra's requests and reviews (local paths, unpublished work) stay local
+# internal: Astra's requests, diffs and local scratch notes stay local
 /docs/ASTRA_*
+/docs/**/ASTRA_*
 /docs/images/ASTRA_*
 /design/ASTRA_*
+/design/**/ASTRA_*
+/docs/**/*.diff
+/docs/resort-ctl/ctltest*
+/tools/motion_view.ps1
+/tools/regress_log.ps1
+/tools/skip_next.ps1
+/tools/skipvs_next.ps1
 
 # dependency caches and build trees
 /tools/cpm/
+**/__pycache__/
+*.pyc
+*.orig
 /source/externals/*/build/
-build/
-out/
+/source/.cache/
+/build/
+/out/
 *.obj
 *.o
 *.pdb
@@ -69,7 +87,7 @@ desktop.ini
 /docs/lsfg-audit-*/
 /tools/build_turnip_*
 
-# source folders whose names match the patterns above (a clean checkout of v2.1 could not configure: audio_core/out was never committed)
+# source folders whose names match patterns above
 !/source/src/audio_core/out/
 !/source/docs/build/
 !/source/docs/user/

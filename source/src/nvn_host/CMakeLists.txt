@@ -1,66 +1,148 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# NVN host layer (NXN1X docs NVN_HOST_BRIDGE.md §5): the native host's NVN implementation (dm/gfx/nvn) and its Windows Vulkan backend
-# (dm/windows/gfx_vk_*.c), built from the host tree beside this source tree (NXN1X/host/dm) into one C static library.
-# It is compiled the way the host's own build compiles it (dm/windows/build.py: GNU C, blocks, the Darwin compatibility headers), not with NXN1X's
-# warning set and Windows definitions (UNICODE, WIN32_LEAN_AND_MEAN, ...), which this directory clears. The host runtime it needs is dm/nxn1x
-# (nvnh_rt.c, nvnh_posix.c); dm/host, posix_win.c (its fault handler, TLS callback and CRT setup) and the host's window are not built.
+# Modular NVN host backends:
+#   - nxn1x_nvn_sw1.dll (built from modules/nvn_sw1/dm — NXN1X 2.5 baseline + 2X)
+#   - nxn1x_nvn_sw2.dll (built from modules/nvn_sw2/dm — frozen 054bb87 Switch 2 baseline)
+#   - nvn_host (STATIC loader/dispatch shim linked into NXN1X.exe)
 
-set(NVN_HOST_DM "${PROJECT_SOURCE_DIR}/../host/dm" CACHE PATH "The host tree's dm folder (NXN1X/host/dm)")
-set(NVN_HOST_GAME "01004A4010FEA000" CACHE STRING "Game profile the host layer is built for (dm/games/<id>/game.tsv; Bayonetta 3)")
-get_filename_component(NVN_HOST_DM "${NVN_HOST_DM}" ABSOLUTE)
-if (NOT EXISTS "${NVN_HOST_DM}/gfx/nvn/hle_nvn.c")
-    message(FATAL_ERROR "NVN host layer: ${NVN_HOST_DM} is not the host's dm folder")
+set(NVN_SW1_DM "${PROJECT_SOURCE_DIR}/../modules/nvn_sw1/dm" CACHE PATH "Switch 1 NVN1 host module dm folder")
+set(NVN_SW2_DM "${PROJECT_SOURCE_DIR}/../modules/nvn_sw2/dm" CACHE PATH "Switch 2 NVN2 host module dm folder (frozen)")
+set(NVN_HOST_GAME "01004A4010FEA000" CACHE STRING "Game profile header seed (dm/games/<id>/game.tsv)")
+
+get_filename_component(NVN_SW1_DM "${NVN_SW1_DM}" ABSOLUTE)
+get_filename_component(NVN_SW2_DM "${NVN_SW2_DM}" ABSOLUTE)
+
+if (NOT EXISTS "${NVN_SW1_DM}/gfx/nvn/hle_nvn.c")
+    message(FATAL_ERROR "Switch 1 NVN module missing: ${NVN_SW1_DM}/gfx/nvn/hle_nvn.c")
 endif()
+if (NOT EXISTS "${NVN_SW2_DM}/gfx/nvn/hle_nvn.c")
+    message(FATAL_ERROR "Switch 2 NVN module missing: ${NVN_SW2_DM}/gfx/nvn/hle_nvn.c")
+endif()
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Threads REQUIRED)
 enable_language(C ASM)
 
-# Not NXN1X's directory-wide definitions and warnings: the host is built with its own (build.py CFLAGS)
+if (NOT CMAKE_DLLTOOL)
+    get_filename_component(_nvn_cc_bin "${CMAKE_C_COMPILER}" DIRECTORY)
+    find_program(CMAKE_DLLTOOL NAMES llvm-dlltool dlltool HINTS "${_nvn_cc_bin}" REQUIRED)
+endif()
+
+# Clear NXN1X directory-wide C++/warning definitions so both C host DLLs compile with exact build.py CFLAGS.
 set_directory_properties(PROPERTIES COMPILE_DEFINITIONS "" COMPILE_OPTIONS "")
 
-set(NVN_HOST_GEN "${CMAKE_CURRENT_BINARY_DIR}/gen")
-file(MAKE_DIRECTORY "${NVN_HOST_GEN}/${NVN_HOST_GAME}")
-# The game profile header, as the host's build makes it (build.py: games/game.py header)
+set(EXE_CALLBACKS_DEF "${CMAKE_CURRENT_SOURCE_DIR}/nxn1x_exe_callbacks.def")
+set(EXE_CALLBACKS_IMPLIB "${CMAKE_CURRENT_BINARY_DIR}/libnxn1x_exe_callbacks.dll.a")
 add_custom_command(
-    OUTPUT "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h"
-    COMMAND "${Python3_EXECUTABLE}" "${NVN_HOST_DM}/games/game.py" header "${NVN_HOST_GAME}" "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h"
-    DEPENDS "${NVN_HOST_DM}/games/game.py" "${NVN_HOST_DM}/games/${NVN_HOST_GAME}/game.tsv"
+    OUTPUT "${EXE_CALLBACKS_IMPLIB}"
+    COMMAND "${CMAKE_DLLTOOL}" -m arm64 -d "${EXE_CALLBACKS_DEF}" -l "${EXE_CALLBACKS_IMPLIB}"
+    DEPENDS "${EXE_CALLBACKS_DEF}"
     VERBATIM)
-# Mach-O assembly to COFF, as build.py does (windows/tools/darwin2coff.py)
-set(NVN_HOST_ASM)
-foreach(s gfx/nvn/nvn_entry.S gfx/nvn/nvn_thunks.S)
-    get_filename_component(stem "${s}" NAME_WE)
-    set(out "${NVN_HOST_GEN}/${stem}.coff.S")
-    add_custom_command(
-        OUTPUT "${out}"
-        COMMAND "${Python3_EXECUTABLE}" "${NVN_HOST_DM}/windows/tools/darwin2coff.py" "${NVN_HOST_DM}/${s}" "${out}"
-        DEPENDS "${NVN_HOST_DM}/${s}" "${NVN_HOST_DM}/windows/tools/darwin2coff.py"
-        VERBATIM)
-    list(APPEND NVN_HOST_ASM "${out}")
-endforeach()
+add_custom_target(nxn1x_exe_callbacks_implib DEPENDS "${EXE_CALLBACKS_IMPLIB}")
 
-set(NVN_HOST_C
+set(NVN_HOST_C_REL
     gfx/nvn/hle_nvn.c gfx/nvn/nvn_dirty.c gfx/nvn/nvn_tex.c gfx/nvn/nvn_capture.c
     gfx/tex/nvn_deswizzle.c gfx/tex/nvn_fmt_mtl.c
     windows/gfx_vk_core.c windows/gfx_vk_exec.c windows/gfx_vk_present.c windows/gfx_vk_shader.c windows/gfx_vk_tex.c windows/gfx_vk_win_glue.c
     windows/nvn_memory_observe.c windows/nvn_memory_content.c windows/nvn_memory_transfer.c
     windows/compat/darwin_compat.c windows/compat/sha256.c windows/compat/sections.c windows/compat/dirent_win.c
     nxn1x/nvnh_rt.c nxn1x/nvnh_policy.c nxn1x/nvnh_posix.c)
-list(TRANSFORM NVN_HOST_C PREPEND "${NVN_HOST_DM}/")
 
-add_library(nvn_host STATIC ${NVN_HOST_C} ${NVN_HOST_ASM} "${NVN_HOST_DM}/nxn1x/nvnh_memory_guard.cpp" "${NVN_HOST_DM}/windows/gfx_vk_ootdl_longshot.cpp" "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h")
-target_include_directories(nvn_host PUBLIC "${NVN_HOST_DM}/nxn1x")
+function(add_nxn1x_nvn_backend_dll target_name dm_dir def_file)
+    set(extra_sources ${ARGN})
+    set(gen_dir "${CMAKE_CURRENT_BINARY_DIR}/gen_${target_name}")
+    file(MAKE_DIRECTORY "${gen_dir}/${NVN_HOST_GAME}")
+
+    add_custom_command(
+        OUTPUT "${gen_dir}/${NVN_HOST_GAME}/game_profile.h"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${gen_dir}/${NVN_HOST_GAME}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${dm_dir}/games/game.py" header "${NVN_HOST_GAME}" "${gen_dir}/${NVN_HOST_GAME}/game_profile.h"
+        DEPENDS "${dm_dir}/games/game.py" "${dm_dir}/games/${NVN_HOST_GAME}/game.tsv"
+        VERBATIM)
+
+    set(asm_outs)
+    foreach(s gfx/nvn/nvn_entry.S gfx/nvn/nvn_thunks.S)
+        get_filename_component(stem "${s}" NAME_WE)
+        set(out "${gen_dir}/${stem}.coff.S")
+        add_custom_command(
+            OUTPUT "${out}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${gen_dir}"
+            COMMAND "${Python3_EXECUTABLE}" -B "${dm_dir}/windows/tools/darwin2coff.py" "${dm_dir}/${s}" "${out}"
+            DEPENDS "${dm_dir}/${s}" "${dm_dir}/windows/tools/darwin2coff.py"
+            VERBATIM)
+        list(APPEND asm_outs "${out}")
+    endforeach()
+
+    set(c_sources ${NVN_HOST_C_REL})
+    list(TRANSFORM c_sources PREPEND "${dm_dir}/")
+
+    add_library(${target_name} SHARED
+        ${c_sources}
+        ${asm_outs}
+        "${dm_dir}/nxn1x/nvnh_memory_guard.cpp"
+        ${extra_sources}
+        "${gen_dir}/${NVN_HOST_GAME}/game_profile.h")
+
+    add_dependencies(${target_name} nxn1x_exe_callbacks_implib)
+
+    set_target_properties(${target_name} PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "${target_name}"
+        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin"
+        C_STANDARD 11
+        C_EXTENSIONS ON)
+
+    target_include_directories(${target_name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:${dm_dir}/windows/compat/include>"
+        "${dm_dir}/nxn1x"
+        "${dm_dir}/host"
+        "${dm_dir}/gfx/nvn"
+        "${dm_dir}/gfx/tex"
+        "${dm_dir}/gfx/nvn/include"
+        "${dm_dir}/third_party/vulkan-headers/include"
+        "${gen_dir}/${NVN_HOST_GAME}"
+        "${dm_dir}/windows"
+        "${dm_dir}/windows/vkgen"
+        "${PROJECT_SOURCE_DIR}/src")
+
+    target_compile_definitions(${target_name} PRIVATE _GNU_SOURCE _UCRT _FILE_OFFSET_BITS=64 DM_WINDOWS=1)
+
+    set_source_files_properties(${c_sources} PROPERTIES COMPILE_OPTIONS
+        "-include;${dm_dir}/nxn1x/nvnh_rename.h;-include;${dm_dir}/windows/compat/include/darwin_compat.h;-O2;-fblocks;-fno-omit-frame-pointer;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-unused-variable;-Wno-unused-but-set-variable;-Wno-format;-Wno-deprecated-declarations;-Wno-gnu-folding-constant;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion")
+
+    set_property(SOURCE "${dm_dir}/windows/gfx_vk_present.c" APPEND PROPERTY COMPILE_OPTIONS
+        -include "${dm_dir}/nxn1x/nvnh_memory_guard.h")
+
+    target_link_options(${target_name} PRIVATE
+        "${def_file}"
+        "-Wl,-u,__imp_nxn1x_guest_counter_ns")
+    set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS
+        "${def_file}"
+        "${EXE_CALLBACKS_IMPLIB}")
+    target_link_libraries(${target_name} PRIVATE
+        "${EXE_CALLBACKS_IMPLIB}"
+        Threads::Threads bcrypt winmm psapi advapi32 user32 gdi32 ole32 ntdll kernel32)
+endfunction()
+
+add_nxn1x_nvn_backend_dll(
+    nxn1x_nvn_sw1
+    "${NVN_SW1_DM}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvn_sw1_exports.def")
+
+add_nxn1x_nvn_backend_dll(
+    nxn1x_nvn_sw2
+    "${NVN_SW2_DM}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/nvn_sw2_exports.def"
+    "${NVN_SW2_DM}/windows/gfx_vk_ootdl_longshot.cpp")
+
+add_library(nvn_host STATIC
+    nvn_backend_loader.cpp
+    nvn_backend_loader.h)
+target_include_directories(nvn_host PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(nvn_host PRIVATE
-    "$<$<COMPILE_LANGUAGE:C>:${NVN_HOST_DM}/windows/compat/include>" "${NVN_HOST_DM}/host" "${NVN_HOST_DM}/gfx/nvn" "${NVN_HOST_DM}/gfx/tex" "${NVN_HOST_DM}/gfx/nvn/include"
-    "${NVN_HOST_DM}/third_party/vulkan-headers/include" "${NVN_HOST_GEN}/${NVN_HOST_GAME}" "${NVN_HOST_DM}/windows" "${NVN_HOST_DM}/windows/vkgen"
-    "${PROJECT_SOURCE_DIR}/src")   # the shader lane's C header video_core/nvn/nvn_shader_bridge.h (gfx_vk.h)
-target_compile_definitions(nvn_host PRIVATE _GNU_SOURCE _UCRT _FILE_OFFSET_BITS=64 DM_WINDOWS=1)
-# x18 is the TEB on Windows: the target's ABI keeps the compiler off it (build.py). The flags are build.py's CFLAGS, on the C sources only
-set_source_files_properties(${NVN_HOST_C} PROPERTIES COMPILE_OPTIONS
-    "-include;${NVN_HOST_DM}/nxn1x/nvnh_rename.h;-include;${NVN_HOST_DM}/windows/compat/include/darwin_compat.h;-O2;-fblocks;-fno-omit-frame-pointer;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-unused-variable;-Wno-unused-but-set-variable;-Wno-format;-Wno-deprecated-declarations;-Wno-gnu-folding-constant;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion")
-set_target_properties(nvn_host PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
-find_package(Threads REQUIRED)
-target_link_libraries(nvn_host PUBLIC Threads::Threads bcrypt winmm psapi advapi32 user32 gdi32 ole32 ntdll kernel32)
-
-# Retained presentation ABI; no F5 strict activation or lock rewriting.
-set_property(SOURCE "${NVN_HOST_DM}/windows/gfx_vk_present.c" APPEND PROPERTY COMPILE_OPTIONS
-    -include "${NVN_HOST_DM}/nxn1x/nvnh_memory_guard.h")
+    "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(nvn_host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(nvn_host PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti;-Wall;-Wextra;-Werror=return-type>")
+target_link_libraries(nvn_host PUBLIC Threads::Threads kernel32 PRIVATE common)

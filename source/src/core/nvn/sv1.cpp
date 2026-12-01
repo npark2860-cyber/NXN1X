@@ -555,7 +555,7 @@ void StartWatchdog(Core::System& system) {
 #if defined(NXN1X_NVN_HOST)
     if (ThreadCpuOn()) {   // cpudiag: log only, off unless set
         g_tc_system.store(&system, std::memory_order_release);
-        nvnh_thread_cpu_hook = ThreadCpuLine;
+        __atomic_store_n(&nvnh_thread_cpu_hook, ThreadCpuLine, __ATOMIC_RELEASE);
         LOG_INFO(Core, "cpudiag: on (NXN1X_THREADCPU=1): guest thread CPU from the scheduler in the \"threads up to frame\" lines");
     }
 #endif

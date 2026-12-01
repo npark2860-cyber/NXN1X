@@ -33,6 +33,7 @@ bool Available();
 // Nvn when nce_gpu_path is Nvn, NCE runs the game, the host layer is linked and has not run in this process before
 // (its state lives for the process); otherwise Emulation, with one log line when Nvn was asked for
 void OnAppLoad();
+void OnShutdown();
 void SetTitleId(unsigned long long title_id);   // s31: per-title profile defaults
 
 // This boot's path, as OnAppLoad decided it (false before it, and in builds without the layer).

@@ -1,6 +1,7 @@
-"""Configure/build NXN1X from the local source, NVN host and CPM package cache.
+"""Configure/build NXN1X (single NXN1X.exe + modular nxn1x_nvn_sw1.dll / nxn1x_nvn_sw2.dll).
   python tools\\build_nx2.py configure | build | all [--jobs 1..4] [--targets yuzu ...] [--keep-going]
---keep-going: ninja -k 0, every compile error of the build in one log (the first build of new code)"""
+  Fast Switch 1 module-only rebuild:
+    python tools\\build_nx2.py build --targets nxn1x_nvn_sw1"""
 from pathlib import Path
 from datetime import datetime, timezone
 import argparse, json, os, subprocess
@@ -12,6 +13,7 @@ EVIDENCE = ROOT / "docs/build-logs/NX2"
 TOOLS = Path("C:/msys64/clangarm64/bin")
 CPM = ROOT / "tools/cpm"
 QT_TOOL_DIR = ROOT / "tools/qt-utf8"
+STREAMLINE = ROOT / "build/sl-sdk"
 
 def write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -23,6 +25,7 @@ def run(label, command):
     folder.mkdir()
     env = os.environ.copy()
     env["PATH"] = str(TOOLS) + os.pathsep + str(CPM / "qt6/6.11.1-mingw-arm64/bin") + os.pathsep + env.get("PATH", "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("MSYS2_LOCATION", None); env.pop("CC", None); env.pop("CXX", None)
     command = list(map(str, command))
     write(folder / "command.json", {"cwd": str(ROOT), "argv": command, "CPM_SOURCE_CACHE": str(CPM)})
@@ -41,13 +44,14 @@ def configure():
     ffmpeg = ROOT / "build/ffmpeg-dav1d-arm64"
     recipe = ROOT / "tools/build_ffmpeg_av1.sh"
     manifest = ffmpeg / ".av1-installed"
-    if not manifest.exists() or manifest.stat().st_mtime < recipe.stat().st_mtime:
+    if not (manifest.exists() and (ffmpeg / "lib/libavcodec.a").is_file()):
         run("ffmpeg-dav1d", [TOOLS.parents[1] / "usr/bin/bash.exe", recipe.relative_to(ROOT).as_posix()])
     args = [TOOLS / "cmake.exe", "-S", SOURCE, "-B", BUILD, "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=C:/msys64/clangarm64/bin/clang.exe",
         "-DCMAKE_CXX_COMPILER=C:/msys64/clangarm64/bin/clang++.exe", "-DCMAKE_MAKE_PROGRAM=C:/msys64/clangarm64/bin/ninja.exe",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCPM_SOURCE_CACHE=" + str(CPM), "-DCPM_LOCAL_PACKAGES_ONLY=ON",
         "-DNXN1X_FFMPEG_AV1_DIR=" + ffmpeg.as_posix(),
+        "-DNXN1X_STREAMLINE_ROOT=" + STREAMLINE.as_posix(),
         "-DYUZU_USE_BUNDLED_QT=ON", "-DYUZU_USE_BUNDLED_SDL3=ON", "-DVulkanHeaders_FORCE_BUNDLED=ON",
         "-DVulkanUtilityLibraries_FORCE_BUNDLED=ON", "-DENABLE_LTO=OFF", "-DUSE_CCACHE=OFF", "-DUSE_DISCORD_PRESENCE=OFF",
         "-DENABLE_UPDATE_CHECKER=OFF", "-DENABLE_WEB_SERVICE=ON", "-DENABLE_QT_TRANSLATION=OFF", "-DYUZU_TESTS=OFF",

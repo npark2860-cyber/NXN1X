@@ -50,6 +50,9 @@
 #include "core/arm/nce/windows_nce_transition.h"
 #include "core/arm/nce/windows_nce_stats.h"
 #include "core/nvn/nvn_layer.h"
+#if defined(NXN1X_NVN_HOST)
+#include "nvn_host/nvn_backend_loader.h"
+#endif
 #include "core/arm/nce/windows_nce_r2a_trace.h"
 #include "core/arm/nce/windows_patch_code_metadata.h"
 #include "core/arm/nce/windows_patch_recovery_metadata.h"
@@ -1360,6 +1363,7 @@ static thread_local u32 t_crash_depth = 0;
 #if 1   // the abort report (process-wide SIGABRT/CRT/purecall/terminate handlers). abortrep (NPARK 11-22): back in every build; behind NXN1X_DIAGNOSTICS (NCE_CLEANUP_REVIEW.md P3) the 18:34 abort (WER BEX64 c0000409 fast fail 7 in ucrtbase: abort()) left no report at all, and its reason was past the log's 100 MB limit
 static wchar_t g_abort_path[MAX_PATH];
 static uintptr_t g_abort_exe_base, g_abort_ntdll_base, g_abort_ucrt_base;
+static size_t g_abort_exe_size = 0x8000000;
 static std::atomic<int> g_abort_state{0};   // 0 none, 1 writing, 2 written
 static void AbortWrite(HANDLE f, const char* s, size_t n) noexcept { DWORD w = 0; WriteFile(f, s, static_cast<DWORD>(n), &w, nullptr); FlushFileBuffers(f); }
 static size_t AbortHex(char* o, uint64_t v) noexcept { static const char h[] = "0123456789abcdef"; char t[16]; int k = 0; do { t[k++] = h[v & 15]; v >>= 4; } while (v && k < 16);
@@ -1373,18 +1377,29 @@ static void AbortReport(const char* why) noexcept {
     if (g_abort_path[0] == 0) { g_abort_state.store(2); return; }
     HANDLE f = CreateFileW(g_abort_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) { g_abort_state.store(2); return; }
+    uintptr_t dll_base = 0; size_t dll_size = 0;
+    const char* dll_name = nullptr;
+#if defined(NXN1X_NVN_HOST)
+    if (Core::NvnBackend::GetLoadedModuleSpan(dll_base, dll_size)) {
+        dll_name = Core::NvnBackend::ActiveDllName().data();
+    }
+#endif
     char line[1024]; size_t n = 0;
     const auto put = [&](const char* s) { while (*s && n < sizeof line - 1) line[n++] = *s++; };
     put("abort report: "); put(why); put(", thread "); n += AbortHex(line + n, GetCurrentThreadId()); put("\n");
     if (dm_fatal_msg[0]) { put("FATAL: "); char m[512]; std::memcpy(m, dm_fatal_msg, sizeof m); m[sizeof m - 1] = 0; put(m); put("\n"); }
-    put("bases: NXN1X.exe "); n += AbortHex(line + n, g_abort_exe_base); put(", ntdll "); n += AbortHex(line + n, g_abort_ntdll_base); put(", ucrtbase "); n += AbortHex(line + n, g_abort_ucrt_base); put("\n");
+    put("bases: NXN1X.exe "); n += AbortHex(line + n, g_abort_exe_base);
+    if (dll_base && dll_name) { put(", "); put(dll_name); put(" "); n += AbortHex(line + n, dll_base); }
+    put(", ntdll "); n += AbortHex(line + n, g_abort_ntdll_base); put(", ucrtbase "); n += AbortHex(line + n, g_abort_ucrt_base); put("\n");
     AbortWrite(f, line, n);   // the reason first, flushed, before anything that could stop
     void* frames[48]; const USHORT nf = RtlCaptureStackBackTrace(1, 48, frames, nullptr);
     for (USHORT i = 0; i < nf; i++) {
         n = 0; put("  #"); n += AbortHex(line + n, i); put(" "); n += AbortHex(line + n, reinterpret_cast<uintptr_t>(frames[i]));
         const uintptr_t a = reinterpret_cast<uintptr_t>(frames[i]);
-        if (g_abort_exe_base && a >= g_abort_exe_base && a < g_abort_exe_base + 0x8000000) { put(" (NXN1X.exe+"); n += AbortHex(line + n, a - g_abort_exe_base); put(")");
+        if (g_abort_exe_base && a >= g_abort_exe_base && a - g_abort_exe_base < g_abort_exe_size) { put(" (NXN1X.exe+"); n += AbortHex(line + n, a - g_abort_exe_base); put(")");
             if (nvnh_crash_sym) { char sy[300]; sy[0] = 0; nvnh_crash_sym(a, sy, sizeof sy); put(sy); } }   // abortrep: the function, from the PDB at the time of the abort
+        else if (dll_base && dll_name && a >= dll_base && a - dll_base < dll_size) { put(" ("); put(dll_name); put("+"); n += AbortHex(line + n, a - dll_base); put(")");
+            if (nvnh_crash_sym) { char sy[300]; sy[0] = 0; nvnh_crash_sym(a, sy, sizeof sy); put(sy); } }
         put("\n"); AbortWrite(f, line, n);
     }
     CloseHandle(f);
@@ -1394,17 +1409,24 @@ static void AbortSignal(int) { AbortReport("SIGABRT (abort)"); }
 static void AbortInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) { AbortReport("CRT invalid parameter"); }
 static void AbortPurecall() { AbortReport("pure virtual call"); }
 static void AbortTerminate() { AbortReport("std::terminate"); std::abort(); }
+static void AbortFatalHook() { AbortReport("die (FATAL)"); }
 static void InstallAbortReport() {
     {   // stage2c: everything AbortReport needs that could take a lock, fixed now
         const DWORD n = GetModuleFileNameW(nullptr, g_abort_path, MAX_PATH);
         wchar_t* slash = n && n < MAX_PATH ? wcsrchr(g_abort_path, L'\\') : nullptr;
         if (slash != nullptr && slash - g_abort_path + 40 < MAX_PATH) swprintf(slash + 1, MAX_PATH - (slash + 1 - g_abort_path), L"nxn1x_abort_%lu.txt", GetCurrentProcessId());
         else g_abort_path[0] = 0;
-        g_abort_exe_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        const HMODULE exe_mod = GetModuleHandleW(nullptr);
+        g_abort_exe_base = reinterpret_cast<uintptr_t>(exe_mod);
+        if (exe_mod != nullptr) {
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe_mod);
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(exe_mod) + dos->e_lfanew);
+            g_abort_exe_size = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+        }
         g_abort_ntdll_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"ntdll.dll"));
         g_abort_ucrt_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"ucrtbase.dll"));
     }
-    dm_fatal_hook = [] { AbortReport("die (FATAL)"); };   // stage2c3: die() reports directly
+    __atomic_store_n(&dm_fatal_hook, &AbortFatalHook, __ATOMIC_RELEASE);   // stage2c3: die() reports directly
     std::signal(SIGABRT, AbortSignal);
     _set_invalid_parameter_handler(AbortInvalidParameter);
     _set_purecall_handler(AbortPurecall);
