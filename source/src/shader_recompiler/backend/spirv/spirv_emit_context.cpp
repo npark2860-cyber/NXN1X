@@ -1108,7 +1108,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                                        word(OpIAdd(U32[1], entry, Const(w + 1)))));
         }};
         Id index{Const(0U)};   // the last entry whose start is at or below the address (entry 0 starts at 0)
-        for (u32 step = 1U << 11; step != 0; step >>= 1) {
+        for (u32 step = 1U << (GMEM_MAP_ENTRIES_LOG2 - 1); step != 0; step >>= 1) {   // (the table's size: shader_info.h)
             const Id candidate{OpIAdd(U32[1], index, Const(step))};
             const Id start{u64_at(OpIMul(U32[1], candidate, Const(8U)), 0)};
             index = OpSelect(U32[1], OpULessThanEqual(U1, start, addr), candidate, index);

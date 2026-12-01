@@ -76,7 +76,8 @@ typedef struct {
 } win_t;
 FITS(win_t, NVNwindow);
 
-// Command buffer: commands are written into the command memory given by the game (AddCommandMemory), handle = segment start address; when it runs out, the game is called back for more memory
+// Command buffer: records are written into the command memory given by the game (AddCommandMemory); what strings a recording's pieces together (its end, the links
+// between its pieces, the pieces of recordings it calls) is a control list in its control memory (AddControlMemory), as in NVN. The handle is the list's first entry (ctl_e below)
 typedef struct {
     uint32_t magic, recording;
     uint8_t *cur;                        // Write pointer of the current command memory segment
@@ -84,12 +85,21 @@ typedef struct {
                                          // +0x10 is left to the game: its inlined NVN header code writes byte 1 here after AddCommandMemory and before BeginRecording / CallCommands (an internal flag of real NVN; main+0x4da5c, main+0xb8dec etc.).
                                          // This used to be the low byte of end: rewritten to 01 it cut the segment end by up to 254 bytes, and SMBW's material setup handles (512-byte blocks at minimum) kept overflowing into host segments at the iPhone's addresses
     uint8_t *end;                        // End of the current command memory segment
-    uint8_t *begin;                      // First record of this recording (its handle); recording 2 = not written yet
+    uint8_t *begin;                      // First record of this recording (NULL while recording 2 = not written yet); the handle is ctl_list
     PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb; void *cb_data;
     NVNdevice *dev;
-    uint64_t used;                       // Bytes written since the game last added command memory, across recordings and host segments, including segment-switch JUMPs (returned by GetCommandMemoryUsed)
+    uint64_t used;                       // Record bytes written since the game last added command memory, across recordings and host segments (returned by GetCommandMemoryUsed)
     int32_t tex_base, samp_base;         // Host-table bases of the texture / sampler pool this command buffer last bound (hle_nvn.c dpool_add; 0 = the first pool of its kind)
-    size_t ctl_size;                     // Bytes in the last control memory block supplied by the game (the host records no control commands)
+    uint8_t *ctl_mem;                    // The control block entries are written into: the game's last (aligned to 8), or a host-lent one (ctl_host)
+    uint64_t ctl_q[2];                   // Entries of the recording not written yet (0 = none): the newest waits for the next one or the end (CTL_LAST); one closed by a segment switch waits for host code (ctl_flush)
+    uint8_t *ctl_list;                   // The recording's first control entry once written: its handle (NULL before)
+    uint8_t *chunk;                      // Start of the recording's piece of records in the current segment not yet in a CTL_CHUNK entry (NULL = none open)
+    uint8_t *last_rec;                   // Where the recording's last record was finally placed (NULL = none yet), for the life of the host segments it ran through (hostseg_home_end)
+    uint32_t ctl_size, ctl_used;         // Bytes of ctl_mem, and of the entries written into it
+    uint32_t ctl_gsize;                  // Bytes of the block the game last added (GetControlMemorySize); ctl_host: entries go to a host-lent block
+    uint32_t last_len;                   // Bytes of that last record
+    uint32_t ctl_host;
+    uint64_t rec_seq0;                   // Host segment lend count when this recording began: segments lent to it later are its own (hostseg_home_end)
 } cmd_t;                                                                                   FITS(cmd_t, NVNcommandBuffer);
 
 // ---------- State objects (defaults follow the NVN / GL defaults) ----------
@@ -117,8 +127,30 @@ enum {
     OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
-    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC, OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_BIND_UBO_SMALL, OP_BIND_VBUF1, OP_DRAW_TEX, OP_ALPHA_REF, OP_PUSH_CONST, OP_DLSS, OP_MULTI_DRAW, OP_PATCH_SIZE, OP_DEPTH_BOUNDS, OP_SCISSORS, OP_DEPTH_RANGES, OP_COUNT_
+    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC, OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_BIND_UBO_SMALL, OP_BIND_VBUF1, OP_DRAW_TEX, OP_ALPHA_REF, OP_PUSH_CONST, OP_DLSS, OP_MULTI_DRAW, OP_PATCH_SIZE, OP_DEPTH_BOUNDS, OP_SCISSORS, OP_DEPTH_RANGES, OP_PIECE, OP_COUNT_
 };
+// A control list entry (cmd_t ctl_q, ctl_list), 8 bytes in the game's control memory:
+//   bits 63-62 kind: CTL_CHUNK records at addr, len bytes; CTL_LINK the list goes on at addr (its control memory ran out). Kinds 0 and 2 are never written.
+//   bit 61 CTL_LAST: the list ends after this entry. bits 60-44 len / 8 (CTL_CHUNK: at most CTL_CHUNK_MAX; CTL_ONE = one record, as long as its header says). bits 43-0 addr / 8.
+enum { CTL_CHUNK = 1, CTL_LINK = 3 };
+#define CTL_LAST (UINT64_C(1) << 61)
+#define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
+#define CTL_CHUNK_MAX (CTL_ONE - 8)
+static inline uint64_t ctl_e(unsigned kind, const void *addr, uint64_t len) { return (uint64_t)kind << 62 | (len >> 3) << 44 | (uint64_t)(uintptr_t)addr >> 3; }
+static inline unsigned ctl_kind(uint64_t e) { return (unsigned)(e >> 62); }
+static inline const uint8_t *ctl_addr(uint64_t e) { return (const uint8_t *)(uintptr_t)((e & ((UINT64_C(1) << 44) - 1)) << 3); }
+static inline uint64_t ctl_len(uint64_t e) { return (e >> 44 & ((UINT64_C(1) << 17) - 1)) << 3; }
+// OP_PIECE: the host's submitted list holds one per piece of a recording's control list (hle_nvn.c nvn_submit_list); its records are walked in place, [addr, addr + len)
+typedef struct { uint64_t addr, len; } p_piece;
+// The record at p in a piece with `left` bytes to its end, into *h: 1 a record, 0 the piece's end, -1 bytes that are no record there (a header past the end, an op past
+// OP_COUNT_, a size under 8, not 8-aligned or past the end): the piece ends there. Every walker of a piece steps by this, so all see the same records
+static inline int nvn_piece_next(const uint8_t *p, uint64_t left, op_hdr *h) {
+    if (!left) return 0;
+    if (left < sizeof *h) return -1;
+    memcpy(h, p, sizeof *h);
+    if (h->op >= OP_COUNT_ || h->size < sizeof *h || (h->size & 7) || h->size > left) return -1;
+    return 1;
+}
 // Payload (immediately follows op_hdr)
 typedef struct {
     uint64_t ind, cnt, ibuf;

@@ -129,7 +129,7 @@ static void nvn_init_slots(void) {
 // NXN1X (dm/nxn1x/nvnh_api.h): the game reaches each function through the emulator's gate (NVN_HOST_BRIDGE.md §4.1), which moves the call from the guest
 // stack to the guest thread's host stack and calls nvn_slot[i] as the thunks do; lookups hand out the gate's entries once it has set them
 static void *const *_Atomic g_nvnh_gates;
-static _Atomic int g_nvnh_guest_calls;   // the command memory callback (cmd_alloc_keep): off under the gate, see nvnh_api.h
+static _Atomic int g_nvnh_guest_calls;   // the command memory callback (cmd_alloc): off under the gate, see nvnh_api.h
 void nvnh_set_gates(void *const *gates) { atomic_store(&g_nvnh_gates, gates); }
 void nvnh_set_guest_calls(int on) { atomic_store(&g_nvnh_guest_calls, on); }
 int nvnh_guest_calls(void) { return atomic_load(&g_nvnh_guest_calls); }
@@ -1260,13 +1260,12 @@ NVN(nvnQueueFinish, void, NVNqueue *q) { (void)q; uint64_t t49 = s49n_begin(); n
 
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
-// Room kept at the segment end after every record but the END: one JUMP. The END needs none (nothing follows it), and every other record is at least 16 bytes, so a JUMP
-// only ever stands where a record was to go: linking never writes past the bytes the recording takes in one piece, which is what GetCommandMemoryUsed reports and games size
-// command memory by. Tears of the Kingdom (GitHub issue #61) gives each model's prerecorded lists fixed slots of the size a recording of that list measured, slot k at
-// base + size × k, and passes AddCommandMemory max(size, 512) (main+0xbb120). With 24 bytes kept for "a JUMP or an END", a 496-byte list's END did not fit in 512,
-// went to a host segment, and the 16-byte JUMP at 488 reached 8 bytes into the next slot; recording that slot wrote its first record over the JUMP's target, and the
-// replay jumped to 0x1000000003 (that CALL record's header) after 8 to 30 minutes of play
-#define OP_RESERVE 16
+// Command memory holds only the records. A recording's end, the links between its pieces of command memory and the pieces of recordings it calls are entries of its
+// control list in the game's control memory (nvn_obj.h ctl_e), as in NVN (the device reports control memory aligned to 8 bytes, item 0x14, and at least 256 of it, 0x16).
+// So nothing is written past what GetCommandMemoryUsed reported, which games size and place their command memory by: Nintendo Switch Sports Resort sums the Used of one
+// scratch recording per shape and pass into each model's material block against its resource size table entry, and with an 8-byte END on each of 196 recordings the block
+// came out a 4 KB page over (the model heap 8 bytes short, a null memory pool, a crash in nvnMemoryPoolGetFlags); Tears of the Kingdom places prerecorded lists in slots of
+// their measured size (GitHub issue #61), where a segment-switch JUMP after the last record reached into the next slot
 
 NVN(nvnCommandBufferInitialize, NVNboolean, NVNcommandBuffer *c, NVNdevice *d) {
     memset(c, 0, sizeof(cmd_t)); CB(c)->magic = MAGIC('C', 'M', 'D', 'B'); CB(c)->dev = d; return 1;
@@ -1292,12 +1291,22 @@ static void cs_dump(void) {   // Called once per frame (at present)
     int on = g_cs.on; memset(&g_cs, 0, sizeof g_cs); g_cs.on = on; g_cs.frame0 = f; pthread_mutex_unlock(&g_cs_mu);
 }
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(p, &h, sizeof h); if (op) cs_op(op, size); }
-// New segment: if the recording in progress has records, write a JUMP at the end of the old segment to link it. A recording with none yet starts in the new segment
-// (its first record is its handle), and the bytes at the old write position are not its own: after an END that took the last bytes there is no room there at all
+static void ctl_chunk_close(cmd_t *o);
+// A record copied from s to d (CopyCommands, s55order's waiting records): its texture snapshots are inside it (tex_snap), so their pointers move with it
+static void rec_moved(uint8_t *d, const uint8_t *s, uint32_t size) {
+    op_hdr h; memcpy(&h, d, sizeof h);
+    if (h.op != OP_SET_RT && h.op != OP_COPY_B2T && h.op != OP_COPY_T2B && h.op != OP_CLEAR_TEX && h.op != OP_COPY_T2T && h.op != OP_DLSS) return;
+    for (uint32_t o = 8; o + 8 <= size; o += 8) {
+        uintptr_t v; memcpy(&v, d + o, 8);
+        if (v >= (uintptr_t)s && v < (uintptr_t)s + size) { v = (uintptr_t)d + (v - (uintptr_t)s); memcpy(d + o, &v, 8); }
+    }
+}
+// New segment: the records the recording in progress has in the old segment become one piece of its control list (written at its next record: ctl_push), and its
+// next record opens a piece in the new one
 static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
     uint8_t *start = align8(mem), *end = mem + n;
-    if (o->recording == 1 && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8);
-        o->used += 16; }   // the JUMP also occupies guest memory of this recording: count it in used, so the game packing the next recording right behind by used does not overwrite it
+    if (o->recording == 1 && o->cur && cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); }
+    if (o->recording) ctl_chunk_close(o);
     o->cur = start; o->end = end;
 }
 // Host-supplied segment when the game's own command memory runs out: when the game's out-of-memory callback cannot allocate from its command memory pool, it calls AddCommandMemory with an empty pool (p = NULL, n = 0)
@@ -1306,8 +1315,9 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
 // (Do not use the whole game chunk as the range: SMBW sub-allocates many recordings out of one big chunk, and a later grant inside that chunk freed segments still in use.)
 // Reclaim follows the game's command memory chunks, not a frame count: the game caches recorded command handles and CALLs them every frame until it re-records them itself (SMBW's object setup handles);
 // once a handle was recorded into a host segment, the old "reclaim 8 frames after lending" rewrote the segment while the game still CALLed it (with overflow forced on the Mac, the replay read garbage commands: RGBA16F used as a depth format for a pipeline).
-// A segment hangs off one recording through the JUMP at the end of its guest part: that recording occupies [BEGIN, end of JUMP) in guest memory, and the game only gives those bytes out again once they are dead
-// (when it re-records that material in place; packing the next recording right behind by used never touches them, since used includes the JUMP). So a segment remembers that guest range and is reclaimed when the game gives out memory
+// A segment hangs off the recording that overflowed into it by that recording's records in the guest chunk it overflowed from ([its first record there, write position),
+// or the 8 bytes at the write position when it has none there: hostseg_take), and the game only gives those bytes out again once they are dead (when it re-records that
+// material in place; packing the next recording right behind by used never touches them). So a segment remembers that guest range and is reclaimed when the game gives out memory
 // overlapping it; segments overflowing from a host segment keep the same range.
 // The segment pool grows on demand (SMBW opening course: many small command buffers each overflow once per frame, and the old fixed 64 segments × 1 MB ran out within 8 frames); abort only beyond HOSTSEG_CAP in total.
 // A segment is HOSTSEG_SZ, with two exceptions (hostseg_size): an empty pool with a length of at most HOSTSEG_SMALL outside a recording gets that much rounded up to HOSTSEG_SMALL
@@ -1320,6 +1330,7 @@ static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
 #define HOSTSEG_SMALL (4u << 10)
 #define HOSTSEG_CAP (1u << 30)
 uint64_t dm_nvn_frame_count(void);
+static _Atomic uint64_t g_api_done;   // every submit ticket up to this one is committed: its replay has read its lists (api_committed)
 typedef struct {
     uint8_t *mem;
     size_t n;
@@ -1331,6 +1342,7 @@ typedef struct {
     uint64_t seq;               // lend order, to find the segments a recording ran through after the one it began in
     int home_pend;              // a recording that began here ended in host memory too: its home is the next chunk the game gives
     uint64_t handle_frame;      // frame of the last recording that began here (0: none), for the reclaim log
+    uint64_t last_api;          // ticket of the last submit whose list has a piece here: lent again only once that submit's replay is committed (hostseg_take)
 } hostseg_t;
 // f1: why a segment was lent. OWED: the game's callback runs at the gate's return (s55) and adds its own memory; REFUSED: the callback was asked and refused
 // (no guest call will come, the game keeps recording into host memory); NOCB: the command buffer has no callback; EMPTY: the game granted an empty pool
@@ -1343,9 +1355,10 @@ static uintptr_t g_hostseg_lo = UINTPTR_MAX, g_hostseg_hi;   // address window o
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
     if (empty_pool) return want && want <= HOSTSEG_SMALL && !o->recording ? HOSTSEG_SMALL : HOSTSEG_SZ;
-    return want + 16 > HOSTSEG_SZ ? (want + 16 + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;   // 16: room for the next JUMP (want holds OP_RESERVE already, this is slack for the alignment)
+    return want > HOSTSEG_SZ ? (want + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;
 }
-// Take a segment of n bytes: origin = the current recording's guest bytes [BEGIN, end of JUMP); if the write pointer is already in a host segment (overflowing again), keep that segment's origin
+// Take a segment of n bytes: origin = the current recording's guest bytes in the chunk it ran short in, [its first byte there, write position); if the write pointer is
+// already in a host segment (overflowing again), keep that segment's origin
 static uint64_t g_hostseg_narrowed;   // segments whose guest range was cut to the chunk they overflowed from (hostseg_take)
 static int hseg_chunk_on(void) {   // DM_NVN_HSEG_CHUNK=0: a segment's guest range from BEGIN, as before
     static int v = -1;
@@ -1364,7 +1377,7 @@ static uint8_t *hostseg_take(const cmd_t *o, size_t n, int why) {
     for (int i = 0; i < g_nhostseg && cur; i++) if (cur >= (uintptr_t)g_hostseg[i].mem && o->end == g_hostseg[i].mem + g_hostseg[i].n) { lo = g_hostseg[i].org_lo; hi = g_hostseg[i].org_hi; in_seg = 1; break; }
     // A recording with no records yet starts in the new segment and owns no guest bytes at cur: the game may give that chunk's tail out
     // while the recording is still open there (Mario Tennis Fever's cached lists). An owed one waits for the chunk its callback answers
-    // (hostseg_tie) or its END (hostseg_home_end) instead
+    // (hostseg_tie) or its EndRecording (hostseg_home_end) instead
     const int unstarted_owed = o && o->recording == 2 && why == HS_OWED;
     // The guest bytes are the recording's part in the chunk it overflowed from: from BEGIN, or from that chunk's start (cur - used: used counts from the game's
     // last AddCommandMemory) when the recording began in another chunk. A game that hands out 1 KB chunks one at a time (Pokemon Legends Z-A) moves a recording
@@ -1374,11 +1387,15 @@ static uint8_t *hostseg_take(const cmd_t *o, size_t n, int why) {
         const uintptr_t chunk = o->used <= cur ? cur - (uintptr_t)o->used : cur;
         lo = o->recording == 1 && o->begin && (uintptr_t)o->begin <= cur ? (uintptr_t)o->begin : cur;
         if (lo < chunk && hseg_chunk_on()) { lo = chunk; g_hostseg_narrowed++; }
-        hi = cur + 16;
+        // No record of its own in this chunk: the 8 bytes at the write position stand for it (the chunk's last 8 at its very end). The game gives them out again
+        // only once the recording is done
+        if (lo < cur) hi = cur;
+        else if (cur + 8 <= (uintptr_t)o->end) { lo = cur; hi = cur + 8; }
+        else { lo = (uintptr_t)o->end - 8; hi = (uintptr_t)o->end; }
     }
-    const uint64_t seq = ++g_hostseg_seq;
-    for (int i = 0; i < g_nhostseg && !m; i++)
-        if (!g_hostseg[i].busy && g_hostseg[i].n == n) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi, why, o, seq, 0 }; m = g_hostseg[i].mem; }
+    const uint64_t seq = ++g_hostseg_seq, done = atomic_load_explicit(&g_api_done, memory_order_acquire);
+    for (int i = 0; i < g_nhostseg && !m; i++)   // a free segment a submitted list still has a piece in waits for that submit's replay (P0-2 of docs/resort-ctl)
+        if (!g_hostseg[i].busy && g_hostseg[i].n == n && g_hostseg[i].last_api <= done) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi, why, o, seq, 0 }; m = g_hostseg[i].mem; }
     if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
         if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
         g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi, why, o, seq, 0 }; g_hostseg_bytes += n;
@@ -1439,8 +1456,8 @@ static void hostseg_release(const void *cmd, uintptr_t lo, uintptr_t hi) {
 // A recording that begins in a host segment lives, on hardware, in the chunk the game hands over after the overflow, not in the
 // chunk the segment was lent from. Reclaiming the segment when that older chunk came round again rewrote handles the game still
 // CALLs every frame (Mario Tennis Fever's cached lists, overwritten two frames after recording). So at EndRecording the segments
-// from the one holding the handle onwards take the range of the END record; if the END is in host memory too, they wait for the
-// next chunk the game gives this command buffer (hostseg_home_grant). DM_NVN_HSEG_HOME=0 turns this off.
+// the recording ran through take the range of its last record; if that record is in host memory too, they wait for the next
+// chunk the game gives this command buffer (hostseg_home_grant). DM_NVN_HSEG_HOME=0 turns this off.
 static int hseg_home_on(void) {
     static int v = -1;
     if (v < 0) {
@@ -1466,27 +1483,31 @@ static uint64_t hostseg_pend_bytes(void) {   // under g_hostseg_mu
     return b;
 }
 static void hostseg_home_end(const cmd_t *o) {
-    const uintptr_t h = (uintptr_t)o->begin;
-    if (!h || !hseg_home_on()) return;
+    const uintptr_t h = (uintptr_t)o->begin, last = (uintptr_t)o->last_rec;
+    if (!last || !hseg_home_on()) return;   // an empty recording has no records in any segment
     pthread_mutex_lock(&g_hostseg_mu);
+    // Its segments: the one holding its first record, and every segment lent to this command buffer since it began (the first record may be in guest memory)
     const int first = h >= g_hostseg_lo && h < g_hostseg_hi ? hostseg_holding(h) : -1;
-    if (first < 0) {
-        pthread_mutex_unlock(&g_hostseg_mu);
-        return;
-    }
-    g_hostseg[first].handle_frame = dm_nvn_frame_count();
-    if (g_hostseg[first].cmd != o) {
-        const void *lent_to = g_hostseg[first].cmd;
-        pthread_mutex_unlock(&g_hostseg_mu);
-        static uint64_t other;
-        if (++other <= 16 || other % 1000 == 0) {
-            LOG("[RED] [nvn] hseg_home: handle %p of cmd %p began in a segment lent to cmd %p: not re-tied (%llu so far)", (void *)h, (const void *)o, lent_to, (unsigned long long)other);
+    if (first >= 0) {
+        g_hostseg[first].handle_frame = dm_nvn_frame_count();
+        if (g_hostseg[first].cmd != o) {
+            const void *lent_to = g_hostseg[first].cmd;
+            pthread_mutex_unlock(&g_hostseg_mu);
+            static uint64_t other;
+            if (++other <= 16 || other % 1000 == 0) {
+                LOG("[RED] [nvn] hseg_home: handle %p of cmd %p began in a segment lent to cmd %p: not re-tied (%llu so far)", (void *)h, (const void *)o, lent_to, (unsigned long long)other);
+            }
+            return;
         }
+    }
+    const uint64_t seq0 = first >= 0 ? g_hostseg[first].seq : o->rec_seq0 + 1;
+    int any = 0;
+    for (int i = 0; i < g_nhostseg && !any; i++) any = g_hostseg[i].busy && g_hostseg[i].cmd == o && g_hostseg[i].seq >= seq0;
+    if (!any) {
+        pthread_mutex_unlock(&g_hostseg_mu);
         return;
     }
-    const uintptr_t end_rec = (uintptr_t)o->cur - 8;
-    const int ended_in_host = hostseg_holding(end_rec) >= 0;
-    const uint64_t seq0 = g_hostseg[first].seq;
+    const int ended_in_host = hostseg_holding(last) >= 0;
     if (ended_in_host && hostseg_pend_bytes() > HSEG_PEND_CAP) {
         pthread_mutex_unlock(&g_hostseg_mu);
         static int said;
@@ -1498,15 +1519,15 @@ static void hostseg_home_end(const cmd_t *o) {
         if (!s->busy || s->cmd != o || s->seq < seq0) continue;
         s->home_pend = ended_in_host;
         if (!ended_in_host) {
-            s->org_lo = end_rec;
-            s->org_hi = end_rec + 8;
+            s->org_lo = last;
+            s->org_hi = last + o->last_len;
         }
     }
     const uint64_t n = ended_in_host ? ++g_hseg_pend : ++g_hseg_homed;
     pthread_mutex_unlock(&g_hostseg_mu);
     if ((n & (n - 1)) == 0) {
-        LOG("[nvn] hseg_home: a handle began in a host segment, kept until the game gives out its %s again (%llu %s so far)",
-            ended_in_host ? "next chunk" : "END record's chunk", (unsigned long long)n, ended_in_host ? "waiting for a chunk" : "tied to their END");
+        LOG("[nvn] hseg_home: a recording ran through host segments, kept until the game gives out %s again (%llu %s so far)",
+            ended_in_host ? "its next chunk" : "its last record's chunk", (unsigned long long)n, ended_in_host ? "waiting for a chunk" : "tied to their last record");
     }
 }
 // For a skipped CALL: which memory holds the handle, a host segment (its state now) or not, to say what rewrote it
@@ -1539,20 +1560,8 @@ static void hostseg_home_grant(const void *cmd, uintptr_t lo, uintptr_t hi) {   
     }
     pthread_mutex_unlock(&g_hostseg_mu);
 }
-// Windows Vulkan replay: the handles EndRecording gave out, for checking each CALL before it is followed (gfx_vk_exec.c). DK cached handles and CALLed them every frame
-// after the bytes there had changed (zeroed, or the middle of other records): the replay walked into them and crashed (11-04). A handle keeps its first record's header;
-// at a CALL a different header means the bytes are no longer that recording. The last grants of command memory are kept to say whether the game had given those bytes out again
+// Windows Vulkan replay: the last grants of command memory, to say whether the game had given the bytes of a bad record out again (dm_nvn_bad_record_where)
 #if DM_WINDOWS
-// A handle in a host segment also keeps its first record's bytes: a reused segment can hold another list whose first record has the
-// same op and size, and following it would replay records of another list under this handle
-#define HREC_HEAD 32
-typedef struct { uintptr_t h; op_hdr hdr; uint64_t frame; const void *cmd; uint8_t head[HREC_HEAD]; uint32_t nhead; } hrec_t;
-static uint32_t hrec_head_len(uintptr_t h, const op_hdr *hdr) {   // 0 in guest memory, where the game may rewrite a payload in place
-    const uintptr_t lo = __atomic_load_n(&g_hostseg_lo, __ATOMIC_RELAXED);
-    const uintptr_t hi = __atomic_load_n(&g_hostseg_hi, __ATOMIC_RELAXED);
-    if (h < lo || h >= hi) return 0;
-    return hdr->size < HREC_HEAD ? hdr->size : HREC_HEAD;
-}
 // DM_NVN_CBLOG=1: each command buffer's memory events in one ring (grants, Begin / End, what GetCommandMemoryUsed / Free / Size answered, out-of-memory callbacks),
 // dumped for the command buffer that recorded a handle when a CALL of it is skipped: shows why the game gave the handle's bytes out again
 typedef struct { const void *cmd; char ev; uintptr_t a; uint64_t b; uint64_t frame; } cbev_t;
@@ -1571,12 +1580,10 @@ static void cbev_dump(const void *cmd) {   // newest last; reads the ring withou
     LOG("[nvn] command buffer %p, its last %d memory events (G grant addr len / g host segment / B begin / E end handle cur / U used / F free / S size / C out-of-memory callback need):", cmd, k);
     for (int i = k - 1; i >= 0; i--) { const cbev_t *e = &g_cbev[idx[i]]; LOG("[nvn]   frame %llu %c %p %#llx", (unsigned long long)e->frame, e->ev, (void *)e->a, (unsigned long long)e->b); }
 }
-static hrec_t *g_hrec; static size_t g_hrec_cap, g_hrec_n; static int g_hrec_full;
 typedef struct { uintptr_t lo, hi; uint64_t frame; } grant_t;
 enum { GRANTS = 4096 };
 static grant_t g_grants[GRANTS]; static uint64_t g_ngrants;
 static struct { int state; pthread_mutex_t wmu; } g_hrec_rw = {0, PTHREAD_MUTEX_INITIALIZER};
-static uint64_t g_hrec_ovw_gen;
 enum { HREC_RW_W = 1 << 30 };
 static inline void hrec_rw_pause(int *n) {
 #if defined(__aarch64__)
@@ -1602,30 +1609,6 @@ static inline void hrec_wrlock(void) {
 static inline void hrec_wrunlock(void) {
     __atomic_fetch_and(&g_hrec_rw.state, ~HREC_RW_W, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_hrec_rw.wmu);
-}
-static size_t hrec_slot(uintptr_t h) { size_t i = (size_t)((h >> 3) * 0x9E3779B97F4A7C15ull) & (g_hrec_cap - 1); while (g_hrec[i].h && g_hrec[i].h != h) i = (i + 1) & (g_hrec_cap - 1); return i; }
-static void hrec_put(uintptr_t h, uint64_t frame, const void *cmd) {   // under hrec_wrlock
-    if (!g_hrec_cap || (g_hrec_n + 1) * 2 > g_hrec_cap) {
-        size_t nc = g_hrec_cap ? g_hrec_cap * 2 : 1u << 14;
-        if (nc > (1u << 22)) { if (!g_hrec_full++) LOG("[RED] [nvn] handle table full (%zu handles): later handles are not checked at CALL", g_hrec_n); return; }
-        hrec_t *old = g_hrec; size_t oc = g_hrec_cap; hrec_t *nt = calloc(nc, sizeof *nt); if (!nt) return;
-        g_hrec = nt; g_hrec_cap = nc; for (size_t i = 0; i < oc; i++) if (old[i].h) g_hrec[hrec_slot(old[i].h)] = old[i];
-        free(old);
-    }
-    size_t i = hrec_slot(h);
-    op_hdr nh; memcpy(&nh, (const void *)h, sizeof nh);
-    const uint32_t nhead = hrec_head_len(h, &nh);
-    if (!g_hrec[i].h) {
-        g_hrec_n++;
-    } else if (g_hrec[i].hdr.op != nh.op || g_hrec[i].hdr.size != nh.size || g_hrec[i].nhead != nhead || memcmp(g_hrec[i].head, (const void *)h, nhead)) {
-        __atomic_fetch_add(&g_hrec_ovw_gen, 1, __ATOMIC_RELEASE);
-    }
-    g_hrec[i].h = h;
-    g_hrec[i].hdr = nh;
-    g_hrec[i].frame = frame;
-    g_hrec[i].cmd = cmd;
-    g_hrec[i].nhead = nhead;
-    memcpy(g_hrec[i].head, (const void *)h, nhead);
 }
 static void grant_note(uintptr_t lo, uintptr_t hi) {
     hrec_wrlock(); g_grants[g_ngrants++ % GRANTS] = (grant_t){lo, hi, dm_nvn_frame_count()}; hrec_wrunlock();
@@ -1653,42 +1636,8 @@ int dm_nvn_jump_ok(const void *t) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) LOG("[RED] [nvn] jumpchk: a record list's JUMP goes to %p, which is no record list: the list ends there (#%d)", t, atomic_load(&n));
     return 0;
 }
-// 1: follow the CALL. 0: the handle's bytes changed since it was recorded: logged, and the CALL is skipped. A handle the table does not hold is followed (only the record checks guard it)
-int dm_nvn_call_check(const void *hp) {
-    uintptr_t h = (uintptr_t)hp; if (!h) return 0;
-    static _Thread_local struct { uintptr_t h; op_hdr hdr; uint64_t gen; uint32_t nhead; uint8_t head[HREC_HEAD]; } tl_cc[2048];
-    const uint64_t gen = __atomic_load_n(&g_hrec_ovw_gen, __ATOMIC_ACQUIRE);
-    const unsigned cs = (unsigned)(((h >> 3) * 0x9E3779B97F4A7C15ull) >> 53) & 2047u;
-    if (tl_cc[cs].h == h && tl_cc[cs].gen == gen) {
-        op_hdr now; memcpy(&now, hp, sizeof now);
-        if (now.op == tl_cc[cs].hdr.op && now.size == tl_cc[cs].hdr.size && !memcmp(hp, tl_cc[cs].head, tl_cc[cs].nhead)) return 1;
-    }
-    hrec_rdlock();
-    hrec_t r = {0}; if (g_hrec_cap) { size_t i = hrec_slot(h); if (g_hrec[i].h == h) r = g_hrec[i]; }
-    if (!r.h) { hrec_rdunlock(); static uint64_t unk; if (!unk++ || unk % 10000 == 0) LOG("[RED] [nvn] CALL of a handle EndRecording never gave out: %p (%llu so far)", hp, (unsigned long long)unk); return 1; }
-    op_hdr now; memcpy(&now, hp, sizeof now);
-    if (now.op == r.hdr.op && now.size == r.hdr.size && !memcmp(hp, r.head, r.nhead)) {
-        const uint64_t g2 = __atomic_load_n(&g_hrec_ovw_gen, __ATOMIC_RELAXED);
-        hrec_rdunlock();
-        tl_cc[cs].h = h;
-        tl_cc[cs].hdr = r.hdr;
-        tl_cc[cs].gen = g2;
-        tl_cc[cs].nhead = r.nhead;
-        memcpy(tl_cc[cs].head, r.head, r.nhead);
-        return 1;
-    }
-    // changed: the newest grant since the recording that covers the handle, if any
-    uint64_t gf = 0; uintptr_t glo = 0, ghi = 0; uint64_t n = g_ngrants < GRANTS ? g_ngrants : GRANTS;
-    for (uint64_t k = 0; k < n; k++) { const grant_t *g = &g_grants[(g_ngrants - 1 - k) % GRANTS]; if (g->frame < r.frame) break; if (h >= g->lo && h < g->hi) { gf = g->frame; glo = g->lo; ghi = g->hi; break; } }
-    hrec_rdunlock();
-    static uint64_t bad; if (++bad <= 16 || bad % 1000 == 0)
-        LOG("[RED] [nvn] CALL skipped: handle %p recorded at frame %llu with op %u size %u, now op %u size %u (frame %llu); %s %p..%p at frame %llu (%llu so far)", hp, (unsigned long long)r.frame, r.hdr.op, r.hdr.size, now.op, now.size,
-            (unsigned long long)dm_nvn_frame_count(), gf ? "the game gave its memory out again:" : "no grant covering it since (overwritten by something else), last grant", (void *)(gf ? glo : g_grants[(g_ngrants - 1) % GRANTS].lo), (void *)(gf ? ghi : g_grants[(g_ngrants - 1) % GRANTS].hi),
-            (unsigned long long)(gf ? gf : g_grants[(g_ngrants - 1) % GRANTS].frame), (unsigned long long)bad);
-    if (bad <= 4) cbev_dump(r.cmd);
-    if (bad <= 16 || bad % 1000 == 0) hostseg_describe(h, r.cmd, "skipped handle");
-    return 0;
-}
+// A CALL record is only in lists the host made (CallCommands joins the called recording's pieces to the caller's control list): its target is checked as a JUMP's
+int dm_nvn_call_check(const void *hp) { return dm_nvn_jump_ok(hp); }
 static void grant_describe(const char *what, uintptr_t a) {   // the newest time the game gave out the guest memory holding a
     hrec_rdlock();
     const uint64_t n = g_ngrants < GRANTS ? g_ngrants : GRANTS;
@@ -1719,43 +1668,46 @@ void dm_nvn_bad_record_where(const void *at, const void *jump_from, const void *
 // first chunk ran out: every later record went into host-lent segments that nothing reclaimed, up to HOSTSEG_CAP. Now the record that does not fit still goes
 // into a host-lent segment and the callback runs as guest code when the gate returns; it adds memory as usual (reclaiming the segment when its ring comes
 // round). While it is owed, GetCommandMemoryUsed / Free answer with the guest chunk's numbers at the overflow (what the real driver reports when it calls back)
-typedef struct { const void *cmd; uint64_t used, free; } s55_pend_t;
+typedef struct { const void *cmd; int ev; uint64_t used, free; } s55_pend_t;   // ev: NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND / CONTROL_MEMORY
 enum { S55_PEND = 32 };
 static s55_pend_t g_s55[S55_PEND]; static _Atomic int g_s55_n; static unsigned g_s55_next;
 static pthread_mutex_t g_s55_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_s55_owed, g_s55_answered, g_s55_refused;
-static int s55_lookup(const void *cmd, uint64_t *used, uint64_t *free_) {   // 1: a callback is owed for cmd (its numbers in *used / *free_)
+static int s55_lookup(const void *cmd, int ev, uint64_t *used, uint64_t *free_) {   // 1: a callback for event ev is owed for cmd (its numbers in *used / *free_)
     if (!atomic_load_explicit(&g_s55_n, memory_order_relaxed)) return 0;
     int hit = 0; pthread_mutex_lock(&g_s55_mu);
-    for (int i = 0; i < S55_PEND; i++) if (g_s55[i].cmd == cmd) { if (used) *used = g_s55[i].used; if (free_) *free_ = g_s55[i].free; hit = 1; break; }
+    for (int i = 0; i < S55_PEND; i++) if (g_s55[i].cmd == cmd && g_s55[i].ev == ev) { if (used) *used = g_s55[i].used; if (free_) *free_ = g_s55[i].free; hit = 1; break; }
     pthread_mutex_unlock(&g_s55_mu); return hit;
 }
-static int s55_clear(const void *cmd, const void *mem, size_t n) {   // the game added command memory to cmd: what was owed is answered (1: a callback was owed)
+static int s55_clear(const void *cmd, int ev, const void *mem, size_t n) {   // the game added memory of ev's kind to cmd: what was owed is answered (1: a callback was owed)
     if (!atomic_load(&g_s55_n)) return 0;
     int hit = 0; pthread_mutex_lock(&g_s55_mu);
-    for (int i = 0; i < S55_PEND; i++) if (g_s55[i].cmd == cmd) { g_s55[i].cmd = NULL; atomic_fetch_sub(&g_s55_n, 1); hit = 1; }
+    for (int i = 0; i < S55_PEND; i++) if (g_s55[i].cmd == cmd && g_s55[i].ev == ev) { g_s55[i].cmd = NULL; atomic_fetch_sub(&g_s55_n, 1); hit = 1; }
     pthread_mutex_unlock(&g_s55_mu);
     if (!hit) return 0;
+    if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return 1;   // (the control side counts in AddControlMemory)
     uint64_t k = atomic_fetch_add(&g_s55_answered, 1) + 1;
-    if (k <= 8 || k % 256 == 0) LOG("[nvn] s55: the game's callback added command memory (#%llu, cmd %p, %p length %#zx)", (unsigned long long)k, cmd, mem, n);
+    if (k <= 8 || k % 256 == 0) LOG("[nvn] s55: the game's callback added %s memory (#%llu, cmd %p, %p length %#zx)", ev == NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY ? "command" : "control", (unsigned long long)k, cmd, mem, n);
     return 1;
 }
-static int s55_defer(cmd_t *o, size_t need) {   // ask the gate to run the game's callback when this call returns
+// The gate runs one callback per thread and call (S55::Defer): a control memory request in a call that already owes the command one is refused (docs/resort-ctl v4 P1-1)
+static int s55_defer(cmd_t *o, int ev, size_t need) {   // ask the gate to run the game's callback for event ev when this call returns
     nvnh_defer_fn f = atomic_load(&g_nvnh_defer);
     if (!f || !o->cb) return 0;
-    if (f((void *)o->cb, o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, need, o->cb_data)) return 1;
+    if (f((void *)o->cb, o, ev, need, o->cb_data)) return 1;
     uint64_t k = atomic_fetch_add(&g_s55_refused, 1) + 1;
-    if (k <= 4 || k % 1024 == 0) LOG("[nvn] s55: the gate refused to run the game's command memory callback (#%llu, cmd %p, need %zu): host-lent segment only", (unsigned long long)k, (void *)o, need);
+    if (k <= 4 || k % 1024 == 0) LOG("[nvn] s55: the gate refused to run the game's %s memory callback (#%llu, cmd %p, need %zu): host-lent memory only", ev == NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY ? "command" : "control", (unsigned long long)k, (void *)o, need);
     return 0;
 }
-static void s55_note(const cmd_t *o, size_t need, uint64_t used, uint64_t free_) {   // the callback is owed for o
+static void s55_note(const cmd_t *o, int ev, size_t need, uint64_t used, uint64_t free_) {   // the callback for event ev is owed for o
     pthread_mutex_lock(&g_s55_mu);
     int slot = -1;
-    for (int i = 0; i < S55_PEND && slot < 0; i++) if (g_s55[i].cmd == o) slot = i;
+    for (int i = 0; i < S55_PEND && slot < 0; i++) if (g_s55[i].cmd == o && g_s55[i].ev == ev) slot = i;
     for (int i = 0; i < S55_PEND && slot < 0; i++) if (!g_s55[i].cmd) { slot = i; atomic_fetch_add(&g_s55_n, 1); }
     if (slot < 0) slot = (int)(g_s55_next++ % S55_PEND);   // full: a callback that never added memory gives way
-    g_s55[slot] = (s55_pend_t){ o, used, free_ };
+    g_s55[slot] = (s55_pend_t){ o, ev, used, free_ };
     pthread_mutex_unlock(&g_s55_mu);
+    if (ev != NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY) return;   // (the control side counts in ctl_more)
     uint64_t k = atomic_fetch_add(&g_s55_owed, 1) + 1;
     if (k <= 8 || k % 256 == 0) {
         pthread_mutex_lock(&g_hostseg_mu); int ns = g_nhostseg, busy = 0; uint64_t bytes = g_hostseg_bytes;
@@ -1800,10 +1752,17 @@ static s55st_t g_s55st[S55_PEND];
 static _Atomic int g_s55st_n;
 static _Atomic uint64_t g_s55st_placed, g_s55st_hosted, g_s55st_bytes;
 static _Thread_local int t_s55st_host;   // a flush into a host-lent segment: nothing waits again
-static uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep);
+static uint8_t *cmd_alloc(cmd_t *o, uint32_t size);
+static void usnp_moved(const void *old, void *moved);   // ubosnap: a marker record moved by s55order (below, with the marker tables)
 static int s55st_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_S55_ORDER"); on = !(e && *e == '0'); LOG("[nvn] s55order: a record past the game's memory waits for its callback's memory: %s (DM_S55_ORDER)", on ? "on" : "off"); }
+    return on;
+}
+static _Atomic uint64_t g_s55st_nofit;
+static int s55fit_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_S55_FIT"); on = !(e && *e == '0'); LOG("[nvn] s55fit: a waiting record the game's new chunk cannot hold goes to a host-lent segment: %s (DM_S55_FIT)", on ? "on" : "off"); }
     return on;
 }
 static int s55st_pending(void) {
@@ -1831,18 +1790,18 @@ static void s55st_close(s55st_t *s) {
     if (s->cmd) { s->cmd = NULL; s->n = 0; atomic_fetch_sub(&g_s55st_n, 1); }
     pthread_mutex_unlock(&g_s55_mu);
 }
-static uint8_t *s55st_put(s55st_t *s, uint32_t size, uint32_t keep) {   // NULL: no room (the caller takes the host-lent path)
+static uint8_t *s55st_put(s55st_t *s, uint32_t size) {   // NULL: no room (the caller takes the host-lent path)
     if (s->n + 8 + size > S55ST_CAP) return NULL;
     uint8_t *e = s->buf + s->n;
+    memset(e, 0, 8);
     memcpy(e, &size, 4);
-    memcpy(e + 4, &keep, 4);
     s->n += 8 + size;
     put_hdr(e + 8, 0, size);
     return e + 8;
 }
-// The waiting records, in order, through cmd_alloc_keep: into the game's new chunk (host 0), or a host-lent segment (host 1)
+// The waiting records, in order, through cmd_alloc: into the game's new chunk (host 0), or a host-lent segment (host 1)
 static void s55st_flush(cmd_t *o, s55st_t *s, int host) {
-    const uint32_t n = s->n;
+    const uint32_t n = s->n; const uint8_t *const buf = s->buf;
     uint8_t *tmp = n ? (uint8_t *)malloc(n) : NULL;
     if (n && !tmp) LOG("[RED] s55order: no memory to move %u waiting bytes: they are lost", n);
     if (tmp) memcpy(tmp, s->buf, n);
@@ -1852,11 +1811,22 @@ static void s55st_flush(cmd_t *o, s55st_t *s, int host) {
     t_s55st_host = host;
     uint64_t recs = 0;
     for (uint32_t at = 0; at + 8 <= n; ) {
-        uint32_t size, keep;
+        uint32_t size;
         memcpy(&size, tmp + at, 4);
-        memcpy(&keep, tmp + at + 4, 4);
-        uint8_t *p = cmd_alloc_keep(o, size, keep);
+        // s55fit (NPARK 12-01, Pokemon Legends Arceus crashed at ~17 s since 2.5.1): the game answers with 1 KB chunks and a 1,416-byte record never fits one, so
+        // each flush owed the callback again: about 19,000 callbacks in 17 s until the game's own code crashed. Our records are larger than the SDK's commands, so a
+        // record the game's chunk cannot hold goes, with the ones after it, into a host-lent segment, as before s55order. DM_S55_FIT=0: as 2.5.1
+        if (!t_s55st_host && s55fit_on() && (!o->cur || o->cur + ((size + 7) & ~7u) > o->end)) {
+            t_s55st_host = 1;
+            const uint64_t f = atomic_fetch_add(&g_s55st_nofit, 1) + 1;
+            if (f <= 4 || (f & (f - 1)) == 0)
+                LOG("[nvn] s55fit: a waiting record of %u bytes does not fit the game's chunk (%lld bytes left): it and the rest go to a host-lent segment (cmd %p; %llu so far)", size,
+                    o->cur ? (long long)(o->end - o->cur) : -1LL, (const void *)o, (unsigned long long)f);
+        }
+        uint8_t *p = cmd_alloc(o, size);
         memcpy(p, tmp + at + 8, size);
+        rec_moved(p, buf + at + 8, size);   // (its snapshot pointers were into the waiting buffer)
+        usnp_moved(buf + at + 16, p + 8);   // (a ubosnap marker, registered by its body after the 8-byte header, at its waiting place)
         at += 8 + size;
         recs++;
     }
@@ -1873,11 +1843,15 @@ static void s55st_after_add(cmd_t *o) {   // AddCommandMemory: the records waiti
     s55st_t *s = s55st_find(o);
     if (s) s55st_flush(o, s, 0);
 }
+static void s55st_settle(cmd_t *o) {   // the waiting records are placed before what follows them that is not a record (a call's pieces, the recording's end)
+    s55st_t *s = s55st_find(o);
+    if (s) s55st_flush(o, s, 1);
+}
 #endif
 NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
     const pool_t *pl = (const pool_t *)p;
 #if defined(DM_NXN1X)
-    const int s55_hit = s55_clear(c, pl ? (const void *)(pl->mem + off) : NULL, n);   // s55
+    const int s55_hit = s55_clear(c, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, pl ? (const void *)(pl->mem + off) : NULL, n);   // s55
 #endif
 #if DM_WINDOWS
     if (!pl || n < 64) cbev(c, 'g', 0, n);
@@ -1904,94 +1878,348 @@ NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemory
     s55st_after_add(CB(c));   // s55order
 #endif
 }
-NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) {
-    (void)m;
-    CB(c)->ctl_size = n;   // The host's recordings contain no control-memory entries; the entire last block remains free.
+// Control memory: each recording's control list (nvn_obj.h ctl_e). A non-final entry is written only with 8 bytes left after it, so a list cut off by new control memory
+// can always be linked on (CTL_LINK) from where it stopped, whether the game added the memory from its callback or on its own. The block entries go into (ctl_mem) is
+// the game's last one or a host-lent one (ctl_host); GetControlMemorySize always answers with the game's (ctl_gsize)
+static void ctl_set(cmd_t *o, uint8_t *m, size_t n, int host) {
+    uint8_t *a = m ? align8(m) : NULL; const size_t pad = (size_t)(a - m); n = a && n > pad ? (n - pad) & ~(size_t)7 : 0;
+    if (n > 0xfffffff8u) n = 0xfffffff8u;
+    if (o->ctl_list && o->ctl_mem) {
+        if (n < 8) return;   // nothing to link to: the list goes on in the old block's reserved bytes, and the next entry asks for memory again
+        const uint64_t e = ctl_e(CTL_LINK, a, 0); memcpy(o->ctl_mem + o->ctl_used, &e, 8);
+    }
+    o->ctl_mem = a; o->ctl_size = (uint32_t)n; o->ctl_used = 0; o->ctl_host = (uint32_t)host;
 }
-// Get space for one record and keep `keep` bytes after it (OP_RESERVE, 0 for the END); if not enough, call back into the game per the NVN convention to add command memory
-static uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
+// Control memory the host lends when the game's callback gives none, cannot be run (the gate's one callback per call is the command one) or there is none.
+// ctlreclaim (NPARK 12-01, FF Resonance FATAL at 39 s: 4,097 blocks, every callback answered): the game's callback (s55) answers each block lent while it was owed,
+// and on hardware the entries in the lent block would be in the block it answers with, which the game hands out again only once it is done with those handles.
+// So a lent block takes the answered block's range (ctlseg_tie) and is taken again when the game adds control memory over that range (ctlseg_release). Submit
+// copies a list's pieces at the submit (nvn_submit_list), so the replay never reads a control block later. A block lent with no callback answer keeps no range and
+// is never reclaimed, as before. DM_NVN_CTL_RECLAIM=0: never reclaimed (as before)
+#define CTLSEG_SZ (64u << 10)
+#define CTLSEG_CAP (256u << 20)
+static _Atomic uint64_t g_ctl_req, g_ctl_ans, g_ctl_ref, g_ctlseg_n, g_ctlseg_bytes;
+static void ctl_count(const char *what, _Atomic uint64_t *c) {
+    const uint64_t k = atomic_fetch_add(c, 1) + 1;
+    if (k <= 8 || (k & (k - 1)) == 0)
+        LOG("[nvn] control memory: %s (#%llu); callbacks asked %llu, answered %llu, refused %llu; host-lent %llu KB", what, (unsigned long long)k, (unsigned long long)atomic_load(&g_ctl_req),
+            (unsigned long long)atomic_load(&g_ctl_ans), (unsigned long long)atomic_load(&g_ctl_ref), (unsigned long long)(atomic_load(&g_ctlseg_bytes) >> 10));
+}
+typedef struct { uint8_t *mem; const void *cmd; uintptr_t lo, hi; int busy; } ctlseg_t;
+static ctlseg_t *g_ctlseg; static int g_nctlseg, g_capctlseg;
+static uint64_t g_ctlseg_tied, g_ctlseg_freed, g_ctlseg_reused;
+static pthread_mutex_t g_ctlseg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ctl_reclaim_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_CTL_RECLAIM");
+        v = !(e && *e == '0');
+        LOG("[nvn] ctlreclaim: host-lent control blocks %s (DM_NVN_CTL_RECLAIM)", v ? "are taken again once the game adds control memory over the block its callback answered with" : "are never reclaimed, as before");
+    }
+    return v;
+}
+static void ctlseg_report(void) {   // under g_ctlseg_mu
+    static uint64_t said;
+    const uint64_t k = g_ctlseg_reused;
+    if (k && k < 2 * said) return;
+    said = k ? k : 1;
+    int busy = 0;
+    for (int i = 0; i < g_nctlseg; i++) busy += g_ctlseg[i].busy;
+    LOG("[nvn] ctlreclaim: %d control blocks made (%d in use), %llu tied to an answered block, %llu freed by the game adding memory over it, %llu lent again",
+        g_nctlseg, busy, (unsigned long long)g_ctlseg_tied, (unsigned long long)g_ctlseg_freed, (unsigned long long)g_ctlseg_reused);
+}
+static uint8_t *ctlseg_take(const cmd_t *o) {
+    uint8_t *m = NULL;
+    pthread_mutex_lock(&g_ctlseg_mu);
+    for (int i = 0; i < g_nctlseg && !m; i++) {
+        if (g_ctlseg[i].busy) continue;
+        g_ctlseg[i] = (ctlseg_t){ g_ctlseg[i].mem, o, 0, 0, 1 };
+        m = g_ctlseg[i].mem;
+        g_ctlseg_reused++;
+        ctlseg_report();
+    }
+    if (!m) {
+        const uint64_t b = atomic_fetch_add(&g_ctlseg_bytes, CTLSEG_SZ) + CTLSEG_SZ;
+        if (b > CTLSEG_CAP) {
+            pthread_mutex_unlock(&g_ctlseg_mu);
+            die("NVN control memory: host-lent control blocks reached %u MB (%llu blocks; callbacks asked %llu, answered %llu, refused %llu; tied %llu, freed %llu)", CTLSEG_CAP >> 20, (unsigned long long)(b / CTLSEG_SZ),
+                (unsigned long long)atomic_load(&g_ctl_req), (unsigned long long)atomic_load(&g_ctl_ans), (unsigned long long)atomic_load(&g_ctl_ref),
+                (unsigned long long)g_ctlseg_tied, (unsigned long long)g_ctlseg_freed);
+        }
+        m = malloc(CTLSEG_SZ);
+        if (!m) { pthread_mutex_unlock(&g_ctlseg_mu); die("NVN control memory: cannot lend a block"); }
+        if (g_nctlseg == g_capctlseg) {
+            const int cap = g_capctlseg ? g_capctlseg * 2 : 64;
+            ctlseg_t *nb = realloc(g_ctlseg, sizeof *nb * (size_t)cap);
+            if (!nb) { pthread_mutex_unlock(&g_ctlseg_mu); die("NVN control memory: cannot track a lent block"); }
+            g_ctlseg = nb; g_capctlseg = cap;
+        }
+        g_ctlseg[g_nctlseg++] = (ctlseg_t){ m, o, 0, 0, 1 };
+    }
+    pthread_mutex_unlock(&g_ctlseg_mu);
+    return m;
+}
+// The game adds [lo, hi) as control memory: blocks tied to an earlier answer over that range are dead (the game is done with their handles); then the blocks
+// cmd was lent while its callback was owed take this answer's range. A block cmd still writes entries into is not freed
+static void ctlseg_add(const cmd_t *o, uintptr_t lo, uintptr_t hi, int answered) {
+    if (!ctl_reclaim_on() || hi <= lo) return;
+    const uintptr_t cur = o && o->ctl_mem ? (uintptr_t)o->ctl_mem : 0;
+    pthread_mutex_lock(&g_ctlseg_mu);
+    for (int i = 0; i < g_nctlseg; i++) {
+        ctlseg_t *b = &g_ctlseg[i];
+        if (!b->busy || !b->hi || b->hi <= lo || b->lo >= hi) continue;
+        const cmd_t *owner = b->cmd;
+        if (owner && owner->ctl_mem && (uintptr_t)owner->ctl_mem >= (uintptr_t)b->mem && (uintptr_t)owner->ctl_mem < (uintptr_t)b->mem + CTLSEG_SZ) continue;
+        b->busy = 0; g_ctlseg_freed++;
+    }
+    for (int i = 0; answered && i < g_nctlseg; i++) {
+        ctlseg_t *b = &g_ctlseg[i];
+        if (!b->busy || b->hi || b->cmd != o) continue;
+        if (cur >= (uintptr_t)b->mem && cur < (uintptr_t)b->mem + CTLSEG_SZ) continue;
+        b->lo = lo; b->hi = hi; g_ctlseg_tied++;
+    }
+    pthread_mutex_unlock(&g_ctlseg_mu);
+}
+static void ctl_more(cmd_t *o, uint32_t need) {   // no room for an entry in ctl_mem
+#if defined(DM_NXN1X)
+    if (o->cb && !nvnh_guest_calls()) {   // s55: the game's callback runs when the gate returns; the entries go to a host-lent block until it adds a block
+        const int ev = NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY;
+        if (!s55_lookup(o, ev, NULL, NULL)) {   // (asked again only once that one is answered or another call overflows again)
+            atomic_fetch_add(&g_ctl_req, 1);
+            if (s55_defer(o, ev, need)) {   // Used / Free answer with the game's block as it is now (a host block: the game's is full)
+                const uint64_t u = o->ctl_host ? o->ctl_gsize : o->ctl_used < o->ctl_gsize ? o->ctl_used : o->ctl_gsize;
+                s55_note(o, ev, need, u, o->ctl_gsize - u);
+            } else ctl_count("the game's callback cannot run in this call", &g_ctl_ref);
+        }
+        ctl_set(o, ctlseg_take(o), CTLSEG_SZ, 1); ctl_count("a host block is lent", &g_ctlseg_n);
+        return;
+    }
+#endif
+    for (int tries = 0; o->cb && tries < 2 && (!o->ctl_mem || o->ctl_size - o->ctl_used < need); tries++)
+        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, need, o->cb_data);
+    if (!o->ctl_mem || o->ctl_size - o->ctl_used < need) ctl_set(o, ctlseg_take(o), CTLSEG_SZ, 1);
+}
+static void ctl_put(cmd_t *o, uint64_t e) {
+    const uint32_t need = e & CTL_LAST ? 8 : 16;
+    if (!o->ctl_mem || o->ctl_size - o->ctl_used < need) ctl_more(o, need);
+    uint8_t *p = o->ctl_mem + o->ctl_used;
+    memcpy(p, &e, 8);
+    o->ctl_used += 8;
+    if (!o->ctl_list) o->ctl_list = p;   // the list's first entry is the recording's handle
+}
+// Entries wait in ctl_q: the newest until the next one shows whether it is the last; one closed by a segment switch until host code writes it (ctl_flush), not inside AddCommandMemory
+static void ctl_push(cmd_t *o, uint64_t e) {
+    if (o->ctl_q[1]) { ctl_put(o, o->ctl_q[0]); o->ctl_q[0] = o->ctl_q[1]; o->ctl_q[1] = 0; }
+    o->ctl_q[o->ctl_q[0] ? 1 : 0] = e;
+}
+static void ctl_flush(cmd_t *o) { if (o->ctl_q[1]) { ctl_put(o, o->ctl_q[0]); o->ctl_q[0] = o->ctl_q[1]; o->ctl_q[1] = 0; } }
+static void ctl_chunk_close(cmd_t *o) {
+    if (o->chunk && o->cur > o->chunk) ctl_push(o, ctl_e(CTL_CHUNK, o->chunk, (uint64_t)(o->cur - o->chunk)));
+    o->chunk = NULL;
+}
+static uint32_t ctl_used_now(const cmd_t *o) { return o->ctl_used + 8u * (!!o->ctl_q[0] + !!o->ctl_q[1]); }   // the entries written and those still waiting
+NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) {
+#if defined(DM_NXN1X)
+    int answered = 0;
+    if (s55_clear(c, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, m, n)) { ctl_count("the game's callback added a block", &g_ctl_ans); answered = 1; }
+#endif
+    CB(c)->ctl_gsize = n > 0xfffffff8u ? 0xfffffff8u : (uint32_t)n;
+    ctl_set(CB(c), (uint8_t *)m, n, 0);
+#if defined(DM_NXN1X)
+    if (m && n) ctlseg_add(CB(c), (uintptr_t)m, (uintptr_t)m + n, answered);   // ctlreclaim (after ctl_set: the command buffer now writes into the game's block)
+#endif
+}
+// Get space for one record; if not enough, call back into the game per the NVN convention to add command memory. Placed in the current segment, the record joins the
+// recording's open piece of its control list
+static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
     size = (size + 7) & ~7u;
 #if defined(DM_NXN1X)
     {   // s55order: while this call still owes the callback, later records wait behind the first; once the gate has run it without memory, they go to a host-lent segment
         s55st_t *s = s55st_find(o);
-        if (s && !t_s55st_host && s55st_pending()) { uint8_t *w = s55st_put(s, size, keep); if (w) return w; }
+        if (s && !t_s55st_host && s55st_pending()) { uint8_t *w = s55st_put(s, size); if (w) return w; }
         if (s) s55st_flush(o, s, 1);
     }
 #endif
-    for (int tries = 0; !o->cur || o->cur + size + keep > o->end; tries++) {
+    for (int tries = 0; !o->cur || o->cur + size > o->end; tries++) {
         // The game's callback cannot supply enough (newer-SDK games hand out small chunks sized for real-device commands, or disable the callback and manage memory themselves): continue recording in a host segment instead of aborting
 #if defined(DM_NXN1X)
         if (!o->cb || tries == 2 || !nvnh_guest_calls()) {
 #else
         if (!o->cb || tries == 2) {
 #endif
-            static int once; if (!once++) LOG("[nvn] command memory: the game's callback did not add enough (cb=%p, need %u bytes), using a host-lent segment", (void *)o->cb, size + keep);
+            static int once; if (!once++) LOG("[nvn] command memory: the game's callback did not add enough (cb=%p, need %u bytes), using a host-lent segment", (void *)o->cb, size);
 #if defined(DM_NXN1X)
             {   // s55: the record goes into a host-lent segment and the game's callback runs when the gate returns; Used / Free answer with the guest chunk until then
-                int was_owed = s55_lookup(o, NULL, NULL);   // f1: a callback already owed for this command buffer (this call overflows again)
-                int owed = t_s55st_host ? 0 : s55_defer(o, size + keep), jmp = o->recording == 1 && o->cur != NULL;   // cmd_new_segment's JUMP takes 16 guest bytes
+                const int ev = NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY;
+                int was_owed = s55_lookup(o, ev, NULL, NULL);   // f1: a callback already owed for this command buffer (this call overflows again)
+                int owed = t_s55st_host ? 0 : s55_defer(o, ev, size);
+                const uint64_t gf = o->cur && o->end > o->cur ? (uint64_t)(o->end - o->cur) : 0;
                 if (owed && !was_owed && s55st_on()) {   // s55order: the record waits for the callback's memory; Used / Free answer with the guest chunk as it is
                     s55st_t *s = s55st_open(o);
-                    uint8_t *w = s ? s55st_put(s, size, keep) : NULL;
-                    if (w) { s55_note(o, size + keep, o->used, o->cur && o->end > o->cur ? (uint64_t)(o->end - o->cur) : 0); return w; }
+                    uint8_t *w = s ? s55st_put(s, size) : NULL;
+                    if (w) { s55_note(o, ev, size, o->used, gf); return w; }
                     if (s && !s->n) s55st_close(s);
                 }
-                uint8_t *gc = o->cur ? o->cur + (jmp ? 16 : 0) : NULL; uint64_t gu = o->used + (jmp ? 16 : 0), gf = gc && o->end > gc ? (uint64_t)(o->end - gc) : 0;
                 // f1: the game's memory comes at the gate's return: a segment for the rest of this call, not a full one (DM_F1_OWEDSEG=0: full, as before)
                 static int small = -1; if (small < 0) { const char *e = getenv("DM_F1_OWEDSEG"); small = !(e && *e == '0'); }
-                size_t want = (size_t)size + keep, sz = (owed || was_owed) && small ? (want + 16 > HOSTSEG_OWED ? (want + 16 + 0xfff) & ~(size_t)0xfff : HOSTSEG_OWED) : hostseg_size(o, 0, want);
+                size_t sz = (owed || was_owed) && small ? (size > HOSTSEG_OWED ? (size + 0xfff) & ~(size_t)0xfff : HOSTSEG_OWED) : hostseg_size(o, 0, size);
                 cmd_new_segment(o, hostseg_take(o, sz, owed || was_owed ? HS_OWED : o->cb ? HS_REFUSED : HS_NOCB), sz);
-                if (owed) s55_note(o, size + keep, gu, gf);
+                if (owed) s55_note(o, ev, size, o->used, gf);
                 break;
             }
 #else
-            size_t sz = hostseg_size(o, 0, size + keep); cmd_new_segment(o, hostseg_take(o, sz, o->cb ? HS_REFUSED : HS_NOCB), sz); break;
+            size_t sz = hostseg_size(o, 0, size); cmd_new_segment(o, hostseg_take(o, sz, o->cb ? HS_REFUSED : HS_NOCB), sz); break;
 #endif
         }
         if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
         { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ncb;
-          if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u (used in this segment %ld)", (unsigned long long)ncb, (void *)o, size + keep, o->cur && o->end ? (long)(o->cur - (o->end - 1)) : -1L); }
+          if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u (used in this segment %ld)", (unsigned long long)ncb, (void *)o, size, o->cur && o->end ? (long)(o->cur - (o->end - 1)) : -1L); }
 #if DM_WINDOWS
-        cbev(o, 'C', (uintptr_t)o->cur, size + keep);
+        cbev(o, 'C', (uintptr_t)o->cur, size);
 #endif
-        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size + keep, o->cb_data);
+        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
     uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);
-    if (o->recording == 2) { o->begin = p; o->recording = 1; }   // The recording's first record is its handle
+    if (o->recording == 2) { o->begin = p; o->recording = 1; }
+    if (o->recording) {
+        o->last_rec = p; o->last_len = size;   // where it finally lies (a record waiting in s55order's buffer is placed here later)
+        if (o->chunk && (uint64_t)(o->cur - o->chunk) > CTL_CHUNK_MAX) { if (p > o->chunk) ctl_push(o, ctl_e(CTL_CHUNK, o->chunk, (uint64_t)(p - o->chunk))); o->chunk = NULL; }
+        if (size > CTL_CHUNK_MAX) ctl_push(o, ctl_e(CTL_CHUNK, p, CTL_ONE));   // a record longer than a piece can say gets an entry of its own
+        else if (!o->chunk) o->chunk = p;
+        ctl_flush(o);
+    }
     return p;
 }
-static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) { return cmd_alloc_keep(o, size, OP_RESERVE); }
-// A recording starts with its first command, as in NVN: no BEGIN record, so an empty recording takes only its END. Games size command memory by GetCommandMemoryUsed
-// (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands, and with an
-// 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
+// A recording starts with its first command, as in NVN: no BEGIN record, and an empty recording takes no command memory, only its control entry. Games size command memory
+// by GetCommandMemoryUsed (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands,
+// and with an 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
 static void ubosnap_begun(const void *c); static void ubosnap_ended(const void *c, uint64_t h);   // ubosnap (below)
-static size_t h_nvnCommandBufferGetCommandMemoryUsed(const NVNcommandBuffer *c);
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     ubosnap_begun(c);   // ubosnap
     cmd_t *o = CB(c);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
+    o->chunk = NULL; o->ctl_list = NULL; o->ctl_q[0] = o->ctl_q[1] = 0; o->last_rec = NULL; o->last_len = 0;
+    pthread_mutex_lock(&g_hostseg_mu); o->rec_seq0 = g_hostseg_seq; pthread_mutex_unlock(&g_hostseg_mu);
 #if DM_WINDOWS
     cbev(o, 'B', (uintptr_t)o->cur, o->used);
 #endif
 }
+// The recording's last entry carries CTL_LAST; an empty recording's list is one empty piece. The handle is the list's first entry
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
-    uint8_t *p = cmd_alloc_keep(o, 8, 0); put_hdr(p, OP_END, 8);   // nothing follows: the END may take the segment's last bytes
+#if defined(DM_NXN1X)
+    s55st_settle(o);   // s55order: records still waiting are this recording's last piece
+#endif
+    ctl_chunk_close(o);
+    if (!o->ctl_q[0]) o->ctl_q[0] = ctl_e(CTL_CHUNK, NULL, 0);
+    ctl_flush(o);
     o->recording = 0;
     hostseg_home_end(o);
+    ctl_put(o, o->ctl_q[0] | CTL_LAST); o->ctl_q[0] = 0;
+    uint8_t *h = o->ctl_list; o->ctl_list = NULL;
 #if DM_WINDOWS
-    if (o->begin) { hrec_wrlock(); hrec_put((uintptr_t)o->begin, dm_nvn_frame_count(), o); hrec_wrunlock(); }
-    ubosnap_ended(c, (uint64_t)(uintptr_t)o->begin);   // ubosnap
-    cbev(o, 'E', (uintptr_t)o->begin, (uint64_t)(uintptr_t)o->cur);
+    ubosnap_ended(c, (uint64_t)(uintptr_t)h);   // ubosnap
+    cbev(o, 'E', (uintptr_t)h, (uint64_t)(uintptr_t)o->cur);
 #endif
-    return (NVNcommandHandle)o->begin;
+    return (NVNcommandHandle)h;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
-NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
-    for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
+// The pieces of a recording's control list in order (CTL_CHUNK entries, following links); 0 past the last. A handle that is not a list gives a red line and no pieces
+typedef struct { const uint8_t *e; int done; } ctl_iter;
+static int ctl_next(ctl_iter *it, uint64_t *out) {
+    for (int links = 0; !it->done && links < 1024; links++) {
+        uint64_t v; memcpy(&v, it->e, 8);
+        if (ctl_kind(v) == CTL_LINK) { it->e = ctl_addr(v); continue; }
+        if (ctl_kind(v) != CTL_CHUNK) { LOG("[RED] NVN command list: control entry %#llx at %p is no piece", (unsigned long long)v, (const void *)it->e); it->done = 1; return 0; }
+        it->e += 8; it->done = !!(v & CTL_LAST); *out = v & ~CTL_LAST; return 1;
+    }
+    if (!it->done) { LOG("[RED] NVN command list: more than 1024 links in a row at %p", (const void *)it->e); it->done = 1; }
+    return 0;
 }
+static int ctl_handle_ok(NVNcommandHandle h) {
+    if (h && !(h & 7) && !(h >> 47)) return 1;
+    LOG("[RED] CallCommands / CopyCommands / QueueSubmitCommands: handle %#llx is no command list", (unsigned long long)h); return 0;
+}
+static uint64_t ctl_piece_bytes(uint64_t v) {   // a CTL_ONE entry is one record, as long as its header says
+    uint64_t n = ctl_len(v);
+    if (n == CTL_ONE) { op_hdr h; memcpy(&h, ctl_addr(v), sizeof h); n = h.size; }
+    return n;
+}
+static void piece_red(const void *list, const uint8_t *base, uint64_t len, const uint8_t *p) {   // nvn_piece_next found bytes that are no record: the rest of the piece is skipped
+    static _Atomic uint64_t n; const uint64_t k = atomic_fetch_add(&n, 1) + 1;
+    if (k <= 8 || k % 1000 == 0) {
+        op_hdr h = {0, 0}; if ((uint64_t)(p - base) + sizeof h <= len) memcpy(&h, p, sizeof h);
+        LOG("[RED] NVN command list %p: bytes {op %u, size %u} at %p, %llu into its piece of %llu at %p, are no record: the rest of the piece is skipped (%llu so far)",
+            list, h.op, h.size, (const void *)p, (unsigned long long)(p - base), (unsigned long long)len, (const void *)base, (unsigned long long)k);
+    }
+}
+// CallCommands: the called recording's pieces join the caller's list (its records run in place at submit; its control memory may be given out again at once). It
+// takes no command memory
+NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    cmd_t *o = CB(c);
+    if (!o->recording) { LOG("[RED] CallCommands outside a recording"); return; }
+#if defined(DM_NXN1X)
+    s55st_settle(o);   // s55order: the records before the call
+#endif
+    for (int i = 0; i < n; i++) {
+        if (!ctl_handle_ok(h[i])) continue;
+        ctl_chunk_close(o);
+        ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v;
+        while (ctl_next(&it, &v)) if (ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
+    }
+}
+// CopyCommands: the called recording's records are copied into the caller's command memory, as the driver copies the GPU commands; the source may be recorded over at once.
+// A ubosnap marker is not the copy's (its buffers are taken for the handle it was recorded in)
+NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    cmd_t *o = CB(c);
+    if (!o->recording) { LOG("[RED] CopyCommands outside a recording"); return; }
+    for (int i = 0; i < n; i++) {
+        if (!ctl_handle_ok(h[i])) continue;
+        ctl_iter it = { (const uint8_t *)(uintptr_t)h[i], 0 }; uint64_t v;
+        while (ctl_next(&it, &v)) {
+            const uint8_t *const base = ctl_addr(v), *p = base; const uint64_t len = ctl_piece_bytes(v); op_hdr r; int k;
+            while ((k = nvn_piece_next(p, len - (uint64_t)(p - base), &r)) > 0) {
+                uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size); rec_moved(d, p, r.size);
+                if (r.op == OP_BEGIN) memset(d + 8, 0, r.size - 8);
+                p += r.size;
+            }
+            if (k < 0) piece_red((const void *)(uintptr_t)h[i], base, len, p);
+        }
+    }
+}
+// The host's list for one submitted handle: an OP_PIECE per piece of its control list, then OP_END. Read at the submit, as the game may write its control memory again
+// at once (docs/resort-ctl v2 P0-2); the records stay where they are. A host segment holding a piece is lent again only once this submit's replay is committed (hostseg_take)
+static uint8_t *nvn_submit_list(NVNcommandHandle h, uint64_t api) {
+    size_t n = 0, cap = 512; uint8_t *b = malloc(cap);
+    if (!b) die("NVN submit: out of memory for a command list");
+    const uintptr_t wlo = __atomic_load_n(&g_hostseg_lo, __ATOMIC_RELAXED), whi = __atomic_load_n(&g_hostseg_hi, __ATOMIC_RELAXED);
+    int locked = 0;
+    if (ctl_handle_ok(h)) {
+        ctl_iter it = { (const uint8_t *)(uintptr_t)h, 0 }; uint64_t v;
+        while (ctl_next(&it, &v)) {
+            const uint64_t len = ctl_piece_bytes(v); const uintptr_t a = (uintptr_t)ctl_addr(v);
+            if (!len) continue;
+            if (n + 24 + 8 > cap) { uint8_t *nb = realloc(b, cap *= 2); if (!nb) die("NVN submit: out of memory for a command list"); b = nb; }
+            const op_hdr hd = {OP_PIECE, 24}; const p_piece pc = {a, len};
+            memcpy(b + n, &hd, 8); memcpy(b + n + 8, &pc, 16); n += 24;
+            if (a < wlo || a >= whi) continue;
+            if (!locked) { pthread_mutex_lock(&g_hostseg_mu); locked = 1; }
+            for (int i = 0; i < g_nhostseg; i++) { hostseg_t *s = &g_hostseg[i]; if (a >= (uintptr_t)s->mem && a < (uintptr_t)s->mem + s->n && s->last_api < api) s->last_api = api; }
+        }
+    }
+    if (locked) pthread_mutex_unlock(&g_hostseg_mu);
+    const op_hdr end = {OP_END, 8}; memcpy(b + n, &end, 8);
+    return b;
+}
+static uint64_t *nvn_submit_lists(int n, const NVNcommandHandle *h, uint64_t api) {   // one host list per handle (freed by nvn_submit_free after the replay)
+    uint64_t *l = malloc((size_t)(n > 0 ? n : 1) * sizeof *l);
+    if (!l) die("NVN submit: out of memory for the command lists");
+    for (int i = 0; i < n; i++) l[i] = (uint64_t)(uintptr_t)nvn_submit_list(h[i], api);
+    return l;
+}
+static void nvn_submit_free(int n, uint64_t *l) { for (int i = 0; i < n; i++) free((void *)(uintptr_t)l[i]); free(l); }
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
     (void)loc; (void)flags;
     uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
@@ -2178,6 +2406,22 @@ static uint64_t g_usnp_unknown, g_usnp_handles;
 static int usnp_h_find(uint64_t h) {   // under g_usnp_mu
     for (int k = 0; k < g_usnp_hn; k++) if (g_usnp_h[k].h == h) return k;
     return -1;
+}
+// usnpmove (NPARK 11-30: Ocarina of Time's flower beds vanish once an area has loaded; fine in 2.5, not in 2.5.1): s55order writes a record that does not fit
+// into a waiting buffer and moves it into the game's memory later (s55st_flush). A marker written there was registered at its waiting place, so every submit
+// wrote its ref into the waiting buffer and the marker the replay reads kept ref 0: that bind read the game's memory (a later frame's constants) and not the
+// submit's bytes. The registration follows the marker to where it lies
+static void usnp_moved(const void *old, void *moved) {
+    const p_ubo_snap *m = moved;
+    if (((const op_hdr *)moved - 1)->op != OP_BEGIN || m->magic != USNP_MAGIC) return;
+    pthread_mutex_lock(&g_usnp_mu);
+    int found = 0;
+    for (int k = 0; k < g_usnp_ncb && !found; k++)
+        for (int i = 0; i < g_usnp_cb[k].n; i++) if (g_usnp_cb[k].e[i].m == old) { g_usnp_cb[k].e[i].m = (p_ubo_snap *)moved; found = 1; break; }
+    pthread_mutex_unlock(&g_usnp_mu);
+    static _Atomic uint64_t n_moved, n_lost;
+    const uint64_t k = atomic_fetch_add(found ? &n_moved : &n_lost, 1) + 1;
+    if (k <= 4 || (k & (k - 1)) == 0) LOG("[nvn] usnpmove: a ubosnap marker moved by s55order %s (%llu so far)", found ? "follows to its place" : "[RED] was not registered", (unsigned long long)k);
 }
 static void ubosnap_begun(const void *c) {   // nvnCommandBufferBeginRecording: c records a new handle; markers not ended yet go (their handle never ended)
     if (!g_usnp_ncb) return;
@@ -2581,6 +2825,11 @@ static void api_committed(uint64_t api, uint64_t f) {
     pthread_mutex_lock(&g_api_mu);
     slog("ticket committed", NULL, (long long)api, f, 0);
     g_api_map[api % S46_MAP].api = api; g_api_map[api % S46_MAP].f = f; if (api > g_api_top) g_api_top = api;
+    // g_api_done: every ticket up to it committed. Commits come in ticket order (the replay thread takes its jobs in order, a synchronous submit drains it first),
+    // so a gap waits for its ticket instead of being passed by a higher one (docs/resort-ctl v4, addition 1)
+    uint64_t done = atomic_load_explicit(&g_api_done, memory_order_relaxed);
+    while (done < g_api_top && g_api_map[(done + 1) % S46_MAP].api == done + 1) done++;
+    atomic_store_explicit(&g_api_done, done, memory_order_release);
     pthread_cond_broadcast(&g_api_cv); pthread_mutex_unlock(&g_api_mu);
 }
 static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns) {   // 1 once the ticket's commit is done on the GPU (mtl_wait's contract)
@@ -2599,15 +2848,17 @@ static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns) {   // 1 once the t
     if (!f) return 1;
     uint64_t el = now_ns() - t0; return mtl_wait(f, el >= lim ? 0 : lim - el);
 }
-static void s46_mark(const uint8_t *p, int depth, uint64_t api) {   // the syncs a list fences get the submit's ticket (as ind_prescan walks a list)
+static void s46_mark(const uint8_t *p, const uint8_t *end, int depth, uint64_t api) {   // the syncs a list fences get the submit's ticket (as ind_prescan walks a list; end: a piece's)
     for (int guard = 0; guard < 1 << 22; guard++) {
-        op_hdr hd; memcpy(&hd, p, sizeof hd);
-        if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7) || hd.size > (1u << 20)) return;   // (the replay reports it)
+        op_hdr hd;
+        if (end) { if (nvn_piece_next(p, (uint64_t)(end - p), &hd) <= 0) return; }   // (the replay reports a bad one)
+        else { memcpy(&hd, p, sizeof hd); if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7) || hd.size > (1u << 20)) return; }
         const uint8_t *a = p + 8;
         switch (hd.op) {
         case OP_END: return;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }   // jumpchk
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) s46_mark((const uint8_t *)(uintptr_t)t, depth + 1, api); break; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) s46_mark((const uint8_t *)(uintptr_t)t, NULL, depth + 1, api); break; }
+        case OP_PIECE: { p_piece pc; memcpy(&pc, a, sizeof pc); if (depth < 8) s46_mark((const uint8_t *)(uintptr_t)pc.addr, (const uint8_t *)(uintptr_t)(pc.addr + pc.len), depth + 1, api); break; }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = api; s->fenced = 1; atomic_fetch_add(&g_s46_marks, 1); break; }
         default: break;
         }
@@ -2663,7 +2914,7 @@ static void *s46_main(void *arg) {
             pthread_mutex_unlock(&g_sub_mu);
             gfx_leave();
             api_committed(j.api, f);
-            free(j.h);
+            nvn_submit_free(j.n, j.h);
             S46RD(7);
         } else if (j.kind == 1) {
             gfx_enter();
@@ -2744,11 +2995,10 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
         uint64_t t46 = now_ns();
         ((queue_t *)q)->submits++;
         s46_job j = {0}; j.serial = ((const queue_t *)q)->serial; j.ll = ((const queue_t *)q)->origin_ll; j.n = n > 0 ? n : 0;
-        if (!(j.h = malloc((size_t)(j.n ? j.n : 1) * sizeof *j.h))) die("s46: submit allocation failed");
-        if (j.n) memcpy(j.h, h, (size_t)j.n * sizeof *j.h);
         dm_host_mutex_lock(&g_s46_mu);
         j.api = atomic_fetch_add(&g_api_issued, 1) + 1;
-        for (int i = 0; i < j.n; i++) s46_mark((const uint8_t *)(uintptr_t)j.h[i], 0, j.api);   // before the game can wait on them
+        j.h = nvn_submit_lists(j.n, h, j.api);
+        for (int i = 0; i < j.n; i++) s46_mark((const uint8_t *)(uintptr_t)j.h[i], NULL, 0, j.api);   // before the game can wait on them
         s46_start(); s46_push(&j);
         pthread_mutex_unlock(&g_s46_mu);
         atomic_fetch_add(&g_nvn_ns, now_ns() - t46);
@@ -2762,14 +3012,16 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
     ((queue_t *)q)->submits++;
     mtl_queue_activate(((const queue_t *)q)->serial);
     mtl_set_queue_origin_lower_left(((const queue_t *)q)->origin_ll);
-    nvn_cap_submit(n, (const uint64_t *)h);   // DM_NVN_CAPTURE (nvn_capture.inc)
+    uint64_t s46_api = atomic_fetch_add(&g_api_issued, 1) + 1; g_nvn_fs_ticket = s46_api; g_nvn_fs_skip = 0;   // s46: this submit's ticket
+    uint64_t *l = nvn_submit_lists(n, h, s46_api);
+    nvn_cap_submit(n, l);   // DM_NVN_CAPTURE (nvn_capture.inc)
     mtl_sub_begin();
     nvn_ft_poll();
-    uint64_t s46_api = atomic_fetch_add(&g_api_issued, 1) + 1; g_nvn_fs_ticket = s46_api; g_nvn_fs_skip = 0;   // s46: this submit's ticket
-    mtl_sub_index((const uint64_t *)h, n);
-    for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
+    mtl_sub_index(l, n);
+    for (int i = 0; i < n; i++) { mtl_exec_rest(l + i + 1, n - i - 1); mtl_exec((const uint8_t *)(uintptr_t)l[i]); }
     mtl_exec_rest(NULL, 0);
     { uint64_t f46 = mtl_sub_commit(); api_committed(s46_api, f46); }
+    nvn_submit_free(n, l);
     pthread_mutex_unlock(&g_sub_mu);
     uint64_t dw = now_ns() - t0;
     atomic_fetch_add(&g_nvn_ns, dw); atomic_fetch_add(&g_sub_wall_ns, dw); slog("QueueSubmitCommands", q, n, mtl_last_fence(), dw / 1e6);
@@ -4373,7 +4625,7 @@ NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) {
     return (o->active > 0 && o->active <= o->ntex) ? o->active : o->ntex;
 }
 
-// Command buffer memory usage: record bytes written in this recording (accumulated across segments; the host does not use control memory, always 0); the memory callback switch is ignored.
+// Command buffer memory usage: record bytes written (accumulated across segments; a recording's end, links and calls are in control memory); the memory callback switch is ignored.
 // It used to be cur - begin: once a recording overflowed into a host segment, cur is in host memory (an address below the guest begin) and it returned 0. SMBW asks for this value after recording each material setup handle,
 // and on 0 (with control memory also 0) treats the recording as empty and marks the handle invalid (from main+0x4bb6c it clears bit 0 of the material entry +0x50); later draws no longer CALL it and inherit the previous object's vertex buffers / textures:
 // on the iPhone a batch of draws on odd frames of the opening course fetched vertices out of bounds, giving huge triangles and NaN (black band, black-edged glow, grey stripes). Without overflow the accumulated value equals cur - begin.
@@ -4383,19 +4635,28 @@ NVN_NOPROTO(nvnWindowGetNumActiveTextures, int, const NVNwindow *w) {
 NVN(nvnCommandBufferGetCommandMemoryUsed, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c;
     size_t r = m->begin ? (size_t)m->used : 0;
 #if defined(DM_NXN1X)
-    { uint64_t u; if (s55_lookup(m, &u, NULL)) r = (size_t)u; }   // s55: the callback is owed: the guest chunk's count at the overflow
+    { uint64_t u; if (s55_lookup(m, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, &u, NULL)) r = (size_t)u; }   // s55: the callback is owed: the guest chunk's count at the overflow
 #endif
 #if DM_WINDOWS
     cbev(c, 'U', (uintptr_t)m->cur, r);
 #endif
     return r; }
-NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { (void)c; return 0; }
-NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_size; }
-NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_size; }
+// Control memory, of the block the game last added (Used + Free = Size, docs/resort-ctl v4 P0-2): its entries while they go there; while they go to a host-lent block, the
+// numbers at the overflow if the game's callback is owed, else that block full
+static size_t ctl_used_game(const cmd_t *m) {
+    if (!m->ctl_host) { const uint32_t u = ctl_used_now(m); return u < m->ctl_gsize ? u : m->ctl_gsize; }
+#if defined(DM_NXN1X)
+    { uint64_t u; if (s55_lookup(m, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, &u, NULL)) return (size_t)u; }
+#endif
+    return m->ctl_gsize;
+}
+NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { return ctl_used_game((const cmd_t *)c); }
+NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c; return m->ctl_gsize - ctl_used_game(m); }
+NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_gsize; }
 // Size and free bytes of the command memory the game last added (DRAGON QUEST XI S, Unreal Engine 4.18): as in NVN, size = used + free; free is what is left in the current segment
 NVN(nvnCommandBufferGetCommandMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c; size_t r = m->cur && m->end > m->cur ? (size_t)(m->end - m->cur) : 0;
 #if defined(DM_NXN1X)
-    { uint64_t f; if (s55_lookup(m, NULL, &f)) r = (size_t)f; }   // s55: the callback is owed: what was left in the guest chunk
+    { uint64_t f; if (s55_lookup(m, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, NULL, &f)) r = (size_t)f; }   // s55: the callback is owed: what was left in the guest chunk
 #endif
 #if DM_WINDOWS
     cbev(c, 'F', (uintptr_t)m->cur, r);
@@ -4630,7 +4891,6 @@ NVN_NOPROTO(nvnProgramSetSampleShading, NVNboolean, NVNprogram *p, int mode) { (
 // Singular / combined forms → plural / separate forms; state the replay layer does not have yet (conditional render, depth bounds, ...) is logged once and drawing continues (better to over-draw than to drop).
 #include "../tex/nvn_deswizzle.h"
 
-NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) { h_nvnCommandBufferCopyCommands(c, n, h); }   // the replay layer treats CALL and COPY alike
 // Combined texture handle (texture id | sampler id << 20) is recorded into the texture slot as is: the replay layer takes the texture from the low 20 bits and the sampler from the high bits (nvn_mtl.m NVN_RB_SAMPT)
 // One combined handle: recorded as the hardware lays the command out, the handle 16 bytes in, where Luigi's Mansion 3 patches it after recording (nvn_obj.h p_bind_tex1)
 NVN(nvnCommandBufferBindTexture, void, NVNcommandBuffer *c, NVNshaderStage st, int i, NVNtextureHandle h) { st = st_host(st);

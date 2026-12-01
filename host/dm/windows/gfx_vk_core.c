@@ -6340,6 +6340,13 @@ static void occ2_init(void) {   // slots_init, after g_oq
         e = "s3";
         VKLOG("occ-s3: title default from its policy (occ_s3; DM_VK_OCC2=0 the old path)");
     }
+    // occs3all (NPARK 12-01): every title. The old path (occkey) writes each report from the same report's count one frame before; since 2.1 made that live
+    // (2.0 wrote a fixed 4096), FF Resonance's reports flipped between 0 and non-zero every frame and its picture broke. s3 counts as the GPU does, in stream
+    // order, as nxnative does for every game; Resonance on s3: normal. Without the GPU features s3 needs, occ2_s2_init falls back to the old path with a [RED] line
+    if (!(e && *e)) {
+        e = "s3";
+        VKLOG("occ-s3: default for every title (occs3all; DM_VK_OCC2=0 the old path)");
+    }
     if (e && *e) {
         if ((e[0] == 's' || e[0] == 'S') && e[1] >= '1' && e[1] <= '3' && !e[2]) want = e[1] - '0';
         else if (strcmp(e, "0")) want = -1;
@@ -6402,6 +6409,11 @@ void vk_occ2_begin(VkCommandBuffer cb, uint64_t ser) {
     else { if (g_occ2_ck[i].lap != lap && !occ2_prep(ser, ser + 1)) return; g_occ2_ck[i].fence = g_fence + 1; g_o2.q++; g_o2.sub_q++; g_o2_bits[slot >> 6] |= 1ull << (slot & 63); }
     g_occ2_act = (int)slot; g_occ2_cb = cb;
     vkCmdBeginQuery(cb, g_occ2_q, (uint32_t)g_occ2_act, g_oq_flags);
+}
+// ootdlss hidden meshes (Longshot hidden_depth_draw: "a draw the game asks about with an occlusion query"): a samples-passed window is open for this draw
+int vk_occ_counting_now(void) {
+    if (g_occ2) return tl_wv ? tl_wv->oq_counting : g_occ2 >= 2 ? occ2_counting() : g_oq_counting;
+    return g_oq && (tl_wv ? tl_wv->oq_counting : g_oq_counting);
 }
 static void occ2_span_end(void) {   // oq_end with DM_VK_OCC2=s1: the draw's query ended, the old span posted as its serials (summed per epoch by the completion thread)
     vk_occ2_end();

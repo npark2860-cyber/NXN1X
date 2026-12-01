@@ -1379,6 +1379,7 @@ void vk_tex_mem_attrib(void) {
     nvnr_unlock(&g_img_mu);
 }
 uint64_t g_views_made;   // texture views made (vk_tex_view; gfx_vk_core.c NVN2 memory report)
+static _Thread_local int tl_img_want_rt;   // rtrule: img_new makes the image with the attachment usage a same-size integer view needs (vk_rt_reinterp); only for a render view
 static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     vkimg_t *im = calloc(1, sizeof *im);
     if (!im) return NULL;
@@ -1407,8 +1408,14 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
         d->target == 2 ? VK_IMAGE_TYPE_3D : d->target == 0 || d->target == 3 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, f->vk,
         {im->w, im->h, im->d}, im->levels, im->layers, (VkSampleCountFlagBits)im->samples, VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
     if (im->samples > 1) ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-    // Zelda encodes each BC4 block through an eight-byte RGBA16UI color view.
-    if (f->vk == VK_FORMAT_BC4_UNORM_BLOCK) {
+    // Zelda encodes each BC4 block through an eight-byte RGBA16UI color view; Splatoon Raiders (NPARK 11-30 23:34: its buttons' labels were a
+    // 400x240 RGTC2 target, "draw with no usable render target") each BC5 block through a sixteen-byte RGBA32UI one
+    // Splatoon Raiders (NPARK 11-30 23:40, its play black, the subtitles kept) renders its scene into an RGB9E5 (E5B9G9R9) texture through an R32UI view,
+    // every frame ("rtskip: ... nvn format 0x40 ... view format 0xb"): E5B9G9R9 has no colour attachment support, so the image needs the usage through its
+    // R32UI view (extended usage), as these block formats do
+    // rtrule (NPARK 11-30 23:42: a rule, not one format at a time): every image whose format a colour attachment cannot be, and that a same-size integer view
+    // can render into (vk_rt_reinterp: the BC families through one texel a block, E5B9G9R9 through R32UI), gets the usage when the driver allows it
+    if (tl_img_want_rt && !(ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && vk_rt_reinterp(f->vk)) {   // (NPARK 23:44: only when needed: a render view asked for it)
         VkImageFormatProperties limits;
         VkImageUsageFlags raw_usage = ci.usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (vkGetPhysicalDeviceImageFormatProperties(V.pd, ci.format, ci.imageType,
@@ -2253,11 +2260,11 @@ static void keep_gw_report(void) {
 // g_img_mu held, in a submission
 int vk_rec_pass_state(void);   // gfx_vk_exec.c: the recording thread's pass state (0: none open)
 static uint64_t g_img_upgraded, g_img_upg_late, g_img_upg_main;
-static int img_upgrade(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
-    int tw; if (im->samples > 1 || (!img_storage_ok(f, &tw) && !img_typed_storage_ok(f))) return 0;   // ootu32: also for declared-format views
-    tex_t t2 = *t; t2.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
-    vkimg_t *n = img_new(&t2, f); if (!n) return 0;
-    if (!(n->usage & VK_IMAGE_USAGE_STORAGE_BIT) || n->w != im->w || n->h != im->h || n->d != im->d || n->layers != im->layers || n->levels != im->levels || n->fmt != im->fmt) {
+static int img_upgrade(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int rt) {   // rt (rtrule): the attachment usage a render view needs, not storage
+    int tw; if (im->samples > 1 || (!rt && !img_storage_ok(f, &tw) && !img_typed_storage_ok(f))) return 0;   // ootu32: also for declared-format views
+    tex_t t2 = *t; if (!rt) t2.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    tl_img_want_rt = rt; vkimg_t *n = img_new(&t2, f); tl_img_want_rt = 0; if (!n) return 0;
+    if (!(n->usage & (rt ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT)) || n->w != im->w || n->h != im->h || n->d != im->d || n->layers != im->layers || n->levels != im->levels || n->fmt != im->fmt) {
         if (n->sub) vk_defer_free_image_sub(n->img, n->sub); else vk_defer_free_image(n->img, n->mem);
         free(n); return 0; }
     const int written_now = im->used == g_tex_frame && im->gpu_w;
@@ -2289,8 +2296,9 @@ static int img_upgrade(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     vk_tex_content_changed(im);
     if (im->scaled) { img_drop(im->scaled); im->scaled = NULL; }
     im->img = n->img; im->mem = n->mem; im->sub = n->sub; im->allocation_bytes = n->allocation_bytes; im->usage = n->usage; im->cflags = n->cflags; im->layout = n->layout;
-    im->flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    if (!rt) im->flags |= NVN_TEXTURE_FLAGS_IMAGE;
     free(n);
+    if (rt) { static uint64_t nr; const uint64_t q = ++nr; if (q <= 8 || !(q & (q - 1))) VKLOG("rtrule: %llu images made again with the attachment usage a render view needs, contents copied (%ux%u vk format %d levels %u layers %u)", (unsigned long long)q, im->w, im->h, im->fmt, im->levels, im->layers); return 1; }
     uint64_t k = ++g_img_upgraded; if (!(k & (k - 1)))
         VKLOG("r72: %llu textures given storage usage for an image lookup, contents copied (%ux%u format %d levels %u layers %u; written earlier in their submission: %llu copied "
               "in the main command buffer after those writes, %llu inside an open pass and copied before them)", (unsigned long long)k, im->w, im->h, im->fmt, im->levels, im->layers,
@@ -2349,6 +2357,8 @@ static uint64_t video_surface_seq(const tex_t *t);
 static int movie_upload_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXN1X_MOVIE_UPLOAD"); v = !(e && *e == '0'); } return v; }
 static int video_range_has(uint64_t addr);
 #endif
+static _Thread_local int tl_tex_want_rt;   // rtrule: this lookup is for a render view (vk_tex_view): an image of a vk_rt_reinterp format gets the attachment usage
+
 vkimg_t *vk_tex(const tex_t *t) {
     if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0)) return NULL;
     const vkfmt_t *f = vk_fmt(t->d.format);
@@ -2375,7 +2385,9 @@ vkimg_t *vk_tex(const tex_t *t) {
     int tw_upg = 0;
     const int need_upg = im && !im->s2t && !im->no_storage_upgrade && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
                          im->samples <= 1 && (img_storage_ok(f, &tw_upg) || img_typed_storage_ok(f));
-    if (g_vk_tex_wk && (!im || im->archive || need_upg)) {
+    // rtrule (NPARK 11-30 23:44, only when needed): a render view of an image made without the attachment usage that a same-size integer view gives it
+    const int need_rt = tl_tex_want_rt && im && !im->s2t && !im->no_rt_upgrade && im->samples <= 1 && !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && vk_rt_reinterp(f->vk);
+    if (g_vk_tex_wk && (!im || im->archive || need_upg || need_rt)) {
         g_vk_tex_refused = !im ? 1 : im->archive ? 2 : 3; nvnr_unlock(&g_img_mu); return NULL; }
     if (!im && keyed && dm_sdk_ounce() && t->pool && t->pool->vp && t->pool->vmode == 2 && t->mem && t->L.size >= (32ull << 20)) im = sparse_share(&k, t);   // NVN2 (11-16)
     int fresh = 0;
@@ -2383,7 +2395,7 @@ vkimg_t *vk_tex(const tex_t *t) {
         extern uint64_t g_rd_ns[64], g_rd_n[64]; uint64_t now_ns(void); const uint64_t rn0 = g_rdiag > 0 ? now_ns() : 0;   // replay2 replaydiag: slot 61 evict_overlaps, 60 img_new
         if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
         const uint64_t rn1 = rn0 ? now_ns() : 0;
-        im = img_new(t, f); if (!im) { nvnr_unlock(&g_img_mu); return NULL; }
+        tl_img_want_rt = tl_tex_want_rt; im = img_new(t, f); tl_img_want_rt = 0; if (!im) { nvnr_unlock(&g_img_mu); return NULL; }
         if (rn0) { const uint64_t rn2 = now_ns(); g_rd_ns[61] += rn1 - rn0; g_rd_ns[60] += rn2 - rn1; g_rd_n[60]++; }
     rdi_new(im, t->d.flags);   // slot12 replaydiag
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->made = g_tex_frame; im->gaddr = (uint64_t)(uintptr_t)t->mem; im->flags = t->d.flags; im->kd = t->d; g_img_n++; g_img_bytes += t->L.size;
@@ -2421,7 +2433,8 @@ vkimg_t *vk_tex(const tex_t *t) {
     if (vk_sub_open()) im->last_use = mtl_last_fence() + 1;
     else im->external_use = 1;   // the compositor has a separate completion fence
     if (im->archive && !img_archive_restore(im)) { nvnr_unlock(&g_img_mu); return NULL; }
-    if (!fresh && need_upg && vk_sub_open()) { if (!img_upgrade(im, t, f)) im->no_storage_upgrade = 1; }   // r72 (not a sparse layered image)
+    if (!fresh && need_upg && vk_sub_open()) { if (!img_upgrade(im, t, f, 0)) im->no_storage_upgrade = 1; }   // r72 (not a sparse layered image)
+    if (!fresh && need_rt && vk_sub_open()) { if (!img_upgrade(im, t, f, 1)) im->no_rt_upgrade = 1; }   // rtrule
     nvnr_unlock(&g_img_mu);
     if (!vk_sub_open()) return fresh ? NULL : im;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
     // R6/R7/R8 (parallel recording), R8: the upload / first-use tail under the outer recording lock (the image's upload state: packaged, pkg_*, lin_*, cc_ser, gpu_w;
@@ -3127,7 +3140,7 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
         storage_desc.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
         t = &storage_desc;
     }
-    vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
+    tl_tex_want_rt = as_attachment; vkimg_t *im = vk_tex(t); tl_tex_want_rt = 0; if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
 #if defined(DM_NXN1X)
     if (im->native_stale && im->scaled_valid) {   // 2X persist (gfx_vk_exec.c vk_persist_note_1x, log only): a view of a 1X copy that is behind its 4K one
@@ -3195,8 +3208,7 @@ static VkImageView image_view_result(vkimg_t *im, const tex_t *t, const view_t *
                                      swz.b = apply(swz_comp(vw->swz[2]), &o, VK_COMPONENT_SWIZZLE_B); swz.a = apply(swz_comp(vw->swz[3]), &o, VK_COMPONENT_SWIZZLE_A); }
     } else swz = (VkComponentMapping){0};
     VkFormat fmt = f->vk;
-    int raw_blocks = as_attachment && im->fmt == VK_FORMAT_BC4_UNORM_BLOCK &&
-                     fmt == VK_FORMAT_R16G16B16A16_UINT && nlv == 1 && nly == 1;
+    int raw_blocks = as_attachment && vk_raw_block_view(im->fmt, fmt) && nlv == 1 && nly == 1;
     if ((im->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) ||
         (!raw_blocks && f->compressed != vk_fmt(im->nvn_format)->compressed)) fmt = im->fmt;
     // Eden's render-pass keys use the packed spelling of these little-endian
@@ -3798,3 +3810,28 @@ void vk_tbuf_fresh(VkCommandBuffer cb) {
     if (any) { vk_img_barrier_all(cb);   // before the reads
         uint64_t c = g_tb_fresh_n; if (c <= 2 || !(c & (c - 1))) VKLOG("r150: texture buffer copies made again after a GPU write in the same part: %llu (%.1f MB in all)", (unsigned long long)c, g_tb_fresh_bytes / 1048576.0); }
 }
+
+// rtrule (NPARK 11-30): a block-compressed image rendered through a view whose texel is one encoded block (Zelda's BC4 through RGBA16UI, Splatoon Raiders'
+// BC5 through RGBA32UI): the pass is a quarter of the image each way, one output pixel a 4x4 block. Bytes of a block: 8 for BC1 / BC4, 16 for the others
+static int bc_block_bytes(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC4_UNORM_BLOCK: case VK_FORMAT_BC4_SNORM_BLOCK:
+        return 8;
+    case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK: case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+    case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+        return 16;
+    default:
+        return 0;
+    }
+}
+int vk_raw_block_view(VkFormat img, VkFormat view) {
+    const int b = bc_block_bytes(img);
+    if (b == 8) return view == VK_FORMAT_R16G16B16A16_UINT || view == VK_FORMAT_R32G32_UINT;
+    if (b == 16) return view == VK_FORMAT_R32G32B32A32_UINT;
+    return 0;
+}
+// An image format no colour attachment can be, that a same-size integer view renders into: the BC families (one texel a block) and E5B9G9R9 (R32UI,
+// Splatoon Raiders' cutscenes). Such images are made with the attachment usage through extended usage when the driver allows (image creation above)
+int vk_rt_reinterp(VkFormat f) { return bc_block_bytes(f) != 0 || f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32; }

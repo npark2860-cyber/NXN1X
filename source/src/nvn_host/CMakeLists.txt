@@ -47,7 +47,7 @@ set(NVN_HOST_C
     nxn1x/nvnh_rt.c nxn1x/nvnh_policy.c nxn1x/nvnh_posix.c)
 list(TRANSFORM NVN_HOST_C PREPEND "${NVN_HOST_DM}/")
 
-add_library(nvn_host STATIC ${NVN_HOST_C} ${NVN_HOST_ASM} "${NVN_HOST_DM}/nxn1x/nvnh_memory_guard.cpp" "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h")
+add_library(nvn_host STATIC ${NVN_HOST_C} ${NVN_HOST_ASM} "${NVN_HOST_DM}/nxn1x/nvnh_memory_guard.cpp" "${NVN_HOST_DM}/windows/gfx_vk_ootdl_longshot.cpp" "${NVN_HOST_GEN}/${NVN_HOST_GAME}/game_profile.h")
 target_include_directories(nvn_host PUBLIC "${NVN_HOST_DM}/nxn1x")
 target_include_directories(nvn_host PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:${NVN_HOST_DM}/windows/compat/include>" "${NVN_HOST_DM}/host" "${NVN_HOST_DM}/gfx/nvn" "${NVN_HOST_DM}/gfx/tex" "${NVN_HOST_DM}/gfx/nvn/include"

@@ -34,6 +34,8 @@ GO MODE는 실행 폴더의 `NXN1X-Go.cmd`로 시작할 수 있다. 연결 체�
 | `NXN1X_POOL_MODE` | import | import, copy, hybrid, auto | 풀 모드 첫 조회에 고정 | 게스트 메모리를 가져오거나 복사. auto는 N1X에서 copy 선택. [gfx_vk_core.c 1506](../host/dm/windows/gfx_vk_core.c#L1506) |
 | `NXN1X_POOL_SELFTEST` | 끔 | 1 켬, 0 끔 | NVN Vulkan 자체 검사 중 | 메모리 풀 복사 경로 검사. 자체 검사 진입도 필요. [gfx_vk_core.c 220](../host/dm/windows/gfx_vk_core.c#L220) |
 | `DM_NVN_GPU_OWN_AFTER_CPU` | 끔 | 1 켬, 0 끔 | 첫 조회에 고정 | CPU가 쓴 뒤 GPU가 만든 텍스처의 소유권 처리 비교. [hle_nvn.c 608](../host/dm/gfx/nvn/hle_nvn.c#L608) |
+| `DM_NVN_CTL_RECLAIM` | 1 | 0 끔 | 첫 조회에 고정 | 게임 콜백이 답한 블록 위로 게임이 컨트롤 메모리를 다시 주면, 호스트가 빌려준 컨트롤 블록을 다시 씀(0: 예전처럼 회수 안 함, 256 MB에서 FATAL). [hle_nvn.c 1896](../host/dm/gfx/nvn/hle_nvn.c#L1896) |
+| `DM_S55_FIT` | 1 | 0 끔 | 첫 조회에 고정 | s55order로 기다리던 레코드가 게임이 준 새 청크에 안 들어가면 그 레코드부터 호스트 세그먼트로 보냄(0: 2.5.1처럼 콜백을 다시 요청, 아르세우스 1 KB 청크에서 무한 콜백). [hle_nvn.c 1763](../host/dm/gfx/nvn/hle_nvn.c#L1763) |
 | `DM_VK_GPUW_CPU_AFTER` | 켬 | 1 켬, 0 끔 | 첫 조회에 고정 | GPU가 쓴 범위를 CPU가 나중에 다시 쓰면 CPU 소유로 판정. [gfx_vk_tex.c 2678](../host/dm/windows/gfx_vk_tex.c#L2678) |
 | `DM_VK_GPUW_RANGE` | 켬 | 1 켬, 0 끔 | 첫 조회에 고정 | GPU가 쓴 메모리 범위 추적. [gfx_vk_tex.c 2677](../host/dm/windows/gfx_vk_tex.c#L2677) |
 | `DM_VK_COPYBACK_FULL` | 끔 | 변수 해제 시 끔. 0을 포함해 값을 설정하면 켬 | 복사 루틴은 첫 조회에 고정. 동기화 경로는 재조회 | 전체 풀 되읽기와 범위별 되읽기 비교. 실행 전 설정. [gfx_vk_core.c 2967](../host/dm/windows/gfx_vk_core.c#L2967) |
@@ -52,7 +54,7 @@ GO MODE는 실행 폴더의 `NXN1X-Go.cmd`로 시작할 수 있다. 연결 체�
 | `DM_VK_PARALLEL_SELFTEST` | 끔 | 0 끔, 1 기본, 2 부하 검사 | 병렬 워커 생성 시 | 병렬 기록 경로 자체 검사. [gfx_vk_core.c 4051](../host/dm/windows/gfx_vk_core.c#L4051) |
 | `DM_VK_PASS_TIMES` | 봉인전기 켬, 그 외 끔 | 1 켬, 0 끔 | Vulkan 쿼리 풀 생성 시 | 렌더 패스별 GPU 타임스탬프 수집. [gfx_vk_core.c 3664](../host/dm/windows/gfx_vk_core.c#L3664) |
 | `DM_VK_REPLAYDIAG` | 끔 | 1 켬, 0 끔 | 첫 조회에 고정 | GPU 리플레이 진단 기록. [hle_nvn.c 2074](../host/dm/gfx/nvn/hle_nvn.c#L2074) |
-| `DM_VK_OCC2` | 오카리나 s3, 그 외 0 | 0, s1, s2, s3 | 오클루전 쿼리 초기화 | 가시성 쿼리 구현 단계 선택. 필요한 GPU 기능이 없으면 기존 경로 사용. [gfx_vk_core.c 5558](../host/dm/windows/gfx_vk_core.c#L5558) |
+| `DM_VK_OCC2` | s3 (모든 게임, occs3all 12-01) | 0, s1, s2, s3 | 오클루전 쿼리 초기화 | 가시성 쿼리 구현 단계 선택. 필요한 GPU 기능이 없으면 기존 경로 사용. [gfx_vk_core.c 5558](../host/dm/windows/gfx_vk_core.c#L5558) |
 | `DM_VK_OCCDIAG` | 끔 | 1 켬, 0 끔 | 제출 시 환경 변경 반영 | 오클루전 계측을 600회 화면 제출마다 기록. [gfx_vk_exec.c 846](../host/dm/windows/gfx_vk_exec.c#L846) |
 | `DM_VK_RC_OCC` | 켬 | 1 실제 값, 0 미확정 처리 | 제출 시 환경 변경 반영 | 조건부 그리기가 실제 가시성 결과를 사용하도록 지정. [gfx_vk_exec.c 845](../host/dm/windows/gfx_vk_exec.c#L845) |
 | `DM_VK_S63` | 0 | 0 기본, 1 연속 배리어 생략, 2 소스 접근을 쓰기로 제한, 3 둘 다 | GPU 제출에서 환경 변경 반영 | 전체 메모리 배리어의 중복과 접근 마스크 비교. [gfx_vk_exec.c 879](../host/dm/windows/gfx_vk_exec.c#L879) |
@@ -65,6 +67,11 @@ GO MODE는 실행 폴더의 `NXN1X-Go.cmd`로 시작할 수 있다. 연결 체�
 | 스위치 | 기본 동작 | 설정값 | 반영 시점 | 용도와 근거 |
 |---|---|---|---|---|
 | `DM_VK_OOT_DLSS` | 오카리나·NVIDIA·DLSS SR 설정이 모두 맞으면 켬 | 1 켬, 0 끔 | 게스트 지터 패치는 NSO 로드, 렌더러는 설정 변경 시 | 게임 업스케일 경로를 DLSS SR로 대체. 두 경로를 함께 시험할 때는 재시작. [gfx_vk_exec.c 5065](../host/dm/windows/gfx_vk_exec.c#L5065) · [nso.cpp 569](../source/src/core/loader/nso.cpp#L569) |
+| `DM_VK_OOT_ACTOR` | 켬 (DLSS가 도는 오카리나에서만) | 0 끔 | 실시간 (DM_CTL) | 롱샷 액터 모션 통째 포팅: 스킨 그리기를 이번·이전 프레임 뼈로 다시 그려 자기 모션을 넣고, 숨은 메시(색 없이 깊이만 3프레임)의 깊이 그리기를 뺌. 0이면 둘 다 끔(카메라 모션만). [gfx_vk_ootdl_actor.inc 65](../host/dm/windows/gfx_vk_ootdl_actor.inc#L65) · [gfx_vk_ootdl_longshot.cpp](../host/dm/windows/gfx_vk_ootdl_longshot.cpp) |
+| `DM_VK_CS_SKIP` | 켬 (모든 게임) | 0 끔 | 시작 시 한 번 | 롱샷 방식 compute 디스패치: 파이프라인이 아직 빌드 중이면 처음 한 번만 최대 500ms 기다리고 그 디스패치와 이후 디스패치를 뺌(로그 "csskip:"). 0이면 빌드가 끝날 때까지 기다림(이전 동작). [gfx_vk_eden.inc 496](../host/dm/windows/gfx_vk_eden.inc#L496) |
+| `DM_VK_OOT_DLSS_DEBUG` | 끔 | motion: 모션 보기 | 실시간 (DM_CTL) | 진단. OoT DLSS 입력 색 대신 모션 벡터를 보여 줌(빨강 = 좌우, 초록 = 위아래, 16px에서 최대, 파랑 = 깊이). 롱샷 RX_VK_DLSS_DEBUG=motion 그대로. MOTION_VIEW.cmd로 켜고 끔. [gfx_vk_exec.c 6388](../host/dm/windows/gfx_vk_exec.c#L6388) |
+| `DM_VK_OOT_ACTOR_DIAG` | 끔 | 1 켬 | 실시간 (DM_CTL) | 진단. 칼집(1c2e997a2edb685c)과 방패(02f3286e93dfbe3b) 그리기를 30패스마다 한 줄씩 기록: 장면 여부, 이전 포즈 짝, 다시 그렸는지, 원점, 위치, 뼈 이동량. [gfx_vk_ootdl_actor.inc 429](../host/dm/windows/gfx_vk_ootdl_actor.inc#L429) |
+| `DM_VK_OOT_ACTOR_TOL` | 64 | 깊이 float 단계 수 | 실시간 (DM_CTL) | 진단. 액터 모션이 다시 그린 픽셀을 그 그리기 것으로 보는 장면 깊이와의 차이(롱샷 RX_VK_DLSS_ACTOR_TOL). 크게 하면 깊이 비교에서 버려지는지 확인 가능. [gfx_vk_ootdl_actor.inc 237](../host/dm/windows/gfx_vk_ootdl_actor.inc#L237) |
 | `DM_VK_OOTDLSS_SURVEY` | 끔 | 1 켬, 0 끔 | 첫 조회에 고정 | 업스케일 패스와 리소스 조사. [gfx_vk_exec.c 1760](../host/dm/windows/gfx_vk_exec.c#L1760) |
 | `DM_VK_OOT_DESC_DIAG` | 끔 | 1 켬, 0 끔 | 제출 시 환경 변경 반영 | Castle Town의 텍스처·샘플러 선택 기록. [gfx_vk_exec.c 848](../host/dm/windows/gfx_vk_exec.c#L848) |
 | `DM_VK_EXPOSURE_METER` | 대상 타이틀에서 켬 | 정확히 1 켬, 0 끔 | 대상 타이틀에서 최초 1회 | 노출 측정값의 0 보정. [gfx_vk_core.c 6546](../host/dm/windows/gfx_vk_core.c#L6546) · [nvn_exposure_meter.h 74](../host/dm/windows/nvn_exposure_meter.h#L74) |

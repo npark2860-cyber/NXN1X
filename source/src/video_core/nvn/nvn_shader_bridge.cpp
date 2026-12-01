@@ -765,6 +765,23 @@ int nvn_eden_pipeline_writes(nvn_eden_pipeline* p) {   // pipeskip (Longshot's w
     }
     return 0;
 }
+uint32_t nvn_eden_pipeline_color_writes(nvn_eden_pipeline* p) {   // Longshot target_write_mask: the fragment stage (the last of NUM_STAGES)
+    const auto* r = reinterpret_cast<const PipelineRecord*>(p);
+    if (!r || !r->graphics) {
+        return 0;
+    }
+    const auto& infos = r->graphics->NvnStageInfos();
+    const auto& fs = infos[infos.size() - 1];
+    uint32_t mask = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (!fs.stores_frag_color[i]) {
+            continue;
+        }
+        const uint32_t written = fs.frag_color_components[i] & 0xF;
+        mask |= (written ? written : 0xFu) << (4 * i);
+    }
+    return mask;
+}
 void* nvn_eden_pipeline_full(nvn_eden_pipeline* p) {
     const auto* r = reinterpret_cast<const PipelineRecord*>(p);
     if (!r || !r->graphics || !r->graphics->IsBuilt()) {

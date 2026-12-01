@@ -119,7 +119,7 @@ static int fgc_images(uint32_t w, uint32_t h) {
         }
     }
     for (int i = 0; i < FGC_NIMG; i++)
-        if (!ootdl_img(w, h, k_fgc_fmt[i], &g_fgc.img[i], &g_fgc.mem[i], &g_fgc.view[i])) return 0;
+        if (!ootdl_img(w, h, k_fgc_fmt[i], 0, &g_fgc.img[i], &g_fgc.mem[i], &g_fgc.view[i])) return 0;
     g_fgc.w = w;
     g_fgc.h = h;
     g_fgc.fresh = 1;

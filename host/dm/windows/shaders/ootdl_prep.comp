@@ -17,13 +17,15 @@
 //    there disagrees (over 4 %), the surface moved by itself. When the frame before's distance at the same pixel agrees, it kept
 //    its place on screen (the character the camera follows): its vector is zero. Either way the pixel gets pc.zmask in the bias
 //    mask, so DLSS takes this frame's colour where its history holds something else (Navi's and Link's trails)
+//  - the motion view (Longshot RX_VK_DLSS_DEBUG=motion, DM_VK_OOT_DLSS_DEBUG=motion): pc.flags bit 4: the motion shown as the colour instead (|x|, |y| over 16
+//    px as red and green, the depth as blue); bit 5: only that, from the motion image as it is then (after the actor motion drew into it)
 // The game's clip space: depth from -1 to 1 (NVN's default), y up, the picture's rows top down.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D scene;
 layout(binding = 1) uniform sampler2D scene_depth;
 layout(binding = 2, rgba16f) uniform writeonly image2D color;
 layout(binding = 3, r32f) uniform writeonly image2D depth;
-layout(binding = 4, rg16f) uniform writeonly image2D motion;
+layout(binding = 4, rg16f) uniform image2D motion;   // (read too: the motion view, pc.flags bit 5)
 layout(binding = 5, r8) uniform writeonly image2D mask;
 layout(binding = 6, r32f) uniform readonly image2D dist_prev;
 layout(binding = 7, r32f) uniform writeonly image2D dist_out;
@@ -63,6 +65,14 @@ float miss(vec2 w, float expect) {
 
 void main() {
     const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if ((pc.flags & 32) != 0) {   // (Longshot bit 2: every invocation takes it, before the subgroup operations below)
+        if (any(greaterThanEqual(g, pc.size))) return;
+        const ivec2 rs0 = textureSize(scene_depth, 0);
+        const ivec2 dq0 = min(((2 * g + 1) * rs0) / (2 * pc.size), rs0 - 1);
+        const vec2 m = imageLoad(motion, g).xy;
+        imageStore(color, g, vec4(clamp(abs(m) / 16.0, 0.0, 1.0), texelFetch(scene_depth, dq0, 0).r, 1.0));
+        return;
+    }
     const bool inside = all(lessThan(g, pc.size));   // (no early return: subgroupMax below wants every invocation)
     const ivec2 gc = min(g, pc.size - 1);
     const vec2 size = vec2(pc.size);
@@ -117,4 +127,5 @@ void main() {
     if (any(isnan(mv)) || any(isinf(mv))) { atomicAdd(st.bad_mv, 1u); mv = vec2(0.0); }
     imageStore(motion, g, vec4(mv, 0.0, 0.0));
     imageStore(mask, g, vec4(moved * pc.zmask));
+    if ((pc.flags & 16) != 0) imageStore(color, g, vec4(clamp(abs(mv) / 16.0, 0.0, 1.0), d, 1.0));   // (Longshot bit 1)
 }

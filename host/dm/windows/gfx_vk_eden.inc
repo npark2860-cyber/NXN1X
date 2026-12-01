@@ -184,7 +184,7 @@ static void eden_fill_state(nvn_eden_draw_state *d, int prim) {
 
 // ---- pipelines: the replay's cache in front of the bridge (whose lookup builds environments and hashes code) ----
 typedef struct { nvn_eden_shader *sh[5]; nvn_eden_draw_state d; } eden_gkey;
-typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full; } eden_pipe;   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
+typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full; int cs_first, cs_said; uint64_t cs_left, cs_first_pf, cs_first_ns; } eden_pipe;   // csskip: its first dispatch waited (cs_first), its dispatches left out while it compiled (cs_left), the first at present cs_first_pf, time cs_first_ns; cs_said: its ready line logged   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
 // S1c (parallel recording): ready and s64w are published once with release / read with acquire (eden_ready_w, eden_draw, eden_dispatch_prep); pi is written once, before
 // ready, under g_eden_mu, and read only by those that saw ready; p and k0 are set before the entry is put into the maps (eden_pipe_put, under g_eden_mu)
 static nvn_hmap g_eden_gp = {.klen = sizeof(eden_gkey)}, g_eden_cp = {.klen = sizeof(void *)}; static pthread_mutex_t g_eden_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -440,15 +440,16 @@ static VkPipeline eden_live_pipe(eden_pipe *e) {   // quickpipe: the pipeline a 
     }
     return (VkPipeline)full;
 }
-static int eden_ready_w(eden_pipe *e, int wait) {
+static int eden_ready_w(eden_pipe *e, int wait) {   // wait: 1 wait (or quickpipe), 0 a draw left out if not built, -1 only ask (csskip; not counted)
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) return 1;
     uint64_t t0 = tnow();
-    const int skip = !wait;
-    if (wait) __atomic_add_fetch(&g_eden_wait_kept, 1, __ATOMIC_RELAXED);
+    const int skip = wait <= 0;
+    if (wait > 0) __atomic_add_fetch(&g_eden_wait_kept, 1, __ATOMIC_RELAXED);
     nvn_eden_pipeline_info pi; memset(&pi, 0, sizeof pi);
     const int mode = skip ? 0 : quickpipe_on() ? 2 : 1;   // 2: quickpipe (the bridge makes graphics only)
     if (!nvn_eden_pipeline_get(e->p, &pi, mode)) return 0;
     if (!pi.built) {
+        if (skip && wait < 0) return 0;
         if (skip) { uint64_t n = __atomic_add_fetch(&g_eden_skip_build, 1, __ATOMIC_RELAXED);
             if (n <= 4 || !(n & (n - 1))) VKLOG("pipeskip: draws left out while their pipeline builds: %llu; draws and dispatches that took a quick pipeline or waited instead: %llu",
                                                 (unsigned long long)n, (unsigned long long)__atomic_load_n(&g_eden_wait_kept, __ATOMIC_RELAXED)); }
@@ -487,6 +488,50 @@ static int eden_pipe_publish(eden_pipe *e, const nvn_eden_pipeline_info *pi) {
     return published;
 }
 static int eden_ready(eden_pipe *e) { return eden_ready_w(e, 0); }   // (lookups that only ask)
+// csskip (NPARK 11-30 "A+B+C 롱샷 통째로"; Longshot gpu/vk/vk_draw.cpp, a dispatch whose compute pipeline still compiles): only the dispatch that started
+// the build waits, 500 ms at the most (Longshot 50 ms; NPARK 21:45: a one-shot dispatch of a 62 ms build was lost at 50); it and later ones while the pipeline still compiles are left out, not waited for (AoI 11-30: 26 waits, 50 s in all,
+// one of 7.6 s, each the driver's build of a ~1 MB compute shader, the game standing still). A dispatch left out is work not done that frame (Longshot takes
+// that cost); counted per pipeline and logged. DM_VK_CS_SKIP=0: every dispatch waits for its pipeline (buildnow) as before
+#define CSSKIP_WAIT_NS 500000000ull   // 500 ms (NPARK 11-30 21:45; Longshot 50 ms): AoI compute builds 54-441 ms but 12 of 1.1-7.6 s, so only those are left out
+static int csskip_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_CS_SKIP");
+        v = !(e && *e == '0');
+        VKLOG("csskip: a dispatch whose compute pipeline still compiles %s (DM_VK_CS_SKIP)", v ? "is left out (the first one waits 500 ms at the most; Longshot rule, NPARK cap)" : "waits for the build, as before");
+    }
+    return v;
+}
+// The pipeline builds now, in this run: Eden's compute pipelines of NVN programs are queued to its build workers when made (vk_pipeline_cache.cpp
+// NvnComputePipeline: CreateComputePipeline(..., build_in_parallel = true)), so the shader's dispatches are drawn again from the first one after the
+// build ends, frames later in the same run. Its line when it is ready: how many dispatches and presents were left out, and for how long
+static void csskip_ready_line(eden_pipe *e, uint64_t key) {
+    if (!__atomic_load_n(&e->cs_left, __ATOMIC_RELAXED) || __atomic_exchange_n(&e->cs_said, 1, __ATOMIC_ACQ_REL)) return;
+    const uint64_t pf = __atomic_load_n(&e->cs_first_pf, __ATOMIC_RELAXED), ns = __atomic_load_n(&e->cs_first_ns, __ATOMIC_RELAXED);
+    VKLOG("csskip: compute shader %016llx ready: its dispatches came back at present %llu after %llu left out from present %llu (%llu presents, %.1f ms while it compiled)",
+          (unsigned long long)key, (unsigned long long)g_tex_frame, (unsigned long long)__atomic_load_n(&e->cs_left, __ATOMIC_RELAXED), (unsigned long long)pf,
+          (unsigned long long)(g_tex_frame - pf), (double)(tnow() - ns) * 1e-6);
+}
+static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatch's pipeline is built; 0: it is left out
+    if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) { csskip_ready_line(e, key); return 1; }
+    if (!csskip_on()) return eden_ready_w(e, 1);
+    if (eden_ready_w(e, -1)) { csskip_ready_line(e, key); return 1; }
+    if (!__atomic_exchange_n(&e->cs_first, 1, __ATOMIC_ACQ_REL)) {   // (the dispatch that started the build: Longshot's fresh)
+        const uint64_t t0 = tnow();
+        while (tnow() - t0 < CSSKIP_WAIT_NS) {
+            usleep(200);
+            if (eden_ready_w(e, -1)) return 1;
+        }
+    }
+    static uint64_t all;
+    const uint64_t n = __atomic_add_fetch(&all, 1, __ATOMIC_RELAXED);
+    const uint64_t mine = __atomic_add_fetch(&e->cs_left, 1, __ATOMIC_RELAXED);
+    if (mine == 1) { __atomic_store_n(&e->cs_first_pf, g_tex_frame, __ATOMIC_RELAXED); __atomic_store_n(&e->cs_first_ns, tnow(), __ATOMIC_RELAXED); }
+    if (mine == 1 || !(mine & (mine - 1)) || n <= 8 || !(n & (n - 1)))
+        VKLOG("csskip: dispatch of compute shader %016llx left out while its pipeline compiles (building now): %llu of its dispatches so far, %llu of all (present %llu)",
+              (unsigned long long)key, (unsigned long long)mine, (unsigned long long)n, (unsigned long long)g_tex_frame);
+    return 0;
+}
 // pipeskip (NPARK 11-27, OoT: 44 waits for pipeline builds, 73.6 s in all in one run, one of 3.2 s, so the game stood still in fights; Longshot, the OoT
 // reference, leaves a new area's draws out for a moment and shows them as their pipelines come in): as Longshot's targets_persistent (gpu/vk/vk_draw.cpp), a draw
 // whose targets all held a picture from an earlier frame (each first rendered before this present) and that writes no memory is left out while its pipeline builds, depth test or not:
@@ -2369,6 +2414,7 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
     uint64_t tk0 = dtick();   // per-part timing (eden_prof), logged every 2^17 draws
     nvn_eden_draw_state d; eden_pipe *ep = eden_graphics(prim, &d);
     if (!ep || !(__atomic_load_n(&ep->ready, __ATOMIC_ACQUIRE) || eden_ready_w(ep, eden_draw_must_wait(ep)))) { g_vkst.skip_pipe++; return 0; }   // pipeskip (the rule asked only for a pipeline not ready)
+    tl_eden_draw_pipe = ep->p;   // ootdlss hidden meshes: its fragment stage's colour writes (oda_draw)
     vsres_draw_line();   // vsres4 (NXN1X_VSRES_DIAG, log only): every draw of the watched shader, cached descriptors or not
     crumb_draw(S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, S.sh[4] ? S.sh[4]->key : 0);   // DM_VK_CRUMBS: the shaders this pass drew with (VS, FS, GS)
     ir_dump_graphics();   // NXN1X_IR_DUMP (log only): the IR of listed graphics shaders, once each
@@ -2849,7 +2895,7 @@ static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode)
     csd_report();   // csdiag
     hy3_dispatch_begin(cs, g_dispatch_ind ? g_dispatch_indaddr : 0);   // stage1/2s: this dispatch's bindings (its indirect arguments in the window: it closes it)
     c->pay = pay; c->ep = cs->eden ? eden_compute(cs) : NULL;
-    if (!c->ep || !eden_ready_w(c->ep, 1)) return 0;   // a dispatch's writes persist: never skipped for its pipeline
+    if (!c->ep || !eden_dispatch_ready(c->ep, cs->key)) return 0;   // csskip: left out while its pipeline compiles (Longshot)
     { int first; const int w = eden_pipe_sw_once(c->ep, &first); if (first) eden_sw_set(cs, w); }   // R7 (parallel recording): a compute pipeline's (only eden_cs_sw reads it); S1c: once, atomically
     c->meter = (eden_meter_binding){0};
     c->meter.mode = meter_mode;

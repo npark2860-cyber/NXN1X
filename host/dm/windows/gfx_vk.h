@@ -311,6 +311,7 @@ struct vkimg {
     uint32_t residency_idle;         // learned reuse interval for normal pressure; critical reclamation still uses fences
     uint8_t released_hint;           // API object finalized; a cache hint, NEVER content/lifetime proof
     uint8_t no_storage_upgrade;      // S1e/r72: img_upgrade refused or format cannot take STORAGE_BIT (workers do not abort on it)
+    uint8_t no_rt_upgrade;           // rtrule: img_upgrade (attachment) refused: the image is not made again for a render view
     uint8_t rdi_first;                // slot12 replaydiag: first use since made, 0 none yet, 1 a GPU write (attachment, clear, copy, storage), 2 a read (sampled view)
     uint16_t rdi_slot;                // slot12 replaydiag: its entry in the new-image table (gfx_vk_tex.c rdi_*) + 1, 0 untracked
     uint32_t rdi_gen;                // slot12 replaydiag: the table window it was counted in
@@ -360,6 +361,8 @@ void vk_defer_free_bview(VkBufferView v);   // r75   // r74: a texture buffer as
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 enum vk_view_role { VK_VIEW_SAMPLED, VK_VIEW_ATTACHMENT, VK_VIEW_STORAGE };
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+int vk_raw_block_view(VkFormat img, VkFormat view);   // a BC4 / BC5 image rendered through a view whose texel is one encoded block (one output pixel a 4x4 block)
+int vk_rt_reinterp(VkFormat f);   // rtrule: a format no colour attachment can be, that a same-size integer view renders into
 VkImageView vk_oot_flash_attachment_view(vkimg_t *im, const tex_t *tex, VkResult *result);
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 extern _Thread_local int g_treg_is_cur;

@@ -171,10 +171,12 @@ struct ConstantBufferDescriptor {
 };
 
 /// NVN2 raw global memory (host_translate_info nvn2_gmem_map): the storage buffer descriptor with this constant buffer index is the host's memory pool table
-/// (host dm/gfx/nvn/dmsh_abi.h DMSH_GMEM_MAP_*: 4096 entries of 32 bytes, {start, end, device address minus guest address}, sorted by start, entry 0 empty,
+/// (host dm/gfx/nvn/dmsh_abi.h DMSH_GMEM_MAP_*: 1 << GMEM_MAP_ENTRIES_LOG2 entries of 32 bytes, {start, end, device address minus guest address}, sorted by start, entry 0 empty,
 /// unused entries starting at ~0), not a guest buffer. No game has a constant buffer 0xFF (the old host's GlobalToStorage.GmemMapCbSlot)
 inline constexpr u32 MESH_DRAW_CBUF_INDEX = 0xFE;
 inline constexpr u32 GMEM_MAP_CBUF_INDEX = 0xFF;
+/// The pool table's entries as a power of two (DMSH_GMEM_MAP_ENTRIES = 1 << this): the lookup's binary search takes this many steps
+inline constexpr u32 GMEM_MAP_ENTRIES_LOG2 = 13;
 
 struct StorageBufferDescriptor {
     u32 cbuf_index;

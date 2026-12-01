@@ -207,6 +207,9 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
 void* nvn_eden_pipeline_full(nvn_eden_pipeline* p);
 // pipeskip: 1 when a binding of the pipeline writes memory (a written storage buffer, a storage image or texel buffer); known from its record, built or not
 int nvn_eden_pipeline_writes(nvn_eden_pipeline* p);
+// ootdlss hidden meshes (Longshot target_write_mask): the colour components the fragment stage writes, 4 bits a target (stores_frag_color, its
+// frag_color_components; all 4 when those are not known), 8 targets; 0 for a compute pipeline or none. Known from translation, built or not
+uint32_t nvn_eden_pipeline_color_writes(nvn_eden_pipeline* p);
 
 // ---- recording a draw or dispatch of an Eden pipeline (SHADER_EDEN_B.md B4b) ----
 // cmdbuf is the replay's VkCommandBuffer; the calls go through Eden's dispatch table (the device

@@ -68,14 +68,17 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) { uint8_t *d = (uint
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0}); }
 void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){2, NULL, 0, 0, addr, type}); }
 
-void mtl_exec(const uint8_t *p) {
+static void exec_list(const uint8_t *p, const uint8_t *end) {   // end: a piece's (OP_PIECE), NULL: to the list's OP_END
     for (;;) {
-        op_hdr h; memcpy(&h, p, sizeof h);
+        op_hdr h;
+        if (end) { if (nvn_piece_next(p, p < end ? (uint64_t)(end - p) : 0, &h) <= 0) return; }
+        else memcpy(&h, p, sizeof h);
         const uint8_t *a = p + 8;
         switch (h.op) {
         case OP_END: return;
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); mtl_exec((const uint8_t *)(uintptr_t)t); break; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); exec_list((const uint8_t *)(uintptr_t)t, NULL); break; }
+        case OP_PIECE: { p_piece pc; memcpy(&pc, a, sizeof pc); exec_list((const uint8_t *)(uintptr_t)pc.addr, (const uint8_t *)(uintptr_t)(pc.addr + pc.len)); break; }
         case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
         case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8); mtl_sub_counter(ad, (uint32_t)t); break; }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = atomic_load(&g_fence) + 1; s->fenced = 1; break; }
@@ -87,6 +90,7 @@ void mtl_exec(const uint8_t *p) {
         p += h.size;
     }
 }
+void mtl_exec(const uint8_t *p) { exec_list(p, NULL); }
 uint64_t mtl_sub_commit(void) {
     uint64_t now = gpu_ticks();
     for (int i = 0; i < g_npost; i++) {

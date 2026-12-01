@@ -672,7 +672,8 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
 }
 
 void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool generated) {
-    if (ready.load(std::memory_order_acquire) && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
+    // Presents count only while frame generation is on: with it off nothing collects inputs, and an early quit would leave F10 nothing to turn on
+    if (ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
         !discovery_quit.load(std::memory_order_relaxed) && !explicit_source.load(std::memory_order_relaxed) && FgQuitLimit() != 0 &&
         discovery_presents.fetch_add(1, std::memory_order_relaxed) + 1 >= FgQuitLimit()) {
         discovery_quit.store(true, std::memory_order_relaxed);

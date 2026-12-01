@@ -88,7 +88,7 @@ static int fgr_images(uint32_t w, uint32_t h) {   // ours at the render size; ma
         }
     }
     for (int i = 0; i < FGR_NIMG; i++)
-        if (!ootdl_img(w, h, k_fgr_fmt[i], &g_fgr.img[i], &g_fgr.mem[i], &g_fgr.view[i])) return 0;
+        if (!ootdl_img(w, h, k_fgr_fmt[i], 0, &g_fgr.img[i], &g_fgr.mem[i], &g_fgr.view[i])) return 0;
     g_fgr.w = w;
     g_fgr.h = h;
     g_fgr.fresh = 1;
