@@ -56,6 +56,9 @@ public:
     ~RendererVulkan() override;
 
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    void NotifyShutdown() override {
+        present_manager.NotifyShutdown();
+    }
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 

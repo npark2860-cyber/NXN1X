@@ -188,16 +188,36 @@ PresentManager::PresentManager(const vk::Instance& instance_,
 }
 
 PresentManager::~PresentManager() {
-    if (present_thread.joinable()) {
-        present_thread.request_stop();
-        frame_cv.notify_all();
-        pacing_cv.notify_all();
-        present_thread.join();
-    }
+    NotifyShutdown();
+    StopThread();
     if (hdr_pipeline || !hdr_swapchain_fbs.empty()) {
         std::scoped_lock lock{scheduler.submit_mutex};
         void(device.GetLogical().WaitIdle());
         hdr_swapchain_fbs.clear();
+    }
+}
+
+void PresentManager::NotifyShutdown() {
+    {
+        std::scoped_lock lock{queue_mutex, free_mutex, pacing_mutex};
+        shutting_down.store(true, std::memory_order_release);
+    }
+    swapchain.NotifyShutdown();
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+    }
+    frame_cv.notify_all();
+    free_cv.notify_all();
+    pacing_cv.notify_all();
+}
+
+void PresentManager::StopThread() {
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        frame_cv.notify_all();
+        free_cv.notify_all();
+        pacing_cv.notify_all();
+        present_thread.join();
     }
 }
 
@@ -234,12 +254,12 @@ struct PwaitScope {   // pwait: a present-path wait, logged by the host when it 
 };
 bool PresentManager::WaitFrameFence(Frame* frame, std::stop_token token) {
     PwaitScope pw{3, "present thread: a generated frame's fence (WaitFrameFence)"};
-    while (!HasFailed() && !token.stop_requested()) {
+    while (!HasFailed() && !IsShuttingDown() && !token.stop_requested()) {
         const VkResult result = frame->present_done.Wait(10'000'000);
         if (result == VK_TIMEOUT)
             continue;
         vk::Check(result);
-        return !HasFailed() && !token.stop_requested();
+        return !HasFailed() && !IsShuttingDown() && !token.stop_requested();
     }
     return false;
 }
@@ -249,9 +269,9 @@ Frame* PresentManager::GetRenderFrame() try {
     // Wait for free presentation frames
     std::unique_lock lock{free_mutex};
     { PwaitScope pw{4, "render thread: a free frame (GetRenderFrame: every frame still with the present thread)"};
-    free_cv.wait(lock, [this] { return HasFailed() || !free_queue.empty(); });
+    free_cv.wait(lock, [this] { return HasFailed() || IsShuttingDown() || !free_queue.empty(); });
     }
-    if (HasFailed())
+    if (HasFailed() || IsShuttingDown())
         return nullptr;
 
     // Take the frame from the queue
@@ -274,7 +294,7 @@ Frame* PresentManager::GetRenderFrame() try {
 
 Frame* PresentManager::TryGetRenderFrame(u32 width, u32 height, FrameMiss* miss) try {
     std::unique_lock lock{free_mutex, std::try_to_lock};
-    if (!lock || HasFailed() || free_queue.empty()) {
+    if (!lock || HasFailed() || IsShuttingDown() || free_queue.empty()) {
         if (miss) *miss = lock ? FrameMiss::Empty : FrameMiss::Lock;
         return nullptr;
     }
@@ -498,7 +518,10 @@ void PresentManager::WaitPresent() {
     {
         std::unique_lock queue_lock{queue_mutex};
         PwaitScope pw{5, "render thread: the present queue to empty (WaitPresent)"};
-        frame_cv.wait(queue_lock, [this] { return HasFailed() || present_queue.empty(); });
+        frame_cv.wait(queue_lock, [this] { return HasFailed() || IsShuttingDown() || present_queue.empty(); });
+    }
+    if (IsShuttingDown()) {
+        return;
     }
 
     // The above condition will be satisfied when the last frame is taken from the queue.
@@ -512,11 +535,11 @@ void PresentManager::PresentThread(std::stop_token token) try {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
-    while (!token.stop_requested() && !HasFailed()) {
+    while (!token.stop_requested() && !HasFailed() && !IsShuttingDown()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
-        frame_cv.wait(lock, token, [this] { return HasFailed() || !present_queue.empty(); });
-        if (!token.stop_requested() && !HasFailed()) {
+        frame_cv.wait(lock, token, [this] { return HasFailed() || IsShuttingDown() || !present_queue.empty(); });
+        if (!token.stop_requested() && !HasFailed() && !IsShuttingDown()) {
             // Take the frame and notify anyone waiting
             Frame* frame = present_queue.front();
             present_queue.pop_front();
@@ -539,8 +562,8 @@ void PresentManager::PresentThread(std::stop_token token) try {
                         std::chrono::nanoseconds{due_ns})};
                 std::unique_lock pace_lock{pacing_mutex};
                 PwaitScope pw{8, "present thread: frame pacing (wait_until its due time)"};
-                pacing_cv.wait_until(pace_lock, token, due, [this] { return HasFailed(); });
-                if (token.stop_requested() || HasFailed()) {
+                pacing_cv.wait_until(pace_lock, token, due, [this] { return HasFailed() || IsShuttingDown(); });
+                if (token.stop_requested() || HasFailed() || IsShuttingDown()) {
                     break;
                 }
             }
@@ -900,6 +923,9 @@ void PresentManager::EnsureHdrResources() {
 }
 
 void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+    if (IsShuttingDown()) {
+        return;
+    }
 
     // If the size of the incoming frames has changed, recreate the swapchain
     // to account for that.
@@ -911,7 +937,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     }
 
     while (swapchain.AcquireNextImage()) {
+        if (IsShuttingDown()) {
+            return;
+        }
         RecreateSwapchain(frame, "acquire asked for it");
+    }
+    if (IsShuttingDown()) {
+        return;
     }
 
     const bool use_rtx_hdr = swapchain.IsHdr() && !frame->is_native_hdr_pq && frame->image_view;

@@ -309,6 +309,8 @@ try
 }
 
 RendererVulkan::~RendererVulkan() {
+    present_manager.NotifyShutdown();
+    present_manager.StopThread();
 #ifdef NXN1X_NVN_HOST
     if (nvn_composite_failed) {
         // A failed composite may have recorded a copy without flushing it.
@@ -316,6 +318,7 @@ RendererVulkan::~RendererVulkan() {
         // its tick complete or recycle an unsignalled presentation frame.
         scheduler.RegisterOnSubmit([] {});
         scheduler.Shutdown();
+        std::scoped_lock lock{scheduler.submit_mutex};
         void(device.GetLogical().WaitIdle());
     }
     NvnDisplay::Shutdown(); // the NVN layer's presents still held go back to the game
@@ -331,7 +334,11 @@ RendererVulkan::~RendererVulkan() {
     if (!nvn_composite_failed)
 #endif
         scheduler.Shutdown();
-    const VkResult idle_result = device.GetLogical().WaitIdle();
+    VkResult idle_result = VK_SUCCESS;
+    {
+        std::scoped_lock lock{scheduler.submit_mutex};
+        idle_result = device.GetLogical().WaitIdle();
+    }
 #ifdef NXN1X_NVN_HOST
     NvnBridge::FinishShutdown(idle_result);
 #else
@@ -339,7 +346,6 @@ RendererVulkan::~RendererVulkan() {
 #endif
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
     if (NvnStreamline::Active()) {
-        present_manager.WaitPresent();
         NvnStreamline::Shutdown();
     }
 #endif

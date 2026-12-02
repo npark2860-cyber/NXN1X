@@ -422,13 +422,26 @@ static bool Switch2Res1x() {
     return on && CurrentProgramIsSwitch2() && values.resolution_setup.UsingGlobal();
 }
 
+static bool EnvForcesRes1x(u64 program_id) {
+    static const bool forced = [] {
+        const char* e = std::getenv("NXN1X_SCALE2X_OFF");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return forced && program_id != 0;
+}
+
 void UpdateRescalingInfo() {
     const bool ns2 = Switch2Res1x();
-    const auto setup = SnapGo::UsesCompactRenderProfile() || ns2 ? ResolutionSetup::Res1X
-                                                              : values.resolution_setup.GetValue();
+    const bool env_1x = EnvForcesRes1x(GetCurrentProgramID());
+    const auto setup = SnapGo::UsesCompactRenderProfile() || ns2 || env_1x
+                           ? ResolutionSetup::Res1X
+                           : values.resolution_setup.GetValue();
     if (ns2 && values.resolution_setup.GetValue() != ResolutionSetup::Res1X) {
         LOG_INFO(Config, "ns2res1x: Switch 2 program: resolution 1x (the global setting {} applies to Switch 1 programs; a per-game setting overrides; NXN1X_NS2_RES_1X=0 off)",
                  static_cast<int>(values.resolution_setup.GetValue()));
+    } else if (env_1x && values.resolution_setup.GetValue() != ResolutionSetup::Res1X) {
+        LOG_INFO(Config, "scale2x_off: program {:016X} forced to resolution 1x via NXN1X_SCALE2X_OFF (configured {})",
+                 GetCurrentProgramID(), static_cast<int>(values.resolution_setup.GetValue()));
     }
     auto& info = values.resolution_info;
     TranslateResolutionInfo(setup, info);

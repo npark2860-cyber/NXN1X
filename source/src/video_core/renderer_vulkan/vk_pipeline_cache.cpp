@@ -113,6 +113,9 @@ using VideoCommon::GenericEnvironment;
 using VideoCommon::GraphicsEnvironment;
 
 constexpr u32 CACHE_VERSION = 24; // csbase: compute storage buffer tables at c0+0x310 again (23: nxn1x_gem shader translator: noperspective scaling, mesh zero-init/limits, gmem ssbo, barycentric); 22: coopmat, not 21: nxn1x_gem writes v21 files of its own (20: hybrid1 StorageBufferDescriptor::is_atomic; 19: NVN2 draw-parameter replacements must be recorded in rebuilt recipes)
+// Switch 1 pipeline cache filename generation (bumped independently from Switch 2's CACHE_VERSION so Switch 1 shader fixes
+// such as Catherine VertexA+VertexB merging invalidate stale Switch 1 caches without touching Switch 2's *.v24.bin caches).
+constexpr u32 SW1_CACHE_GENERATION = 25;
 // coopmat (11-27, from nxn1x_gem): NDSR's HMMA runs on cooperative matrices (Tensor Cores) where the device has VK_KHR_cooperative_matrix;
 // the shader profile never asked for them before, so every HMMA took the warp-shuffle emulation. NXN1X_COOPMAT=0: the emulation, as before
 bool CoopmatOn(const Device& device) {
@@ -219,45 +222,28 @@ std::filesystem::path VersionedCacheFile(const std::filesystem::path& base_dir, 
         if (is_sw2) {
             return shared;
         }
-        const auto sw1_shared = base_dir / fmt::format("{}.sw1.bin", stem);
-        std::error_code ec;
-        u32 version{};
-        if (!std::filesystem::exists(sw1_shared, ec) && std::filesystem::exists(shared, ec) &&
-            ValidateCacheHeader(shared, expected_magic, version) &&
-            AtomicSeedCacheFile(shared, sw1_shared)) {
-            LOG_INFO(Render_Vulkan, "cachever: seeded Switch 1 shared cache {} from {}",
-                     Common::FS::PathToUTF8String(sw1_shared), Common::FS::PathToUTF8String(shared));
-        }
-        return sw1_shared;
+        return base_dir / fmt::format("{}.sw1.v{}.shared.bin", stem, SW1_CACHE_GENERATION);
     }
     const auto legacy_ver = base_dir / fmt::format("{}.v{}.bin", stem, CACHE_VERSION);
-    const auto own = is_sw2 ? legacy_ver
-                            : (base_dir / fmt::format("{}.sw1.v{}.bin", stem, CACHE_VERSION));
-    std::error_code ec;
-    u32 version{};
-    if (!is_sw2 && !std::filesystem::exists(own, ec) && std::filesystem::exists(legacy_ver, ec)) {
-        if (ValidateCacheHeader(legacy_ver, expected_magic, version) &&
-            AtomicSeedCacheFile(legacy_ver, own)) {
-            LOG_INFO(Render_Vulkan, "cachever: seeded isolated Switch 1 cache {} from {}",
-                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(legacy_ver));
-            return own;
+    if (is_sw2) {
+        std::error_code ec;
+        u32 version{};
+        if (!std::filesystem::exists(legacy_ver, ec) && std::filesystem::exists(shared, ec)) {
+            if (ValidateCacheHeader(shared, expected_magic, version) &&
+                AtomicSeedCacheFile(shared, legacy_ver)) {
+                LOG_INFO(Render_Vulkan, "cachever: {} started from {} (cache version {})",
+                         Common::FS::PathToUTF8String(legacy_ver), Common::FS::PathToUTF8String(shared),
+                         version);
+            } else {
+                LOG_INFO(Render_Vulkan,
+                         "cachever: {} is new; {} is cache version {}, left for the build that wrote it",
+                         Common::FS::PathToUTF8String(legacy_ver), Common::FS::PathToUTF8String(shared),
+                         version);
+            }
         }
-        ec.clear();
+        return legacy_ver;
     }
-    if (!std::filesystem::exists(own, ec) && std::filesystem::exists(shared, ec)) {
-        if (ValidateCacheHeader(shared, expected_magic, version) &&
-            AtomicSeedCacheFile(shared, own)) {
-            LOG_INFO(Render_Vulkan, "cachever: {} started from {} (cache version {})",
-                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared),
-                     version);
-        } else {
-            LOG_INFO(Render_Vulkan,
-                     "cachever: {} is new; {} is cache version {}, left for the build that wrote it",
-                     Common::FS::PathToUTF8String(own), Common::FS::PathToUTF8String(shared),
-                     version);
-        }
-    }
-    return own;
+    return base_dir / fmt::format("{}.sw1.v{}.bin", stem, SW1_CACHE_GENERATION);
 }
 
 template <typename Container>

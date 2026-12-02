@@ -1160,6 +1160,7 @@ add_library(core STATIC
     launch_timestamp_cache.h
     loader/deconstructed_rom_directory.cpp
     loader/deconstructed_rom_directory.h
+    loader/fortune_weave_fps_patch.h
     loader/kip.cpp
     loader/kip.h
     loader/loader.cpp

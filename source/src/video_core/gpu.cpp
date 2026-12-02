@@ -217,7 +217,10 @@ struct GPU::Impl {
 
     void WaitForSyncOperation(const u64 fence) {
         std::unique_lock lck{sync_request_mutex};
-        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+        sync_request_cv.wait(lck, [this, fence] {
+            return shutting_down.load(std::memory_order_relaxed) ||
+                   CurrentSyncRequestFence() >= fence;
+        });
     }
 
     /// Tick pending requests within the GPU.
@@ -286,9 +289,15 @@ struct GPU::Impl {
     }
 
     void NotifyShutdown() {
-        std::unique_lock lk{sync_mutex};
-        shutting_down.store(true, std::memory_order::relaxed);
+        {
+            std::unique_lock lk{sync_mutex};
+            shutting_down.store(true, std::memory_order::relaxed);
+        }
         sync_cv.notify_all();
+        sync_request_cv.notify_all();
+        if (renderer) {
+            renderer->NotifyShutdown();
+        }
     }
 
     /// Obtain the CPU Context

@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdio>
 #include <QApplication>
 #include <QIcon>
+#include "common/logging.h"
 #include "common/scm_rev.h"
+#include "core/nvn/nvn_layer.h"
+#include "qt_common/qt_common.h"
 #include "startup_checks.h"
 #if defined(_WIN32) && defined(HAS_NCE)
 #include "core/arm/nce/current_nce_context.h"
@@ -85,6 +89,10 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 // u1: NXN1X started again by an earlier one (main_window.cpp BootGame after its NVN layer ran)
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <QDir>
 #include <QProcess>
 #include <QStringList>
@@ -93,6 +101,98 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+namespace {
+// Windows Shell / Task Manager caches the PE VERSIONINFO FileDescription in HKCU\...\MuiCache
+// on first launch and never refreshes it when an existing NXN1X.exe path is rebuilt in place
+// (leaving "NXN1X 2.1" in Task Manager). Refresh our own entry and any stale NXN1X*.exe entries,
+// and bind a versionless AppUserModelID before creating any window.
+void RefreshWindowsMuiCacheFriendlyName() {
+    if (HMODULE shell32 = LoadLibraryW(L"shell32.dll")) {
+        using SetAppIdFn = HRESULT(WINAPI*)(PCWSTR);
+        if (auto set_app_id = reinterpret_cast<SetAppIdFn>(
+                GetProcAddress(shell32, "SetCurrentProcessExplicitAppUserModelID"))) {
+            set_app_id(L"NXN1X");
+        }
+    }
+
+    std::wstring module_path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, module_path.data(),
+                                             static_cast<DWORD>(module_path.size()));
+        if (len == 0) {
+            return;
+        }
+        if (len < module_path.size() - 1) {
+            module_path.resize(len);
+            break;
+        }
+        if (module_path.size() >= 32768) {
+            return;
+        }
+        module_path.resize(module_path.size() * 2);
+    }
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            LR"(Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache)",
+            0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+
+    constexpr wchar_t kDesiredName[] = L"NXN1X";
+    const auto write_desired = [&](const wchar_t* name) {
+        RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(kDesiredName),
+                       static_cast<DWORD>(sizeof(kDesiredName)));
+    };
+
+    const std::wstring value_name = module_path + L".FriendlyAppName";
+    wchar_t existing[64]{};
+    DWORD type = 0;
+    DWORD bytes = sizeof(existing) - sizeof(wchar_t);
+    const LSTATUS status = RegQueryValueExW(
+        key, value_name.c_str(), nullptr, &type,
+        reinterpret_cast<LPBYTE>(existing), &bytes);
+    if (status != ERROR_SUCCESS || type != REG_SZ || bytes != sizeof(kDesiredName) ||
+        std::wcscmp(existing, kDesiredName) != 0) {
+        write_desired(value_name.c_str());
+    }
+
+    // Also scrub stale versioned FriendlyAppName values ("NXN1X 2.1", "NXN1X 2.0", etc.) cached
+    // for other NXN1X*.exe paths so Windows Shell / Task Manager never displays an old version tag.
+    std::vector<std::wstring> stale_names;
+    for (DWORD index = 0;; ++index) {
+        wchar_t enum_name[1024]{};
+        DWORD enum_name_len = static_cast<DWORD>(std::size(enum_name));
+        DWORD enum_type = 0;
+        wchar_t enum_val[128]{};
+        DWORD enum_bytes = sizeof(enum_val) - sizeof(wchar_t);
+        const LSTATUS rc = RegEnumValueW(key, index, enum_name, &enum_name_len, nullptr, &enum_type,
+                                         reinterpret_cast<LPBYTE>(enum_val), &enum_bytes);
+        if (rc == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (rc != ERROR_SUCCESS || enum_type != REG_SZ) {
+            continue;
+        }
+        const std::wstring_view name_view{enum_name, enum_name_len};
+        constexpr std::wstring_view kSuffix = L".exe.FriendlyAppName";
+        if (name_view.size() <= kSuffix.size() ||
+            _wcsicmp(enum_name + (name_view.size() - kSuffix.size()), kSuffix.data()) != 0) {
+            continue;
+        }
+        if (std::wcsncmp(enum_val, L"NXN1X ", 6) == 0) {
+            stale_names.emplace_back(name_view);
+        }
+    }
+    for (const auto& stale : stale_names) {
+        write_desired(stale.c_str());
+    }
+
+    RegCloseKey(key);
+}
+} // namespace
 #endif
 extern QStringList g_nxn1x_relaunch_args;
 
@@ -102,6 +202,7 @@ int main(int argc, char* argv[]) {
     Core::NCE::CurrentNceContext::ReserveDirectSlots();
 #endif
 #ifdef _WIN32
+    RefreshWindowsMuiCacheFriendlyName();
     // u1: wait until the NXN1X that started this one has exited, before anything else, so two never run at once (argv is left as it is:
     // the main window skips the option, and Qt keeps reading the command line as Unicode)
     for (int i = 1; i + 1 < argc; ++i) {
@@ -254,5 +355,33 @@ int main(int argc, char* argv[]) {
         a << g_nxn1x_relaunch_args;
         QProcess::startDetached(QCoreApplication::applicationFilePath(), a, QDir::currentPath());
     }
+
+    const bool nvn_ran_in_process = Core::NvnLayer::RanInProcess();
+    if (QtCommon::emu_thread) {
+        QtCommon::emu_thread->disconnect();
+        QtCommon::emu_thread->ForceStop();
+        QtCommon::emu_thread->wait();
+        QtCommon::emu_thread.reset();
+    }
+    if (QtCommon::system && QtCommon::system->IsPoweredOn()) {
+        QtCommon::system->ShutdownMainProcess();
+    }
+    QtCommon::system.reset();
+    QtCommon::provider.reset();
+    QtCommon::vfs.reset();
+    QtCommon::rootObject = nullptr;
+    if (nvn_ran_in_process) {
+        Core::NvnLayer::PrepareProcessExit();
+    }
+    Common::Log::Stop();
+    std::fflush(nullptr);
+#ifdef _WIN32
+    if (nvn_ran_in_process) {
+        // Detached worker threads inside the modular NVN backend DLLs live for the process;
+        // all GPU, cache, save, config, and log state is already flushed and torn down above,
+        // so exit directly without running LdrShutdownProcess/static destructors under them.
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(rc));
+    }
+#endif
     return rc;
 }

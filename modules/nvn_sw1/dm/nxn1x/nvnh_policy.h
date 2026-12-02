@@ -68,6 +68,7 @@ typedef enum nvnh_opt {
     NVNH_OPT_OOT_LIGHTING_SAMPLERS,   // Match depth comparison to the shadow and fog shaders' texture reads
     NVNH_OPT_OOT_EAGER_POOLS,         // Make registered buffers visible to indirect shader reads immediately
     NVNH_OPT_OOT_JOIN_REPLAY_PRESENT, // Finish recording the current present before the guest starts the next frame
+    NVNH_OPT_SCALE2X_OFF,             // NXN1X_SCALE2X_OFF: 1 = keep Switch 1 passes at 1X for this title
     NVNH_OPT_COUNT
 } nvnh_opt_t;
 

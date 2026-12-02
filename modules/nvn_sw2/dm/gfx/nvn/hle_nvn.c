@@ -936,7 +936,14 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 }
 
 // ---------- Sync / events ----------
-NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) { (void)d; *(sync_t *)s = (sync_t){MAGIC('S', 'Y', 'N', 'C'), 0, 0}; return 1; }
+NVN(nvnSyncInitialize, NVNboolean, NVNsync *s, NVNdevice *d) {
+    (void)d;
+    sync_t *o = (sync_t *)s;
+    o->magic = MAGIC('S', 'Y', 'N', 'C');
+    atomic_store_explicit(&o->fence, 0, memory_order_relaxed);
+    atomic_store_explicit(&o->fenced, 0, memory_order_release);
+    return 1;
+}
 NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 // r130 (Donkey Kong Bananza 11-10: about 13 ms of every heavy frame blocked in SyncWait). Two things, both read once a frame at present (r130_tick), so DM_CTL "env" lines take them live:
@@ -965,11 +972,37 @@ static void r130_tick(const win_t *o, int idx) {
     else { const char *s = getenv("DM_NVN_SYNCLOG"); int n = s ? atoi(s) : 0; const char *start = n > 0 ? getenv("DM_NVN_SYNCLOG_START") : NULL; if (n > 0 && (!start || o->presents >= strtoull(start, NULL, 0))) { setenv("DM_NVN_SYNCLOG", "0", 1); atomic_store(&g_slog_left, n > 600 ? 600 : n); LOG("[nvn] r130 sync: the next %d frames from present %llu (times since the previous present)", n > 600 ? 600 : n, (unsigned long long)o->presents); } }
     atomic_store(&g_slog_lines, 0); atomic_store(&g_slog_t0, now_ns());
 }
+#define ACQ_ID_TAG (1ull << 62)
+static void acq_ensure_present_returned(uint64_t id);
+static void s46_queue_wait_acq(uint64_t id);
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
-NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (void)q; ((sync_t *)s)->fenced = 1; ((sync_t *)s)->fence = nvn_fence_now(); slog(c == NVN_SYNC_CONDITION_GRAPHICS_WORLD_SPACE_COMPLETE ? "QueueFenceSync world-space" : "QueueFenceSync all", s, f, ((sync_t *)s)->fence, 0); }
+NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
+    (void)q;
+    sync_t *so = (sync_t *)s;
+    const uint64_t fv = nvn_fence_now();
+    atomic_store_explicit(&so->fenced, 0u, memory_order_release);
+    atomic_store_explicit(&so->fence, fv, memory_order_relaxed);
+    atomic_store_explicit(&so->fenced, 1u, memory_order_release);
+    slog(c == NVN_SYNC_CONDITION_GRAPHICS_WORLD_SPACE_COMPLETE ? "QueueFenceSync world-space" : "QueueFenceSync all", s, f, fv, 0);
+}
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
-// A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
-NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { (void)q; static int once; if (!((const sync_t *)s)->fenced && !once++) LOG("[nvn] QueueWaitSync: the sync object has no fence yet, the host does not wait"); return 1; }
+// A GPU-side wait on a sync: the host has a single queue that executes submissions in order, so commands before a queue fence are always done first. For a deferred acquire sync
+// (fenced 4 / ACQ_ID_TAG), record its acquire ID on the queue so the next QueueSubmitCommands ensures the window texture's previous present has returned before GPU replay writes to it
+NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
+    static int once;
+    const sync_t *so = (const sync_t *)s;
+    const uint32_t fn = atomic_load_explicit(&so->fenced, memory_order_acquire);
+    if (!fn) {
+        if (!once++) LOG("[nvn] QueueWaitSync: the sync object has no fence yet, the host does not wait");
+        return 1;
+    }
+    const uint64_t fv = atomic_load_explicit(&so->fence, memory_order_relaxed);
+    if (fn == 4u && (fv & ACQ_ID_TAG)) {
+        const uint64_t prev = atomic_exchange_explicit(&((queue_t *)q)->wait_acq, fv, memory_order_acq_rel);
+        if (prev && prev != fv) s46_queue_wait_acq(prev);
+    }
+    return 1;
+}
 // ZCull data: the host does no ZCull, so there is nothing to save / restore
 NVN(nvnCommandBufferRestoreZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; }
 NVN(nvnCommandBufferSaveZCullData, void, NVNcommandBuffer *c, NVNbufferAddress a, size_t n) { (void)c; (void)a; (void)n; }
@@ -1125,6 +1158,7 @@ static void s49n_end(int k, uint64_t t0) {
     s52_report((now - l) / 1e9);
 }
 static _Atomic uint64_t g_sync_ns;
+static int acq_wait_run(uint64_t id, uint64_t timeout_ns, int *waited, uint64_t *gpu_fence_out);
 static NVNsyncWaitResult s49i_nvnSyncWait(const NVNsync *s, uint64_t timeout);
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) { uint64_t t49 = s49n_begin(); NVNsyncWaitResult r49 = s49i_nvnSyncWait(s, timeout); s49n_end(S49N_SYNCWAIT, t49);
     if (!timeout) atomic_fetch_add(&s51_sw_t0, 1);   // s51
@@ -1132,11 +1166,43 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) { uint64
     return r49; }   // s49
 static NVNsyncWaitResult s49i_nvnSyncWait(const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
-    if (!o->fenced) { slog("SyncWait: no fence, timeout", s, (long long)timeout, 0, 0); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
+    const uint32_t fn = atomic_load_explicit(&o->fenced, memory_order_acquire);
+    if (!fn) { slog("SyncWait: no fence, timeout", s, (long long)timeout, 0, 0); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
+    const uint64_t fv = atomic_load_explicit(&o->fence, memory_order_relaxed);
+    if (fn == 4u && (fv & ACQ_ID_TAG)) {
+        const uint64_t t0 = now_ns();
+        int waited = 0;
+        uint64_t gf = 0;
+        if (!acq_wait_run(fv, timeout, &waited, &gf)) {
+            const uint64_t dt = now_ns() - t0;
+            if (waited) { atomic_fetch_add(&g_sync_ns, dt); atomic_fetch_add(&g_sync_acq_ns, dt); }
+            slog("SyncWait acquire sync: TIMEOUT", s, (long long)timeout, gf, dt / 1e6);
+            return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        }
+        if (nvn_fence_wait(gf, 0)) {
+            const uint64_t dt = now_ns() - t0;
+            if (waited) {
+                atomic_fetch_add(&g_sync_ns, dt);
+                atomic_fetch_add(&g_sync_acq_ns, dt);
+                slog("SyncWait acquire sync: BLOCKED", s, (long long)timeout, gf, dt / 1e6);
+                return NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
+            }
+            slog("SyncWait acquire sync: already done", s, (long long)timeout, gf, 0);
+            return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        }
+        const uint64_t el = now_ns() - t0;
+        const uint64_t rem = timeout == UINT64_MAX ? UINT64_MAX : (el >= timeout ? 0 : timeout - el);
+        const int ok = rem ? nvn_fence_wait(gf, rem) : 0;
+        const uint64_t dt = now_ns() - t0;
+        atomic_fetch_add(&g_sync_ns, dt);
+        atomic_fetch_add(&g_sync_acq_ns, dt);
+        slog(ok ? "SyncWait acquire sync: BLOCKED" : "SyncWait acquire sync: TIMEOUT", s, (long long)timeout, gf, dt / 1e6);
+        return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
     int (*w)(uint64_t, uint64_t) = nvn_fence_wait;   // s46: tickets (mtl_wait_acq is the same wait on Windows)
-    if (w(o->fence, 0)) { slog(o->fenced == 2 ? "SyncWait acquire sync: already done" : "SyncWait queue fence: already done", s, (long long)timeout, o->fence, 0); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
-    uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); uint64_t dt = now_ns() - t0; atomic_fetch_add(&g_sync_ns, dt); if (o->fenced == 2) atomic_fetch_add(&g_sync_acq_ns, dt);   // r130: @sync_acq_ms, the acquire sync's part
-    slog(o->fenced == 2 ? "SyncWait acquire sync: BLOCKED" : "SyncWait queue fence: BLOCKED", s, (long long)timeout, o->fence, dt / 1e6);   // the frame's blocked SyncWait time (@sync_ms)
+    if (w(fv, 0)) { slog(fn == 2 ? "SyncWait acquire sync: already done" : "SyncWait queue fence: already done", s, (long long)timeout, fv, 0); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
+    uint64_t t0 = now_ns(); int ok = w(fv, timeout); uint64_t dt = now_ns() - t0; atomic_fetch_add(&g_sync_ns, dt); if (fn == 2) atomic_fetch_add(&g_sync_acq_ns, dt);   // r130: @sync_acq_ms, the acquire sync's part
+    slog(fn == 2 ? "SyncWait acquire sync: BLOCKED" : "SyncWait queue fence: BLOCKED", s, (long long)timeout, fv, dt / 1e6);   // the frame's blocked SyncWait time (@sync_ms)
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
 NVN(nvnEventBuilderSetDefaults, void, NVNeventBuilder *b) { memset(b, 0, sizeof(ev_builder_t)); }
@@ -2797,7 +2863,8 @@ void dm_gfx_suspend(int on) {
 // its commit, then for its fence. The syncs a list fences are marked with the submit's ticket on the game's thread. The record ops point at programs,
 // textures, pools and queues: changing or finalizing one waits until the queue is empty.
 enum { S46_Q = 64, S46_MAP = 1024 };
-typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
+typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, wait_acq, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
+static void acq_ensure_present_returned(uint64_t id);
 static s46_job g_s46_q[S46_Q]; static uint64_t g_s46_head, g_s46_tail, g_s46_ptk, g_s46_pdone;   // under g_s46_mu (g_s46_ptk: the last present ticket)
 static pthread_mutex_t g_s46_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_s46_cv = PTHREAD_COND_INITIALIZER;
 static volatile int g_s46_mode; static int g_s46_started, g_s46_bad;
@@ -2859,7 +2926,7 @@ static void s46_mark(const uint8_t *p, const uint8_t *end, int depth, uint64_t a
         case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }   // jumpchk
         case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) s46_mark((const uint8_t *)(uintptr_t)t, NULL, depth + 1, api); break; }
         case OP_PIECE: { p_piece pc; memcpy(&pc, a, sizeof pc); if (depth < 8) s46_mark((const uint8_t *)(uintptr_t)pc.addr, (const uint8_t *)(uintptr_t)(pc.addr + pc.len), depth + 1, api); break; }
-        case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = api; s->fenced = 1; atomic_fetch_add(&g_s46_marks, 1); break; }
+        case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); atomic_store_explicit(&s->fenced, 0u, memory_order_release); atomic_store_explicit(&s->fence, api, memory_order_relaxed); atomic_store_explicit(&s->fenced, 1u, memory_order_release); atomic_fetch_add(&g_s46_marks, 1); break; }
         default: break;
         }
         p += hd.size;
@@ -2890,6 +2957,7 @@ static void *s46_main(void *arg) {
         uint64_t tr = t0;
         if (j.kind == 0) {   // the synchronous submit's steps
             { void vk_latq_submit_wait(uint64_t ns); vk_latq_submit_wait(t0 > j.tq ? t0 - j.tq : 0); }   // latq: how long the submit waited for this thread
+            if (j.wait_acq) acq_ensure_present_returned(j.wait_acq);
             pthread_mutex_lock(&g_sub_mu);
             mtl_prepare();
             S46RD(1);
@@ -2922,9 +2990,11 @@ static void *s46_main(void *arg) {
             gfx_leave();
             S46RD(8);
             if (n != j.ptk && g_s46_bad++ < 4) LOG("[RED] s46: present ticket %llu came back as %llu (acquire waits for the ticket)", (unsigned long long)j.ptk, (unsigned long long)n);
-        } else {   // s46pc: a texture finalized while the jobs before it were queued: what nvnTextureFinalize does on the host, now that they are replayed
+        } else if (j.kind == 2) {   // s46pc: a texture finalized while the jobs before it were queued: what nvnTextureFinalize does on the host, now that they are replayed
             ft_del(j.fin->serial); mtl_tex_release(j.fin); free(j.fin);
             S46RD(9);
+        } else if (j.kind == 3) {
+            if (j.wait_acq) acq_ensure_present_returned(j.wait_acq);
         }
 #undef S46RD
         if (nvnh_cpu_class_hook) { int cpu = -1, c = nvnh_cpu_class_hook(&cpu); if (c == 1) atomic_fetch_add(&g_s46_fast, 1); else if (c == 0) atomic_fetch_add(&g_s46_slow, 1); atomic_store(&g_s46_cpu, cpu); }   // s46pc
@@ -2949,6 +3019,21 @@ static void s46_drain(int why) {   // 0 sync submit, 1 program, 2 pool, 3 textur
         dm_host_work--; atomic_fetch_add(&g_s46_wait_ns, now_ns() - t0);
     }
     pthread_mutex_unlock(&g_s46_mu);
+}
+static void s46_queue_wait_acq(uint64_t id) {
+    if (!(id & ACQ_ID_TAG)) return;
+    if (g_s46_mode) {
+        s46_job j = {0};
+        j.kind = 3;
+        j.wait_acq = id;
+        dm_host_mutex_lock(&g_s46_mu);
+        s46_start();
+        s46_push(&j);
+        pthread_mutex_unlock(&g_s46_mu);
+        return;
+    }
+    s46_drain(0);
+    acq_ensure_present_returned(id);
 }
 // s46pc (s46_fin.h): a finalized texture's host steps queued behind the replay work instead of waiting for it. DM_VK_FIN_DEFER=0: wait as before
 static int s46_fin_queue(const void *t) {
@@ -2991,10 +3076,11 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) { uint64_t t49 = s49n_begin(); s49i_nvnQueueSubmitCommands(q, n, h); s49n_end(S49N_SUBMIT, t49); }   // s49
 static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *h) {
     ubosnap_take(n, h);   // ubosnap: the marked uniform buffers as they are at this submit (before the replay can see the lists)
+    const uint64_t wait_acq = atomic_exchange_explicit(&((queue_t *)q)->wait_acq, 0, memory_order_acq_rel);
     if (g_s46_mode) {   // s46: queued for the replay thread, which runs the steps below in order
         uint64_t t46 = now_ns();
         ((queue_t *)q)->submits++;
-        s46_job j = {0}; j.serial = ((const queue_t *)q)->serial; j.ll = ((const queue_t *)q)->origin_ll; j.n = n > 0 ? n : 0;
+        s46_job j = {0}; j.serial = ((const queue_t *)q)->serial; j.ll = ((const queue_t *)q)->origin_ll; j.n = n > 0 ? n : 0; j.wait_acq = wait_acq;
         dm_host_mutex_lock(&g_s46_mu);
         j.api = atomic_fetch_add(&g_api_issued, 1) + 1;
         j.h = nvn_submit_lists(j.n, h, j.api);
@@ -3005,6 +3091,7 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
         return;
     }
     s46_drain(0);   // s46: back from the replay thread: what it still holds goes first
+    if (wait_acq) acq_ensure_present_returned(wait_acq);
     dm_host_mutex_lock(&g_sub_mu);
     dm_host_work++; mtl_prepare(); dm_host_work--;
     gfx_enter();
@@ -3054,7 +3141,6 @@ static const char *const g_nops[] = {
     "nvnCommandBufferSetComputeWorkloadPriority",
     "nvnCommandBufferSetGraphicsWorkloadPriority",
     "nvnCommandBufferWaitEvent",
-    "nvnWindowFinalize",
 };
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup
@@ -3109,7 +3195,8 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
         o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.width : 0, o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.height : 0, o->ntex && o->tex[0] ? CTX(o->tex[0])->d.format : 0);
     return 1;
 }
-NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return ((const win_t *)w)->interval; }   // Link's Awakening reads it back every frame
+static int window_interval(const win_t *o);
+NVN(nvnWindowGetPresentInterval, int, const NVNwindow *w) { return window_interval((const win_t *)w); }   // Link's Awakening reads it back every frame
 NVN(nvnWindowSetPresentInterval, void, NVNwindow *w, int v) {
     const int max_itv = nvnh_opt(NVNH_OPT_MAX_PRESENT_ITV);   // a title whose speed controller would stay at a slower interval (nvnh_policy.c)
     if (max_itv > 0 && v > max_itv) {
@@ -3140,7 +3227,10 @@ static void sleep_until_ns(uint64_t dl);
 static uint64_t present_period(const win_t *o);
 static uint64_t rt_period_ns(const win_t *o, uint64_t period);
 static int present_itv(const win_t *o);
+static int link_ready(const win_t *o);
 static int link_wait(const win_t *o, uint64_t timeout_ns);
+int mtl_link_ready(int ticks);
+int mtl_present_wait_timeout(uint64_t tk, uint64_t timeout_ns);
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
 int mtl_probe_ramp_on(void);   // nvn_mtl.m: DM_FSTEP_PROBE_RAMP (default on; ab with DM_AB)
@@ -3151,78 +3241,425 @@ void mtl_res_stats(char *out, size_t n);
 void mtl_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t mtl_present_qos(void);
 static uint64_t g_frame;
-static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
-static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
+static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return, recorded per frame at present
+static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire wait after a present finished (the frame's start, 0 = none yet), and its pacing wait (under g_acq_mu)
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the UIMSG timestamps)
 // fg2x (NPARK 11-29: the games that cannot hold 60 run at 30 with frame generation to 60): NXN1X_FPS_CAP=<fps> holds the game to at most that many frames a
 // second. Each acquire waits until one frame time after the previous frame's start; a frame that ran late starts the next interval from now, so no debt builds
 // up. Frame generation's even spacing needs originals that come at a steady rate. Unset or 0: no cap
 double nvn_fg_hold_fps(void);   // nvn_streamline.cpp fghold: half the frame generation target while DLSS-G has the game's inputs, else 0
-static void fps_cap_wait(void) {   // read at every frame, so a DM_CTL "env NXN1X_FPS_CAP=..." line applies at once
-    static uint64_t step = ~0ull, next;
+static pthread_mutex_t g_fcap_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_fcap_step = ~0ull, g_fcap_next;
+static uint64_t fps_cap_refresh_locked(void) {   // read at every frame, so a DM_CTL "env NXN1X_FPS_CAP=..." line applies at once
     const char *e = getenv("NXN1X_FPS_CAP");
     // without an explicit cap: half the frame generation target while DLSS-G generates (fghold), so its 2x multiple holds
     const double fps = e ? atof(e) : nvn_fg_hold_fps();
     const uint64_t want = fps >= 1 ? (uint64_t)(1e9 / fps) : 0;
-    if (want != step) {
-        step = want;
-        next = 0;
-        LOG("[nvn] fg2x: %s%.1f fps (%s)", step ? "the game is held to " : "no cap ", step ? fps : 0.0, e ? "NXN1X_FPS_CAP, live" : "half the frame generation target while DLSS-G has the game's inputs");
+    if (want != g_fcap_step) {
+        g_fcap_step = want;
+        g_fcap_next = 0;
+        LOG("[nvn] fg2x: %s%.1f fps (%s)", g_fcap_step ? "the game is held to " : "no cap ", g_fcap_step ? fps : 0.0, e ? "NXN1X_FPS_CAP, live" : "half the frame generation target while DLSS-G has the game's inputs");
     }
-    if (!step) return;
+    return g_fcap_step;
+}
+static int fps_cap_ready(void) {
+    pthread_mutex_lock(&g_fcap_mu);
+    const uint64_t step = fps_cap_refresh_locked(), next = g_fcap_next;
+    pthread_mutex_unlock(&g_fcap_mu);
+    return !step || now_ns() >= next;
+}
+static int fps_cap_wait_until(uint64_t deadline, int *waited) {
+    pthread_mutex_lock(&g_fcap_mu);
+    const uint64_t step = fps_cap_refresh_locked(), target = g_fcap_next;
+    pthread_mutex_unlock(&g_fcap_mu);
+    if (!step) return 1;
     const uint64_t now = now_ns();
-    if (next > now) sleep_until_ns(next);
-    const uint64_t at = next > now ? next : now;
-    next = at + step;
+    if (target > now) {
+        if (waited) *waited = 1;
+        if (deadline < target) {
+            if (deadline > now) sleep_until_ns(deadline);
+            return 0;
+        }
+        s52_pace(target);
+        sleep_until_ns(target);
+    }
+    pthread_mutex_lock(&g_fcap_mu);
+    if (g_fcap_step == step) {
+        const uint64_t end = now_ns();
+        const uint64_t base = target > end ? target : end;
+        g_fcap_next = base + step;
+    }
+    pthread_mutex_unlock(&g_fcap_mu);
+    return 1;
+}
+// Deferred WindowAcquireTexture wait (PR #3014): real NVN returns a texture index immediately and signals texture_available_sync once the display releases that slot.
+// sead::GameFrameworkNx games (Super Mario Bros. Wonder S2 main+0x1bba10) call AcquireTexture, record draw commands, measure CPU frame time, and only then call
+// nvnSyncWait(acquire_sync, -1); sleeping inside AcquireTexture inflated their CPU stopwatch to 33.3 ms and locked dynamic present interval at 2 (30 FPS).
+// DM_NVN_DEFER_ACQUIRE=0 restores synchronous pacing inside AcquireTexture.
+enum { ACQ_RING_N = 256, ACQ_RING_MASK = ACQ_RING_N - 1 };
+#define ACQ_SEQ_MASK ((1ull << 52) - 1)
+typedef struct {
+    uint64_t id;
+    win_t *win;
+    uint64_t avail, ticket, orig_ticket, gpu_fence, render_fence;
+    int win_interval;
+    uint8_t indep_pair, paced, pacing, done;
+} acq_slot_t;
+static acq_slot_t g_acq_ring[ACQ_RING_N];
+static uint64_t g_acq_seq;
+static pthread_mutex_t g_acq_mu = PTHREAD_MUTEX_INITIALIZER;   // strict leaf mutex
+static pthread_cond_t g_acq_cv = PTHREAD_COND_INITIALIZER;
+static int g_det_pace = -1;
+static uint64_t g_det_step, g_det_last;
+static void det_pace_init_locked(void) {
+    if (g_det_pace < 0) {
+        const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK");
+        g_det_step = d ? strtoull(d, 0, 0) : 0;
+        g_det_pace = (e && atoi(e) && g_det_step) ? 1 : 0;
+    }
+}
+static int defer_acq_on(void) {
+    const char *e = getenv("DM_NVN_DEFER_ACQUIRE");
+    const uint64_t tid = nvnh_title_id();
+    // Scope deferred WindowAcquireTexture strictly to Super Mario Bros. Wonder S2 (040015100B514001)
+    // unless explicitly overridden by DM_NVN_DEFER_ACQUIRE, preserving 054bb87 synchronous acquire
+    // pacing on Zelda: Ocarina of Time S2 (0400486024DEC000) and all other Switch 2 titles.
+    const int on = (e && *e) ? (e[0] != '0') : (tid == 0x040015100B514001ULL);
+    static uint64_t logged_tid = ~0ull;
+    static int logged_on = -1;
+    if (tid != logged_tid || on != logged_on) {
+        logged_tid = tid;
+        logged_on = on;
+        LOG("[nvn] WindowAcquireTexture wait %s for title %016llx (DM_NVN_DEFER_ACQUIRE)",
+            on ? "deferred onto NVNsync" : "synchronous in AcquireTexture",
+            (unsigned long long)tid);
+    }
+    return on;
+}
+static inline uint64_t acq_rem_ns(uint64_t timeout_ns, uint64_t deadline) {
+    if (timeout_ns == UINT64_MAX) return UINT64_MAX;
+    if (!timeout_ns) return 0;
+    const uint64_t now = now_ns();
+    return now >= deadline ? 0 : deadline - now;
+}
+static int acq_pace_ready(const win_t *o, uint64_t at) {
+    if (!dm_detclock_enabled()) {
+        const int snap = mtl_snap_on();
+        if (s50_nopace()) {}
+        else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
+        else if (mtl_link_active()) { if (!link_ready(o)) return 0; }
+        else { if (at > now_ns()) return 0; }
+        if (!fps_cap_ready()) return 0;
+    } else {
+        pthread_mutex_lock(&g_acq_mu);
+        det_pace_init_locked();
+        const int ready = !(g_det_pace && g_det_last && now_ns() < g_det_last + g_det_step);
+        pthread_mutex_unlock(&g_acq_mu);
+        if (!ready) return 0;
+    }
+    return 1;
+}
+static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t deadline, int *waited) {
+    const uint64_t now = dm_detclock_enabled() ? guest_ns() : now_ns();
+    const uint64_t wait = at > now ? at - now : 0;
+    uint64_t pace_ns = 0;
+    if (!dm_detclock_enabled()) {
+        const uint64_t period = present_period(o), p0 = now_ns();
+        const int snap = mtl_snap_on();
+        if (s50_nopace()) {}   // s50: no vsync / display-link pacing (correctness waits stay)
+        else if (snap && mtl_link_active() && mtl_link_stalled()) {   // present snapshots while the display link is silent
+            if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+        } else if (mtl_link_active()) {   // DM_PRESENT_LINK: pacing follows the display link, with our 60 Hz clock as fallback
+            const uint64_t lt = period ? 2 * period : 33333333ull;
+            if (!link_ready(o)) *waited = 1;
+            const uint64_t pace_to = deadline < at ? deadline : at;
+            if (pace_to > now_ns()) s52_pace(pace_to);
+            if (timeout_ns < lt) {
+                if (!link_wait(o, timeout_ns)) return 0;
+            } else if (!link_wait(o, lt)) {
+                const uint64_t n2 = now_ns();
+                if (at > n2) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+            }
+        } else if (wait) {
+            *waited = 1;
+            const uint64_t pace_to = deadline < at ? deadline : at;
+            s52_pace(pace_to);
+            if (deadline < at) { sleep_until_ns(deadline); return 0; }
+            sleep_until_ns(at);
+        }
+        if (!fps_cap_wait_until(deadline, waited)) return 0;   // fg2x: steady original rate for frame generation (NXN1X_FPS_CAP)
+        pace_ns = now_ns() - p0;
+    } else {   // DM_DETCLOCK_PACE=1
+        pthread_mutex_lock(&g_acq_mu);
+        det_pace_init_locked();
+        const int dp = g_det_pace;
+        const uint64_t dstep = g_det_step, dlast = g_det_last;
+        pthread_mutex_unlock(&g_acq_mu);
+        if (dp) {
+            const uint64_t t = now_ns();
+            if (dlast && t < dlast + dstep) {
+                const uint64_t target = dlast + dstep;
+                *waited = 1;
+                if (deadline < target) { sleep_until_ns(deadline); return 0; }
+                sleep_until_ns(target);
+            }
+            pthread_mutex_lock(&g_acq_mu);
+            g_det_last = now_ns();
+            pthread_mutex_unlock(&g_acq_mu);
+        }
+    }
+    pace_ns += mtl_snap_acquire_wait();
+    atomic_fetch_add(&g_acq_wait_ns, wait);
+    const uint64_t woke = wait ? now_ns() : at;
+    trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);
+    pthread_mutex_lock(&g_acq_mu);
+    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
+    pthread_mutex_unlock(&g_acq_mu);
+    return 1;
+}
+static int acq_wait_run(uint64_t id, uint64_t timeout_ns, int *waited, uint64_t *gpu_fence_out) {
+    if (!(id & ACQ_ID_TAG)) { if (gpu_fence_out) *gpu_fence_out = 0; return 1; }
+    const uint64_t start = now_ns();
+    const uint64_t deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
+    acq_slot_t *slot = &g_acq_ring[id & ACQ_RING_MASK];
+    pthread_mutex_lock(&g_acq_mu);
+    for (;;) {
+        if (slot->id != id) {
+            if (gpu_fence_out) *gpu_fence_out = 0;
+            pthread_mutex_unlock(&g_acq_mu);
+            return 1;
+        }
+        if (slot->done) {
+            if (gpu_fence_out) *gpu_fence_out = slot->gpu_fence;
+            pthread_mutex_unlock(&g_acq_mu);
+            return 1;
+        }
+        if (!slot->pacing) break;
+        if (!timeout_ns) { pthread_mutex_unlock(&g_acq_mu); return 0; }
+        const uint64_t now = now_ns();
+        if (now >= deadline) { pthread_mutex_unlock(&g_acq_mu); return 0; }
+        *waited = 1;
+        const uint64_t slice = deadline == UINT64_MAX ? 1000000ull : (deadline - now < 1000000ull ? deadline - now : 1000000ull);
+        int (*ks)(uint64_t) = atomic_load(&s52_ksleep_fn);
+        if (ks) {
+            pthread_mutex_unlock(&g_acq_mu);
+            const int slept = ks(slice);
+            pthread_mutex_lock(&g_acq_mu);
+            if (slept) continue;
+        }
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        const uint64_t ns = (uint64_t)dl.tv_nsec + slice;
+        dl.tv_sec += (time_t)(ns / 1000000000ull);
+        dl.tv_nsec = (long)(ns % 1000000000ull);
+        pthread_cond_timedwait(&g_acq_cv, &g_acq_mu, &dl);
+    }
+    const int has_win = slot->win != NULL;
+    const int win_itv = has_win ? slot->win->interval : slot->win_interval;
+    slot->win_interval = win_itv;
+    const uint64_t at = slot->avail, orig_tk = slot->orig_ticket, rf = slot->render_fence;
+    uint64_t tk = slot->ticket, gf = slot->gpu_fence;
+    const int indep = slot->indep_pair, paced = slot->paced;
+    if (gpu_fence_out) *gpu_fence_out = gf;
+    if (!has_win) {
+        slot->ticket = 0;
+        slot->done = 1;
+        pthread_cond_broadcast(&g_acq_cv);
+        pthread_mutex_unlock(&g_acq_mu);
+        return 1;
+    }
+    win_t pace_win = {0};
+    pace_win.interval = win_itv;
+    if (!paced) slot->pacing = 1;
+    pthread_mutex_unlock(&g_acq_mu);
+
+    if (!timeout_ns && ((!paced && !acq_pace_ready(&pace_win, at)) || (tk && !mtl_present_done(tk)))) {
+        if (!paced) {
+            pthread_mutex_lock(&g_acq_mu);
+            if (slot->id == id) { slot->pacing = 0; pthread_cond_broadcast(&g_acq_cv); }
+            pthread_mutex_unlock(&g_acq_mu);
+        }
+        return 0;
+    }
+
+    int ok = 1;
+    if (!paced) {
+        ok = acq_pace_do(&pace_win, at, acq_rem_ns(timeout_ns, deadline), deadline, waited);
+        pthread_mutex_lock(&g_acq_mu);
+        if (slot->id == id) {
+            slot->pacing = 0;
+            if (ok) slot->paced = 1;
+            tk = slot->done ? 0 : slot->ticket;
+            pthread_cond_broadcast(&g_acq_cv);
+        } else {
+            tk = 0;
+        }
+        pthread_mutex_unlock(&g_acq_mu);
+    }
+    if (ok && tk) {
+        if (!mtl_present_done(tk)) *waited = 1;
+        const uint64_t rem = acq_rem_ns(timeout_ns, deadline);
+        const uint64_t w0 = now_ns();
+        if (rem == UINT64_MAX) { s53_present_wait(tk); mtl_present_wait(tk); ok = 1; }
+        else ok = mtl_present_wait_timeout(tk, rem);
+        if (ok) atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
+    }
+#ifdef DM_NXN1X
+    // The compositor reads a private copy after returning the window image.
+    // Keep the rendering fence for this image, including skipped presents.
+    int nvnh_window_image_returned(uint64_t ticket);
+    if (ok && indep && !g_s46_mode && rf && nvnh_window_image_returned(orig_tk))
+        gf = rf;
+#endif
+    if (gpu_fence_out) *gpu_fence_out = gf;
+
+    if (ok) {
+        pthread_mutex_lock(&g_acq_mu);
+        if (slot->id == id && !slot->done) {
+            if (slot->win && slot->win->pending_acq == id) slot->win->pending_acq = 0;
+            slot->ticket = 0;
+            slot->win = NULL;
+            slot->gpu_fence = gf;
+            slot->done = 1;
+            pthread_cond_broadcast(&g_acq_cv);
+        } else if (slot->id == id && gpu_fence_out) {
+            *gpu_fence_out = slot->gpu_fence;
+        }
+        pthread_mutex_unlock(&g_acq_mu);
+    }
+    return ok;
+}
+// Decoupled from slot->pacing: s46_main / QueueSubmitCommands must never wait on a guest thread sleeping in acq_pace_do
+// (S52::KSleep yields the guest core to other guest threads that may block in s46_drain waiting for s46_main — Zelda OoT S2 deadlock).
+static void acq_ensure_present_returned(uint64_t id) {
+    if (!(id & ACQ_ID_TAG)) return;
+    acq_slot_t *slot = &g_acq_ring[id & ACQ_RING_MASK];
+    pthread_mutex_lock(&g_acq_mu);
+    const uint64_t tk = (slot->id == id && !slot->done) ? slot->ticket : 0;
+    pthread_mutex_unlock(&g_acq_mu);
+    if (!tk) return;
+
+    if (!mtl_present_done(tk)) {
+        const uint64_t w0 = now_ns();
+        dm_host_work++;
+        mtl_present_wait(tk);
+        dm_host_work--;
+        atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
+    }
+
+    pthread_mutex_lock(&g_acq_mu);
+    if (slot->id == id) slot->ticket = 0;
+    pthread_mutex_unlock(&g_acq_mu);
 }
 static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *idx);
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) { uint64_t t49 = s49n_begin(); NVNwindowAcquireTextureResult r49 = s49i_nvnWindowAcquireTexture(w, s, idx); s49n_end(S49N_ACQUIRE, t49); return r49; }   // s49
 static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, NVNsync *s, int *idx) {
     win_t *o = (win_t *)w;
-    int nact = (o->active > 0 && o->active <= o->ntex) ? o->active : o->ntex;
+    // Drain any prior deferred acquire on this window that was never waited on via CPU nvnSyncWait (e.g. only nvnQueueWaitSync), keeping pacing at one wait per frame
+    pthread_mutex_lock(&g_acq_mu);
+    const uint64_t prev_acq = o->pending_acq;
+    o->pending_acq = 0;
+    pthread_mutex_unlock(&g_acq_mu);
+    if (prev_acq) { int dummy = 0; acq_wait_run(prev_acq, UINT64_MAX, &dummy, NULL); }
+
+    const int nact = (o->active > 0 && o->active <= o->ntex) ? o->active : o->ntex;
     *idx = nact ? o->next++ % nact : 0;
-    // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
-    uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0;
-    if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
-        static uint64_t rt_period; uint64_t period = present_period(o), rtp = rt_period_ns(o, period);
+    if (!dm_detclock_enabled()) {   // Register the acquire thread as a time-constraint thread
+        static uint64_t rt_period;
+        const uint64_t period = present_period(o), rtp = rt_period_ns(o, period);
         if (rtp && rt_period != rtp) { rt_period = rtp; set_time_constraint(rtp); }
         rt_comp_tick(rtp);
-        uint64_t p0 = now_ns(); int snap = mtl_snap_on();
-        if (s50_nopace()) {}   // s50: no vsync / display-link pacing (the correctness waits below stay)
-        else if (snap && mtl_link_active() && mtl_link_stalled()) { if (wait) sleep_until_ns(at); }   // present snapshots (nvn_mtl.m) while the display link is silent (the window in the background or covered):
-            // frames are dropped as fast as they come and nothing frees a ring slot later, so the texture's slot time paces the game: unpaced, Breath of the Wild ran 3 to 4.5 times real time there.
-            // Otherwise snapshots take the display link's wait below like any present. The wait for a free ring slot (mtl_snap_acquire_wait) alone did not pace: the link takes frames in
-            // order and drops all but the newest two, and a dropped frame frees its slot, so Donkey Kong Bananza at the 30 fps cap ran 43-65 fps of game time and dropped about 110 of every 300 frames
-        else if (mtl_link_active()) { s52_pace(at); if (!link_wait(o, period ? 2 * period : 33333333ull) && wait) sleep_until_ns(at); }   // DM_PRESENT_LINK: pacing fully follows the display link (wait for the present interval's display-link ticks when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
-        else if (wait) { s52_pace(at); sleep_until_ns(at); }   // s52
-        fps_cap_wait();   // fg2x: a steady original rate for frame generation (NXN1X_FPS_CAP)
-        pace_ns = now_ns() - p0;
-    } else {   // DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
-               // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
-        static int pace = -1; static uint64_t step, last;
-        if (pace < 0) { const char *e = getenv("DM_DETCLOCK_PACE"), *d = getenv("DM_DETCLOCK"); step = d ? strtoull(d, 0, 0) : 0; pace = e && atoi(e) && step; }
-        if (pace) { if (last && now_ns() < last + step) sleep_until_ns(last + step); last = now_ns(); }
     }
-    pace_ns += mtl_snap_acquire_wait();   // ring capacity is waited for at acquire, where the game does not hold its present lock
-    g_acq_wait_ns += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
-    // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
-    uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
-    if (tk) { uint64_t w0 = now_ns(); s53_present_wait(tk); mtl_present_wait(tk); g_pq_wait_ns += now_ns() - w0; }   // s53: the poll first
-    if (s) { uint64_t af = nvn_fence_now();   // s46: a ticket
+    uint64_t at = 0, tk = 0, rf = 0;
+    pthread_mutex_lock(&g_acq_mu);
+    if (*idx >= 0 && *idx < 4) {
+        at = o->avail[*idx];
+        tk = o->ticket[*idx];
+        o->ticket[*idx] = 0;
+        rf = o->render_fence[*idx];
+    }
+    pthread_mutex_unlock(&g_acq_mu);
+
+    uint64_t af = nvn_fence_now();   // s46: a ticket
+    if (atomic_load_explicit(&g_acq_hw, memory_order_relaxed) && nact >= 3 && nact <= 4 && atomic_load(&g_pf_win) == (uintptr_t)o) {
+        const uint64_t pf = atomic_load(&g_pf_fence[(*idx + 1) % nact]);
+        if (pf < af) af = pf;
+    }
+
+    if (!s || !defer_acq_on()) {
+        const uint64_t p0 = now_ns();
+        int dummy = 0;
+        acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
+        if (tk) {
+            const uint64_t w0 = now_ns();
+            s53_present_wait(tk);
+            mtl_present_wait(tk);
+            atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
+        }
+        if (s) {
 #ifdef DM_NXN1X
-        // The compositor reads a private copy after returning the window image.
-        // Keep the rendering fence for this image, including skipped presents.
-        // The timeout and snapshot paths still require the conservative fence.
-        int nvnh_window_image_returned(uint64_t ticket);
-        if (o->independent_pair && !g_s46_mode && o->render_fence[*idx] &&
-            nvnh_window_image_returned(tk))
-            af = o->render_fence[*idx];
+            int nvnh_window_image_returned(uint64_t ticket);
+            if (o->independent_pair && !g_s46_mode && rf && nvnh_window_image_returned(tk))
+                af = rf;
 #endif
-        if (atomic_load_explicit(&g_acq_hw, memory_order_relaxed) && nact >= 3 && nact <= 4 && atomic_load(&g_pf_win) == (uintptr_t)o) { uint64_t pf = atomic_load(&g_pf_fence[(*idx + 1) % nact]); if (pf < af) af = pf; }   // r130: the present nact-1 frames back
-        ((sync_t *)s)->fenced = 2; ((sync_t *)s)->fence = af; slog("WindowAcquireTexture", s, *idx, af, pace_ns / 1e6); }   // The swapchain texture becomes available once the commits before this point have completed (fenced 2: an acquire sync, for the wait ledger)
-    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; }   // the frame starts when the first acquire after a present returns: on a display-link tick when on time
+            sync_t *so = (sync_t *)s;
+            atomic_store_explicit(&so->fenced, 0u, memory_order_release);
+            atomic_store_explicit(&so->fence, af, memory_order_relaxed);
+            atomic_store_explicit(&so->fenced, 2u, memory_order_release);
+            slog("WindowAcquireTexture", s, *idx, af, (now_ns() - p0) / 1e6);
+        }
+        return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+    }
+
+    pthread_mutex_lock(&g_acq_mu);
+    const uint64_t seq = ++g_acq_seq;
+    unsigned ridx = (unsigned)(seq & ACQ_RING_MASK);
+    for (unsigned k = 0; k < ACQ_RING_N; k++) {
+        const unsigned cand = (ridx + k) & ACQ_RING_MASK;
+        if (!g_acq_ring[cand].pacing) { ridx = cand; break; }
+    }
+    const uint64_t acq_id = ACQ_ID_TAG | ((seq & ACQ_SEQ_MASK) << 8) | ridx;
+    acq_slot_t *slot = &g_acq_ring[ridx];
+    *slot = (acq_slot_t){
+        .id = acq_id,
+        .win = o,
+        .avail = at,
+        .ticket = tk,
+        .orig_ticket = tk,
+        .gpu_fence = af,
+        .render_fence = rf,
+        .win_interval = o->interval,
+        .indep_pair = (uint8_t)(o->independent_pair != 0),
+        .paced = 0,
+        .pacing = 0,
+        .done = 0,
+    };
+    o->pending_acq = acq_id;
+    pthread_mutex_unlock(&g_acq_mu);
+
+    sync_t *so = (sync_t *)s;
+    atomic_store_explicit(&so->fenced, 0u, memory_order_release);
+    atomic_store_explicit(&so->fence, acq_id, memory_order_relaxed);
+    atomic_store_explicit(&so->fenced, 4u, memory_order_release);
+    slog("WindowAcquireTexture (deferred)", s, *idx, af, 0);
     return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
+}
+NVN(nvnWindowFinalize, void, NVNwindow *w) {
+    win_t *o = (win_t *)w;
+    pthread_mutex_lock(&g_acq_mu);
+    for (int i = 0; i < ACQ_RING_N; i++) {
+        if (g_acq_ring[i].win == o) {
+            g_acq_ring[i].win = NULL;
+            g_acq_ring[i].ticket = 0;
+            g_acq_ring[i].done = 1;
+        }
+    }
+    o->pending_acq = 0;
+    for (int i = 0; i < 4; i++) o->ticket[i] = 0;
+    o->magic = 0;
+    pthread_cond_broadcast(&g_acq_cv);
+    pthread_mutex_unlock(&g_acq_mu);
 }
 // The older API (NVN 53, Super Mario 3D World + Bowser's Fury): the queue waits for the texture on the GPU and no sync object is handed out. The host replays in submission order, so later commands already come after earlier presents; the same as WindowAcquireTexture without a sync object
 NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow *w, int *idx) {
@@ -3480,9 +3917,9 @@ static void sleep_until_ns(uint64_t dl) {   // absolute time on the monotonic cl
 // Present is fixed at 60 Hz: the adaptive mechanism stepped down at frame 60 in 24/24 real-device logs and never came back up, so for this phase 60 fps is the hard floor.
 // DM_PRESENT_HZ=0 (uncapped frame rate) serves only as an explicit performance profiling switch: some of the game's UI logic counts frames (with the same save, uncapped gives
 // 4181 SaveIndicatorPanel entries and capped at 60 fps gives 0, which matches the ground truth), so uncapped is a semantically wrong way to run and must not be used as a criterion / cross-check / default. Unit tests set it directly with nvn_present_config
-static int g_hz = -1, g_display_mode;
+static _Atomic int g_hz = -1, g_display_mode;
 static _Atomic int g_game_itv = 1;   // when pacing by the game's interval, the interval the game currently sets (in game mode 2 = 30 fps; nvn_game_fps reports it to the graphics layer, which sets the display link from it)
-void nvn_present_config(int hz, int display_mode) { g_hz = hz; g_display_mode = display_mode; }
+void nvn_present_config(int hz, int display_mode) { atomic_store_explicit(&g_display_mode, display_mode, memory_order_relaxed); atomic_store_explicit(&g_hz, hz, memory_order_release); }
 static _Atomic uint64_t g_itv2_since;   // start of the game's current run of even intervals >= 2 (now_ns; 0 = it is 1 or odd now)
 // The frame rate the game itself asks for: 30 in game mode when the present interval has been 2 (or another even interval) for a full second (the display link follows at 30 Hz, mtl_fps_target), otherwise 60; back to 60 at once when the interval returns to 1 or turns odd.
 // An odd interval has no whole number of 30 Hz ticks: interval 3 took (3 + 1) / 2 = 2 ticks (mtl_link_wait_tick), 66.7 ms a frame where the game asked for 50 (Donkey Kong Bananza, which steps 2 → 3 when its GPU
@@ -3584,34 +4021,60 @@ static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided y
 int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   // hle_fpslock.c: the target of the next game frame, from the hold in force
 int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
-    if (g_hz >= 0) return;
-    // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.
+    if (atomic_load_explicit(&g_hz, memory_order_acquire) >= 0) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    if (atomic_load_explicit(&g_hz, memory_order_relaxed) >= 0) {
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     int scr = mtl_display_hz();
-    const char *e = getenv("DM_PRESENT_HZ"); g_hz = e ? atoi(e) : fstep_hz();
-    if (!g_hz) LOG("[nvn] [WARNING] DM_PRESENT_HZ=0: frame rate uncapped, frame pacing unlike the device, UI logic may drift (for profiling only, not for verdicts / cross-checks)");
-    // Cut (intentional deviation from the original game's behavior): with DM_PRESENT_INTERVAL=display the present interval set by the game is not followed and one frame is presented per display-link tick,
-    // with a fixed hard floor of 60 fps; the logic stays at 25 ticks, and the client's frame-counted UI logic is unaffected -
-    // with the same save and the same input, the UI message streams of the two modes match message by message. Proof (before character select): r9 game / display 60 ×3 / display 120 ×2, 6 groups in total, uicmp consistent
-    // (the save indicator is exempted as a timing race), and the timing differences of key messages are within game mode's own noise band; proof after entering a run is still missing, pending action script coverage
-    const char *m = getenv("DM_PRESENT_INTERVAL"); g_display_mode = m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;
-    LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
+    const char *e = getenv("DM_PRESENT_HZ");
+    const int hz = e ? atoi(e) : fstep_hz();
+    if (!hz) LOG("[nvn] [WARNING] DM_PRESENT_HZ=0: frame rate uncapped, frame pacing unlike the device, UI logic may drift (for profiling only, not for verdicts / cross-checks)");
+    const char *m = getenv("DM_PRESENT_INTERVAL");
+    const int dmode = m ? !strcmp(m, "display") : DM_GAME_PRESENT_DISPLAY;
+    atomic_store_explicit(&g_display_mode, dmode, memory_order_relaxed);
+    atomic_store_explicit(&g_hz, hz, memory_order_release);
+    pthread_mutex_unlock(&mu);
+    LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", hz, dmode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
 static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+static int window_interval(const win_t *o) { present_cfg(o); return g_display_mode ? present_itv(o) : o->interval; }
 // The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
-static int link_wait(const win_t *o, uint64_t timeout_ns) {
-    static int hz_was, rate_was, remainder;   // acquire thread only, as with mtl_link_wait_ticks
-    if (fps_high()) { int t = present_itv(o) * mtl_link_rate() / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }   // the hold, in ticks of 1/120 s, on a link at 120 or 60 Hz
-    int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
-    if (hz != hz_was || rate != rate_was) { remainder = 0; hz_was = hz; rate_was = rate; }
+static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by g_acq_mu
+static int link_ready(const win_t *o) {
+    if (fps_high()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_ready(t < 1 ? 1 : t); }
+    const int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
     if (hz) {
-        int ticks = 1;
+        pthread_mutex_lock(&g_acq_mu);
+        const int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
+        pthread_mutex_unlock(&g_acq_mu);
+        const int ticks = rate > hz ? (rem + rate) / hz : 1;
+        return mtl_link_ready(ticks);
+    }
+    return mtl_link_ready(present_itv(o));
+}
+static int link_wait(const win_t *o, uint64_t timeout_ns) {
+    if (fps_high()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }   // the hold, in ticks of 1/120 s, on a link at 120 or 60 Hz
+    const int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
+    if (hz) {
+        pthread_mutex_lock(&g_acq_mu);
+        const int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
+        pthread_mutex_unlock(&g_acq_mu);
+        int ticks = 1, nrem = rem;
         // Keep the fractional link tick: 90 fps on a 120 Hz link takes 1, 1, 2 ticks, rather than truncating every wait to 1 (120 fps).
         // A requested rate at or above the link's rate takes one tick; changing the rate or returning from game/step pacing starts a new phase.
-        if (rate > hz) { remainder += rate; ticks = remainder / hz; remainder %= hz; }
-        return mtl_link_wait_ticks(ticks, timeout_ns);
+        if (rate > hz) { nrem += rate; ticks = nrem / hz; nrem %= hz; }
+        const int ok = mtl_link_wait_ticks(ticks, timeout_ns);
+        if (ok) { pthread_mutex_lock(&g_acq_mu); g_link_hz_was = hz; g_link_rate_was = rate; g_link_rem = nrem; pthread_mutex_unlock(&g_acq_mu); }
+        return ok;
     }
+    pthread_mutex_lock(&g_acq_mu);
+    if (g_link_hz_was || g_link_rate_was != rate) { g_link_rem = 0; g_link_hz_was = 0; g_link_rate_was = rate; }
+    pthread_mutex_unlock(&g_acq_mu);
     return mtl_link_wait_tick(present_itv(o), timeout_ns);
 }
 static uint64_t present_period(const win_t *o) {
@@ -3668,7 +4131,10 @@ static int fstep_hold(void) {
 static void fstep_tick(const win_t *o, int c) {
     static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_MAX + 1]; static int nlog;
     const double v = 1e9 / fstep_hz();
-    uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait; g_fs_start = g_fs_wait = 0;
+    pthread_mutex_lock(&g_acq_mu);
+    uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait;
+    g_fs_start = g_fs_wait = 0;
+    pthread_mutex_unlock(&g_acq_mu);
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
     for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
@@ -3836,7 +4302,11 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
         s46_job j = {0}; j.kind = 1; j.t = t; j.has_crop = crop != NULL; if (crop) memcpy(j.crop, crop, sizeof j.crop); j.period = present_period(o) / 1e9;
         dm_host_mutex_lock(&g_s46_mu);
-        j.ptk = ++g_s46_ptk; o->ticket[idx] = j.ptk; o->render_fence[idx] = 0; s46_start(); s46_push(&j);
+        j.ptk = ++g_s46_ptk;
+        pthread_mutex_lock(&g_acq_mu);
+        o->ticket[idx] = j.ptk; o->render_fence[idx] = 0;
+        pthread_mutex_unlock(&g_acq_mu);
+        s46_start(); s46_push(&j);
         uint64_t w46 = now_ns(); dm_host_work++;
         unsigned present_lead = (unsigned)g_s46_mode;
 #if defined(DM_NXN1X)
@@ -3855,8 +4325,12 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
         nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
-        o->ticket[idx] = mtl_present(t, present_period(o) / 1e9, crop); g_s46_ptk = o->ticket[idx]; r130_tick(o, idx);
-        o->render_fence[idx] = nvn_fence_now();
+        const uint64_t ptk = mtl_present(t, present_period(o) / 1e9, crop);
+        g_s46_ptk = ptk; r130_tick(o, idx);
+        const uint64_t rf = nvn_fence_now();
+        pthread_mutex_lock(&g_acq_mu);
+        o->ticket[idx] = ptk; o->render_fence[idx] = rf;
+        pthread_mutex_unlock(&g_acq_mu);
     }
     gfx_leave();
     }
@@ -3882,7 +4356,7 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", atomic_exchange(&g_sync_ns, 0) / 1e6); trow(f, "@sync_acq_ms", atomic_exchange(&g_sync_acq_ns, 0) / 1e6); trow(f, "@itv", (double)present_itv(o));
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
-        trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
+        trow(f, "@wait_ms", atomic_exchange(&g_acq_wait_ns, 0) / 1e6); trow(f, "@pq_wait_ms", atomic_exchange(&g_pq_wait_ns, 0) / 1e6);
         if (frame_rec()) {
             static pthread_t pth; static uint64_t pcpu, pproc;
             uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); pthread_t th = pthread_self();
@@ -3921,8 +4395,11 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
         trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
-    } else atomic_store(&g_nvn_ns, 0);
-    g_acq_wait_ns = g_pq_wait_ns = 0;
+    } else {
+        atomic_store(&g_nvn_ns, 0);
+        atomic_store(&g_acq_wait_ns, 0);
+        atomic_store(&g_pq_wait_ns, 0);
+    }
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN]; if (g >= 0 && r->f == f - 8) mtl_ab_gpu(f - 8, g, r->fr); }   // DM_AB phases
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
@@ -3940,13 +4417,17 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
     dump_frame();
     if (g_frame % TWIN == 0) tsummary(g_frame);
     mtl_set_frame(g_frame);
-    // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
+    // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in SyncWait / AcquireTexture)
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
     g_hold_ring[o->presents % 16] = (uint8_t)present_itv(o);
     nvn_pacer pc = {o->pace};
     uint64_t slot = now + nvn_pace(&pc, now, period);
     o->pace = pc.target;
-    if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
+    if (idx >= 0 && idx < 4) {
+        pthread_mutex_lock(&g_acq_mu);
+        o->avail[idx] = period ? slot + period : 0;
+        pthread_mutex_unlock(&g_acq_mu);
+    }
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
     // Actual presentation interval (windowed mode): taken 8 presents late (the presented callback has arrived by then), as the difference between the n-th and the (n−1)-th; −1 = discarded
     if (o->presents > 9) { uint64_t n = o->presents - 8; double a_ = mtl_presented_time(n), b_ = mtl_presented_time(n - 1);

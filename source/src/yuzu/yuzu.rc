@@ -23,8 +23,8 @@ IDI_ICON1               ICON                    "../../dist/nxn1x.ico"
 0                       RT_MANIFEST             "../../dist/yuzu.manifest"
 
 1 VERSIONINFO
- FILEVERSION 2,1,0,0
- PRODUCTVERSION 2,1,0,0
+ FILEVERSION 2,6,0,0
+ PRODUCTVERSION 2,6,0,0
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN
@@ -33,17 +33,28 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "CompanyName", "NXN1X contributors\0"
-   VALUE "FileDescription", "NXN1X 2.1\0"
-   VALUE "FileVersion", "2.1.0.0\0"
+   VALUE "FileDescription", "NXN1X\0"
+   VALUE "FileVersion", "2.6.0.0\0"
    VALUE "InternalName", "NXN1X\0"
    VALUE "OriginalFilename", "NXN1X.exe\0"
-   VALUE "ProductName", "NXN1X 2.1\0"
-   VALUE "ProductVersion", "2.1.0.0\0"
+   VALUE "ProductName", "NXN1X\0"
+   VALUE "ProductVersion", "2.6.0.0\0"
+   VALUE "LegalCopyright", "SnapRYU, Eden and yuzu contributors; see licenses\0"
+  END
+  BLOCK "041204b0"
+  BEGIN
+   VALUE "CompanyName", "NXN1X contributors\0"
+   VALUE "FileDescription", "NXN1X\0"
+   VALUE "FileVersion", "2.6.0.0\0"
+   VALUE "InternalName", "NXN1X\0"
+   VALUE "OriginalFilename", "NXN1X.exe\0"
+   VALUE "ProductName", "NXN1X\0"
+   VALUE "ProductVersion", "2.6.0.0\0"
    VALUE "LegalCopyright", "SnapRYU, Eden and yuzu contributors; see licenses\0"
   END
  END
  BLOCK "VarFileInfo"
  BEGIN
-  VALUE "Translation", 0x409, 1200
+  VALUE "Translation", 0x409, 1200, 0x412, 1200
  END
 END

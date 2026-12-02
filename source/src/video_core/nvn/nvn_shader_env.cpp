@@ -9,6 +9,7 @@
 
 #include "common/logging.h"
 #include "video_core/nvn/nvn_shader_env.h"
+#include "video_core/nvn/nvn_vertex_ab.h"
 #include "video_core/surface.h"
 
 namespace VideoCommon::Nvn {
@@ -76,12 +77,32 @@ std::span<const u8> NvnShaderSource::C1() const {
         }
         return std::span<const u8>(code).subspan(begin, end - begin);
     }
+    if (nvn_stage == 0) {
+        const auto control_span = std::span<const u8>(control.data(), (std::min<size_t>)(control_size, control.size()));
+        if (const auto c1_ab = TryVertexABC1(code, control_span); c1_ab.has_value()) {
+            return *c1_ab;
+        }
+    }
     const u32 off = ControlWord(Control::C1_OFFSET);
     const u32 size = ControlWord(Control::C1_SIZE);
     if (off >= code.size()) {
         return {};
     }
     return std::span<const u8>(code).subspan(off, (std::min<size_t>)(size, code.size() - off));
+}
+
+std::optional<MergedVertexABResult> NvnShaderSource::MergedVertexAB() const {
+    if (nvn2 || nvn_stage != 0) {
+        return std::nullopt;
+    }
+    bool malformed = false;
+    const auto control_span = std::span<const u8>(control.data(), (std::min<size_t>)(control_size, control.size()));
+    auto merged = TryMergeVertexAB(code, control_span, &malformed);
+    if (malformed) {
+        LOG_ERROR(Shader, "[RED] NVN vertex shader of SPH type 0 has malformed VertexB header at control +0x748 ({:#x} {:#x} {:#x} {:#x})",
+                  ControlWord(0x748), ControlWord(0x74c), ControlWord(0x754), ControlWord(0x758));
+    }
+    return merged;
 }
 
 Shader::Stage StageFromNvn(int nvn_stage) {
@@ -240,16 +261,23 @@ NvnEnvironment::NvnEnvironment(const NvnShaderSource& source, const nvn_eden_que
         InitNvn2(source, std::move(lowered));
         return;
     }
-    // gpu_memory stays null and program_base 0: GenericEnvironment reads host_program instead
-    const u32 start = (std::min<u32>)(source.ProgramStart(), static_cast<u32>(source.code.size()));
-    host_program.assign(source.code.begin() + start, source.code.end());
+    // gpu_memory stays null and program_base 0: GenericEnvironment reads host_program instead.
+    // Catherine: Full Body (SDK 8.2.1) splits every vertex shader into VertexA (position) + VertexB (varyings/UVs);
+    // merge them once into one VertexB program and take its trailing c1 segment directly.
+    if (auto merged = source.MergedVertexAB(); merged.has_value()) {
+        host_program = std::move(merged->program);
+        c1.assign(merged->c1.begin(), merged->c1.end());
+    } else {
+        const u32 start = (std::min<u32>)(source.ProgramStart(), static_cast<u32>(source.code.size()));
+        host_program.assign(source.code.begin() + start, source.code.end());
+        const auto c1_bytes = source.C1();
+        c1.assign(c1_bytes.begin(), c1_bytes.end());
+    }
     start_address = 0;
     texture_bound = 2;   // NVN's handle tables are c[2] (host dmsh_abi.h DMSH_C2_*)
     is_proprietary_driver = true;   // as GraphicsEnvironment / FileEnvironment derive it from texture_bound == 2
     has_hle_engine_state = false;   // c0 0x640/0x644/0x648 are written by the replay (S4 §3.5)
     viewport_transform_state = 1;
-    const auto c1_bytes = source.C1();
-    c1.assign(c1_bytes.begin(), c1_bytes.end());
 
     stage = StageFromNvn(nvn_stage);
     if (stage == Shader::Stage::Compute) {

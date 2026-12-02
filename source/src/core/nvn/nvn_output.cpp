@@ -22,6 +22,7 @@
 #include "nvnh_api.h"
 #include "common/settings.h"   // NVN2 output
 #include "core/nvn/sv1.h"
+#include "nvn_host/nvn_backend_loader.h"
 #endif
 
 namespace Core::NvnLayer {
@@ -92,21 +93,26 @@ void PushNx2(const nvnh_frame* f) {
     bool dropped_first = false;
     {
         std::scoped_lock lock{g_mu};
-        ++g_presents;
-        Core::Sv1::NotePresent();   // sv1: the watchdog's present count
-        if (f->image != 0 && g_nx2_compose) {
-            compose = g_nx2_compose;
-            g_flight.push_back({f->n, false});   // in flight until the renderer's copy is done (OutputDone)
-            first = ++g_taken == 1;
-        } else {
-            if (f->image == 0) {
-                ++g_empty;
-            } else {
-                dropped_first = ++g_nx2_dropped == 1;
-            }
+        if (!g_active.load(std::memory_order_acquire)) {
             g_flight.push_back({f->n, true});
+            CollectDone(done);
+        } else {
+            ++g_presents;
+            Core::Sv1::NotePresent();   // sv1: the watchdog's present count
+            if (f->image != 0 && g_nx2_compose) {
+                compose = g_nx2_compose;
+                g_flight.push_back({f->n, false});   // in flight until the renderer's copy is done (OutputDone)
+                first = ++g_taken == 1;
+            } else {
+                if (f->image == 0) {
+                    ++g_empty;
+                } else {
+                    dropped_first = ++g_nx2_dropped == 1;
+                }
+                g_flight.push_back({f->n, true});
+            }
+            CollectDone(done);
         }
-        CollectDone(done);
     }
     GiveBack(done);
     if (dropped_first) {
@@ -129,29 +135,19 @@ void Push(const nvnh_frame* f) {
     std::vector<u64> done;
     {
         std::scoped_lock lock{g_mu};
-        ++g_presents;
-        Core::Sv1::NotePresent();   // sv1: the watchdog's present count
-        if (f->image == 0 && g_pending.empty()) {
-            ++g_empty;
+        if (!g_active.load(std::memory_order_acquire)) {
             g_flight.push_back({f->n, true});
             CollectDone(done);
         } else {
-            OutputFrame frame{};
-            frame.ticket = f->n;
-            frame.image = f->image;
-            frame.vk_format = f->vk_format;
-            frame.width = f->width;
-            frame.height = f->height;
-            frame.scaled_2x = f->scaled_2x != 0;
-            if (f->has_crop) {
-                for (int i = 0; i < 4; ++i) {
-                    frame.crop[i] = f->crop[i];
-                }
+            ++g_presents;
+            Core::Sv1::NotePresent();   // sv1: the watchdog's present count
+            if (f->image == 0 && g_pending.empty()) {
+                ++g_empty;
+                g_flight.push_back({f->n, true});
+                CollectDone(done);
+            } else {
+                g_pending.push_back(MakeFrame(f));
             }
-            frame.flip_v = f->bottom_up != 0;
-            const double vsyncs = f->period > 0.0 ? std::round(f->period * 60.0) : 1.0;
-            frame.interval = vsyncs < 1.0 ? 1U : vsyncs > 4.0 ? 4U : static_cast<u32>(vsyncs);
-            g_pending.push_back(frame);
         }
     }
     GiveBack(done);
@@ -164,25 +160,51 @@ void OutputAttach() {
         LOG_INFO(Core, "NVN output: off (NXN1X_NVN_OUTPUT=0), the layer's presents are not shown");
         return;
     }
-    g_nx2 = Settings::CurrentProgramIsSwitch2();   // before the first present can come (set_output below)
-    nvnh_set_output(&Push);
-    g_active.store(true, std::memory_order_release);
+    {
+        std::scoped_lock lock{g_mu};
+        g_nx2 = Settings::CurrentProgramIsSwitch2();   // before the first present can come (set_output below)
+        nvnh_set_output(&Push);
+        g_active.store(true, std::memory_order_release);
+    }
     LOG_INFO(Core, "NVN output: the layer's presents go to NXN1X's compositor (NVN_HOST_BRIDGE.md 4.5)");
     if (g_nx2) {
         LOG_INFO(Core, "NVN2 output: host frames go to the compositor without a game layer (nx2:vi2 session, Nx2ComposeNvnFrame)");
     }
 }
 
-void SetNx2Compose(std::function<void(const OutputFrame&)> compose) {
+namespace {
+u64 g_nx2_compose_seq{};
+u64 g_nx2_compose_owner{};
+} // namespace
+
+u64 SetNx2Compose(std::function<void(const OutputFrame&)> compose) {
     std::scoped_lock lock{g_mu};
-    if (g_nx2) {
-        g_nx2_compose = std::move(compose);
+    if (!g_nx2) {
+        return 0;
+    }
+    if (!compose) {
+        g_nx2_compose = nullptr;
+        g_nx2_compose_owner = 0;
+        return 0;
+    }
+    g_nx2_compose = std::move(compose);
+    g_nx2_compose_owner = ++g_nx2_compose_seq;
+    return g_nx2_compose_owner;
+}
+
+void ClearNx2Compose(u64 owner) {
+    std::scoped_lock lock{g_mu};
+    if (owner == 0 || g_nx2_compose_owner == owner) {
+        g_nx2_compose = nullptr;
+        g_nx2_compose_owner = 0;
     }
 }
 
 namespace {
 std::mutex g_ni_mu;
 std::function<bool(u32, NativeImage&)> g_ni_lookup; // SetNx2NativeImages, under g_ni_mu
+u64 g_ni_seq{};
+u64 g_ni_owner{};
 int NativeImageOf(uint32_t handle, uint8_t** mem, uint64_t* size, uint32_t* w, uint32_t* h, uint32_t* stride, int* gob_h) {
     std::function<bool(u32, NativeImage&)> f;
     {
@@ -204,16 +226,37 @@ int NativeImageOf(uint32_t handle, uint8_t** mem, uint64_t* size, uint32_t* w, u
 }
 } // namespace
 
-void SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup) {
+u64 SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup) {
     {
         std::scoped_lock lock{g_mu};
         if (!g_nx2) {
-            return;
+            return 0;
         }
     }
     std::scoped_lock lock{g_ni_mu};
+    if (!lookup) {
+        g_ni_lookup = nullptr;
+        g_ni_owner = 0;
+        if (Core::NvnBackend::IsLoaded()) {
+            nvnh_set_native_image(nullptr);
+        }
+        return 0;
+    }
     g_ni_lookup = std::move(lookup);
-    nvnh_set_native_image(g_ni_lookup ? &NativeImageOf : nullptr);
+    g_ni_owner = ++g_ni_seq;
+    nvnh_set_native_image(&NativeImageOf);
+    return g_ni_owner;
+}
+
+void ClearNx2NativeImages(u64 owner) {
+    std::scoped_lock lock{g_ni_mu};
+    if (owner == 0 || g_ni_owner == owner) {
+        g_ni_lookup = nullptr;
+        g_ni_owner = 0;
+        if (Core::NvnBackend::IsLoaded()) {
+            nvnh_set_native_image(nullptr);
+        }
+    }
 }
 
 bool OutputActive() {
@@ -256,6 +299,9 @@ std::optional<OutputFrame> OutputTake(u64 vsync) {
     std::optional<OutputFrame> taken;
     {
         std::scoped_lock lock{g_mu};
+        if (!g_active.load(std::memory_order_relaxed)) {
+            return std::nullopt;
+        }
         // Presents without an image (nothing drawn yet) go back on the way, in their place in the order
         while (!g_pending.empty() && g_pending.front().image == 0) {
             ++g_empty;
@@ -296,6 +342,38 @@ void OutputDone(u64 ticket) {
     GiveBack(done);
 }
 
+void OutputShutdown() {
+    {
+        std::scoped_lock lock{g_ni_mu};
+        g_ni_lookup = nullptr;
+        g_ni_owner = 0;
+        if (Core::NvnBackend::IsLoaded()) {
+            nvnh_set_native_image(nullptr);
+        }
+    }
+    std::vector<u64> done;
+    {
+        std::scoped_lock lock{g_mu};
+        g_active.store(false, std::memory_order_release);
+        g_nx2_compose = nullptr;
+        g_nx2_compose_owner = 0;
+        for (Flight& f : g_flight) {
+            f.done = true;
+        }
+        for (const OutputFrame& frame : g_pending) {
+            g_flight.push_back({frame.ticket, true});
+        }
+        g_pending.clear();
+        g_on_screen = false;
+        g_taken_vsync = 0;
+        g_on_screen_interval = 1;
+        CollectDone(done);
+    }
+    if (Core::NvnBackend::IsLoaded()) {
+        GiveBack(done);
+    }
+}
+
 #else
 
 bool OutputActive() {
@@ -311,12 +389,24 @@ void OutputDone(u64 ticket) {
     (void)ticket;
 }
 
-void SetNx2Compose(std::function<void(const OutputFrame&)> compose) {
+void OutputShutdown() {}
+
+u64 SetNx2Compose(std::function<void(const OutputFrame&)> compose) {
     (void)compose;
+    return 0;
 }
 
-void SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup) {
+void ClearNx2Compose(u64 owner) {
+    (void)owner;
+}
+
+u64 SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup) {
     (void)lookup;
+    return 0;
+}
+
+void ClearNx2NativeImages(u64 owner) {
+    (void)owner;
 }
 
 #endif

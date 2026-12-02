@@ -176,6 +176,7 @@ void Attach(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, const Device& d
 }
 
 void Detach() {
+    Core::NvnLayer::DrainHostWork();
     nvnh_vk_archive_shutdown();
     g_pipeline_cache.store(nullptr, std::memory_order_release);
     g_scheduler.store(nullptr, std::memory_order_release);

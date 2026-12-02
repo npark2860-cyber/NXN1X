@@ -442,7 +442,11 @@ void InstallThrowTraceOnce() {
 } // Anonymous namespace
 
 #if defined(NXN1X_NVN_HOST)
-void OutputAttach(); // nvn_output.cpp
+void OutputAttach();   // nvn_output.cpp
+void OutputShutdown(); // nvn_output.cpp
+namespace {
+void NoopNvnLog(const char*) noexcept {}
+} // namespace
 #endif
 
 bool Available() {
@@ -490,16 +494,58 @@ bool RanInProcess() {   // u1
 
 void OnShutdown() {
 #if defined(NXN1X_NVN_HOST)
+    OutputShutdown();
     Core::NvnBackend::SetFpsState(nullptr);
+#endif
+}
+
+void DrainHostWork() {
+#if defined(NXN1X_NVN_HOST)
+    OutputShutdown();
+    Core::NvnBackend::SetFpsState(nullptr);
+    GateDrainHostWork();
     g_guest_memory.store(nullptr, std::memory_order_release);
     g_backing.store(nullptr, std::memory_order_release);
     g_content_backing_id.fetch_add(1, std::memory_order_acq_rel);
 #endif
 }
 
-void OnAppLoad() {
+void PrepareProcessExit() {
+#if defined(NXN1X_NVN_HOST)
+    DrainHostWork();
+    GateDetachHostHooks();
+    __atomic_store_n(&nvnh_replay_thread_hook, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&nvnh_cpu_class_hook, nullptr, __ATOMIC_RELEASE);
+    if (Core::NvnBackend::IsLoaded()) {
+        nvnh_set_guest_clock(nullptr);
+        nvnh_set_log(&NoopNvnLog);
+    }
+#endif
+}
+
+namespace {
+
+constexpr bool TitleRequiresEmulationGpuPath(u64 title_id) {
+    // FINAL FANTASY XII: THE ZODIAC AGE (US/EU/KR & JP/Asian): SDK 5.4.0 subsdk0 movie/NvRm
+    // sync spins with 0 passes on the NVN host layer, whereas Maxwell Vulkan emulation (under
+    // NCE direct ARM64 execution) loads and plays cleanly.
+    return title_id == 0x0100EB100AB42000ULL || title_id == 0x0100BC000CB4A000ULL;
+}
+
+constexpr bool TitlePrefersNvnGpuPath(u64 title_id) {
+    // FINAL FANTASY RESONANCE (WW & KR/Asian): requires the Switch 1 NVN host layer (occ-s3);
+    // Maxwell GPU emulation corrupts its 3D scene rendering.
+    return title_id == 0x0100606026F12000ULL || title_id == 0x0100B8A026F14000ULL;
+}
+
+} // namespace
+
+void OnAppLoad(u64 title_id) {
     g_wanted.store(false, std::memory_order_release);
 #if defined(NXN1X_NVN_HOST)
+    if (title_id == 0) {
+        title_id = Settings::GetCurrentProgramID();
+    }
     Core::NvnBackend::SetFpsState(nullptr);
     InstallThrowTraceOnce();
     GateBeginBoot();
@@ -509,7 +555,13 @@ void OnAppLoad() {
         LOG_INFO(Core, "GPU path: Emulation (NXN1X_GPU_PATH)");
         return;
     }
-    if (path != "nvn" && Settings::values.nce_gpu_path.GetValue() != Settings::NceGpuPath::Nvn) {
+    if (path != "nvn" && TitleRequiresEmulationGpuPath(title_id)) {
+        LOG_INFO(Core, "GPU path: Emulation (title policy {:016X}; NXN1X_GPU_PATH=nvn overrides)", title_id);
+        return;
+    }
+    if (path != "nvn" &&
+        Settings::values.nce_gpu_path.GetValue() != Settings::NceGpuPath::Nvn &&
+        !TitlePrefersNvnGpuPath(title_id)) {
         LOG_INFO(Core, "GPU path: Emulation (nce_gpu_path)");
         return;
     }

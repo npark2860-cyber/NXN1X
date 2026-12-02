@@ -59,6 +59,8 @@ constexpr u32 GRAPHICS_HEADER = 0x80;    // the SPH in front of a graphics stage
 
 [[nodiscard]] bool IsNvn2Control(const void* control, u32 control_size);
 
+struct MergedVertexABResult;
+
 // The NVN code and control section of one shader, kept from nvnProgramSetShaders on.
 struct NvnShaderSource {
     std::array<u8, Control::KEY_SIZE> control{};
@@ -70,6 +72,7 @@ struct NvnShaderSource {
     [[nodiscard]] u32 ControlWord(u32 offset) const;
     [[nodiscard]] u32 ProgramStart() const;
     [[nodiscard]] std::span<const u8> C1() const;
+    [[nodiscard]] std::optional<MergedVertexABResult> MergedVertexAB() const;
 };
 
 [[nodiscard]] Shader::Stage StageFromNvn(int nvn_stage);

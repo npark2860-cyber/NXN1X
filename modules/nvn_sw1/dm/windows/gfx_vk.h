@@ -288,9 +288,11 @@ int vk_drawdiff_texel_matches(VkBufferView view, VkBuffer buffer, VkDeviceSize o
 VkImageView vk_rescaled_view(vkimg_t *im, const tex_t *tex, const view_t *view, int dim, int arrayed, int attachment);
 void vk_before_native_readback(const vkimg_t *im);
 int vk_rescale_eligible(vkimg_t *im);
+int vk_rescale_array_on(void);   // NXN1X_SCALE2X_ARRAY (gfx_vk_tex.c)
 #define VK_TS_SCALE_WRITEBACK 0xC0FFEFu
 void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws);
 void vk_rescale_blit(VkCommandBuffer cb, vkimg_t *im, int enlarge, VkImageAspectFlags aspects, VkRect2D native);
+void vk_scale_drop_img(vkimg_t *im);
 struct vkimg {
     vkimg_t *scaled;
     unsigned scaled_valid, scale_rating;
@@ -310,6 +312,7 @@ struct vkimg {
     uint32_t residency_idle;         // learned reuse interval for normal pressure; critical reclamation still uses fences
     uint8_t released_hint;           // API object finalized; a cache hint, NEVER content/lifetime proof
     uint8_t no_storage_upgrade;      // S1e/r72: img_upgrade refused or format cannot take STORAGE_BIT (workers do not abort on it)
+    uint8_t no_rt_upgrade;           // rtrule: img_upgrade (attachment) refused: the image is not made again for a render view
     uint8_t rdi_first;                // slot12 replaydiag: first use since made, 0 none yet, 1 a GPU write (attachment, clear, copy, storage), 2 a read (sampled view)
     uint16_t rdi_slot;                // slot12 replaydiag: its entry in the new-image table (gfx_vk_tex.c rdi_*) + 1, 0 untracked
     uint32_t rdi_gen;                // slot12 replaydiag: the table window it was counted in
@@ -327,6 +330,7 @@ struct vkimg {
     nvn_texdesc pkg_d;              // r44: the description it was uploaded with (DM_VK_TEXDUMP raw blocks)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released; uint64_t cc_ser;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep); cc_ser: r73, the last serial cpu_first_use looked at
     uint64_t no_pkg_ser, no_pkg_cwgen;   // lock-free fast path in vk_tex: non-packaged serial verified at g_cw_gen
+    uint8_t bc_wait_cpu;                 // async-streamed BC texture whose storage was all-zero at first bind: periodic recheck counter until CPU texels arrive or GPU writes
     uint64_t video_seq;                  // NVN2 (nx2:vdecsvc): sequence of the last CPU-decoded video frame uploaded into this image
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     uint64_t made;                  // NVN2 (11-16): the present it was made at (img_evict_idle's minimum age)
@@ -359,6 +363,8 @@ void vk_defer_free_bview(VkBufferView v);   // r75   // r74: a texture buffer as
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 enum vk_view_role { VK_VIEW_SAMPLED, VK_VIEW_ATTACHMENT, VK_VIEW_STORAGE };
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+int vk_raw_block_view(VkFormat img, VkFormat view);   // a BC* image rendered through a view whose texel is one encoded block (one output pixel a 4x4 block)
+int vk_rt_reinterp(VkFormat f);   // rtrule: a format no colour attachment can be, that a same-size integer view renders into
 VkImageView vk_oot_flash_attachment_view(vkimg_t *im, const tex_t *tex, VkResult *result);
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 extern _Thread_local int g_treg_is_cur;
@@ -429,6 +435,13 @@ void vk_hy3_rewind(VkBuffer b, VkDeviceSize u);
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader (Eden mode: when SetShaders gave no readable code for the key)
 int vk_shader_stage(uint64_t key);   // the shader's NVN stage, -1 unknown
 int vk_eden_mode(void);   // NXN1X (lane B): 1 = NVN shaders go through Eden's recompiler and pipeline cache (default), 0 = the shaders.dmsv bundle (DM_VK_EDEN=0, bring-up A/B only)
+static inline int vk_scale2x_on(void) {
+#if defined(DM_NXN1X)
+    return nvn_eden_resolution_x2() && !nvnh_opt(NVNH_OPT_SCALE2X_OFF);
+#else
+    return 0;
+#endif
+}
 VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint32_t xp, uint32_t xr);   // the module, or its variant (integer views; extra outputs, xp of them passed on from the vertex shader; fragment depth written)
 void vk_shaders_open(const char *path);
 VkBuffer vk_support_buffer(void);

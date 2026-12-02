@@ -403,6 +403,11 @@ public:
     }
 
     ~INx2GpuSession() override {
+        // Stop cold-hint background worker immediately before tearing down session state.
+        if (m_cold_hint_thread.joinable()) {
+            m_cold_hint_thread.request_stop();
+            m_cold_hint_thread.join();
+        }
         // Waits for a backing the GPU thread may be doing.
         Tegra::Nx2SetSparseBacking({});
         m_reserve_stop.request_stop();
@@ -1693,12 +1698,15 @@ private:
             buffer.HintCold(range.physical_offset, range.size, range.virtual_address);
         }
     }
+    std::mutex m_cold_hint_mutex;
+    std::condition_variable_any m_cold_hint_cv;
     std::jthread m_cold_hint_thread{[this](std::stop_token stop) {
         Common::SetCurrentThreadName("nx2:ColdHint");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
         while (!stop.stop_requested()) {
-            for (int i = 0; i < 30 && !stop.stop_requested(); ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds{1});
+            {
+                std::unique_lock lk{m_cold_hint_mutex};
+                m_cold_hint_cv.wait_for(lk, stop, std::chrono::seconds{30}, [] { return false; });
             }
             if (!stop.stop_requested()) {
                 HintColdBacking();
@@ -2016,7 +2024,7 @@ public:
         Core::Sv1::StartWatchdog(system);
         // NVN2 output: on an NVN boot the host layer's presents come to the screen through here (no PresentClientBuffer then)
         if (Core::NvnLayer::OutputActive()) {
-            Core::NvnLayer::SetNx2Compose([&sys = system, objects = m_objects](const Core::NvnLayer::OutputFrame& f) {
+            m_compose_owner = Core::NvnLayer::SetNx2Compose([&sys = system, objects = m_objects](const Core::NvnLayer::OutputFrame& f) {
                 Nx2ComposeNvnFrame(sys, f);
                 if (f.ticket <= 2 || f.ticket % 300 == 0) {
                     LOG_INFO(Service, "NVN movie stages ticket={} nx2_decoder_services={} accepted_packets={} decoded_pictures={} writes={} composite_image={:#x} "
@@ -2125,6 +2133,11 @@ public:
     }
 
     ~INx2Vi2Session() override {
+#ifdef HAS_NCE
+        if (m_compose_owner != 0) {
+            Core::NvnLayer::ClearNx2Compose(m_compose_owner);
+        }
+#endif
         // The vsync callback may be running on the HostTiming thread: empty its event list under
         // its lock first (it holds the state, not this session), then close the events.
         {
@@ -2584,18 +2597,21 @@ private:
                 bool done{};
             };
             auto wake = std::make_shared<Wake>();
-            syncpoints.RegisterGuestAction(fence_id, fence_value, [wake] {
+            const auto action = syncpoints.RegisterGuestAction(fence_id, fence_value, [wake] {
                 {
                     std::scoped_lock lk{wake->mutex};
                     wake->done = true;
                 }
                 wake->cv.notify_all();
             });
+            SCOPE_EXIT {
+                syncpoints.DeregisterGuestAction(fence_id, action);
+            };
             std::unique_lock lk{wake->mutex};
             // Title 1's channels resume and suspend again while they wait on this thread, so any
             // suspension counts, not only an unbroken one.
             bool gpu_waited = false;
-            while (!wake->done && system.IsPoweredOn() &&
+            while (!wake->done && system.IsPoweredOn() && !system.IsShuttingDown() &&
                    std::chrono::steady_clock::now() < deadline) {
                 if (unless_gpu_waits) {
                     gpu_waited |= system.GPU().HasSuspendedChannels();
@@ -2604,7 +2620,7 @@ private:
                         return false;
                     }
                 }
-                wake->cv.wait_for(lk, std::chrono::milliseconds{unless_gpu_waits ? 1 : 50});
+                wake->cv.wait_for(lk, std::chrono::milliseconds{unless_gpu_waits ? 1 : 10});
             }
         }
         if (unless_gpu_waits && !syncpoints.IsReadyGuest(fence_id, fence_value)) {
@@ -3161,6 +3177,7 @@ private:
     u32 m_hdr_change_slots{};         // native event slots bound to HDR status / paper white
     std::atomic<bool> m_told_hdr{};   // the last HDR status answer was HDR
     std::shared_ptr<std::atomic<bool>> m_capture_pending = std::make_shared<std::atomic<bool>>(false);
+    u64 m_compose_owner{};
 };
 
 // True the first time a Switch 2 video command is seen, so each one is logged once in full and new
@@ -4061,7 +4078,7 @@ public:
         // NVN2 native images for the NVN host layer (nvnTextureInitializeFromNativeImage; kept only on an NVN boot, nvn_output.cpp). A pool of
         // Regular images use their pool layout. Packed decoder images must use the same
         // GPU layout as QueryDecoderImage, including frames written before first import.
-        Core::NvnLayer::SetNx2NativeImages([w = std::weak_ptr<Nx2NativeObjects>{m_objects}, &sys = system](u32 handle, Core::NvnLayer::NativeImage& out) {
+        m_ni_owner = Core::NvnLayer::SetNx2NativeImages([w = std::weak_ptr<Nx2NativeObjects>{m_objects}, &sys = system](u32 handle, Core::NvnLayer::NativeImage& out) {
             const auto objects = w.lock();
             if (!objects) {
                 return false;
@@ -4246,6 +4263,9 @@ public:
     }
 
     ~INx2GraphicsSystemSession() override {
+        if (m_ni_owner != 0) {
+            Core::NvnLayer::ClearNx2NativeImages(m_ni_owner);
+        }
         if (m_syncpt_memory != nullptr) {
             system.Host1x().GetSyncpointManager().SetGuestMirror({});
         }
@@ -4957,6 +4977,7 @@ private:
     u64 m_syncpt_ro{};
     u32 m_syncpt_count{};
     std::shared_ptr<Core::Timing::EventType> m_syncpt_poll;
+    u64 m_ni_owner{};
 };
 
 } // namespace Service

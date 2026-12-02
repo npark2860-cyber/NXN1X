@@ -57,8 +57,10 @@
 #include <limits>                             // s52
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/nvn_layer.h"
+#include "nvn_host/nvn_backend_loader.h"
 
 #include "nvnh_api.h"
+#include "nvnh_memory_guard.h"
 
 namespace Core::NvnLayer {
 
@@ -632,7 +634,7 @@ void TraceFirst(const void* record, u64 x0, u64 lr) noexcept {
 }
 
 void* NoexceptBootstrap(const char* name) noexcept {
-    if (!g_bootstrap_called.exchange(true, std::memory_order_relaxed)) {
+    if (!g_bootstrap_called.exchange(true, std::memory_order_acq_rel)) {
         LOG_INFO(Core, "NVN gate: the game called nvnBootstrapLoader(\"{}\"){}", name != nullptr ? name : "(null)",
                  g_live.load(std::memory_order_relaxed) ? "" : " while the gate is off (a definition without an original start): the layer runs anyway");
     }
@@ -941,15 +943,18 @@ void RestoreHookWords(std::string_view module, std::span<u8> text, Core::NCE::En
     g_kept_words.erase(kept);
 }
 
+std::atomic<bool> g_drained_this_boot{false};
+
 void GateBeginBoot() {
     std::scoped_lock lock{g_plan_mutex};
     g_live.store(0, std::memory_order_relaxed);
+    g_drained_this_boot.store(false, std::memory_order_relaxed);
     g_hooks.clear();
     g_imported.clear();
     g_kept_words.clear();
     g_cells = {};
     g_bootstrap_hooked = false;
-    g_bootstrap_called.store(false, std::memory_order_relaxed);
+    g_bootstrap_called.store(false, std::memory_order_release);
     g_range_registered = false;
 }
 
@@ -967,7 +972,7 @@ bool GateBootstrapHooked() {
 }
 
 bool GateBootstrapCalled() {
-    return g_bootstrap_called.load(std::memory_order_relaxed);
+    return g_bootstrap_called.load(std::memory_order_acquire);
 }
 
 size_t GateHookCount() {
@@ -1099,7 +1104,64 @@ u64 CallWithRecord(const Record* record, const std::array<u64, 8>& args) {
                    "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
     return x0;
 }
+
+const Record* FindSlotRecord(std::string_view target) noexcept {
+    if (g_slot0 == nullptr) {
+        return nullptr;
+    }
+    for (unsigned i = 0; i < g_nfunc; ++i) {
+        const char* const name = nvnh_name(i);
+        if (name != nullptr && target == name) {
+            return reinterpret_cast<const Record*>(g_slot0 + 16 * static_cast<size_t>(i));
+        }
+    }
+    return nullptr;
+}
 } // Anonymous namespace
+
+void GateDrainHostWork() {
+    GateSetLive(false);
+    S52::g_kernel.store(nullptr, std::memory_order_release);
+    if (!g_built || !Core::NvnBackend::IsLoaded() || !GateBootstrapCalled() || !nvnh_vk_active()) {
+        return;
+    }
+    if (g_drained_this_boot.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // 1) Drain dm-nvn-replay (s46_main) and serialize against g_sub_mu via nvnQueueFinalize
+    // on a zero-initialized dummy queue (serial == 0 is a no-op in mtl_queue_forget).
+    if (const Record* const queue_finalize = FindSlotRecord("nvnQueueFinalize")) {
+        alignas(64) std::array<u8, 256> dummy_queue{};
+        void(CallWithRecord(queue_finalize, {reinterpret_cast<u64>(dummy_queue.data())}));
+    }
+    // 2) Drain dm-vk-complete (completion_main) with a bounded 2 s timeout so all GPU waits,
+    // query reads, pool copybacks, and guest RAM event/counter writes finish before teardown.
+    if (!nvnh_memory_stopped()) {
+        const Record* const sync_init = FindSlotRecord("nvnSyncInitialize");
+        const Record* const fence_sync = FindSlotRecord("nvnQueueFenceSync");
+        const Record* const sync_wait = FindSlotRecord("nvnSyncWait");
+        if (sync_init && fence_sync && sync_wait) {
+            alignas(64) std::array<u8, 64> sync_storage{};
+            const u64 sync_ptr = reinterpret_cast<u64>(sync_storage.data());
+            void(CallWithRecord(sync_init, {sync_ptr, 0}));
+            void(CallWithRecord(fence_sync, {0, sync_ptr, 0, 0}));
+            constexpr u64 DrainTimeoutNs = 2'000'000'000ULL;
+            void(CallWithRecord(sync_wait, {sync_ptr, DrainTimeoutNs}));
+        }
+    }
+}
+
+void GateDetachHostHooks() {
+    GateSetLive(false);
+    S52::g_kernel.store(nullptr, std::memory_order_release);
+    if (!Core::NvnBackend::IsLoaded()) {
+        return;
+    }
+    nvnh_set_ksleep(nullptr);
+    nvnh_set_core_state(nullptr);
+    nvnh_set_defer_call(nullptr);
+    nvnh_set_defer_pending(nullptr);
+}
 
 void GateSlowCall(Core::ArmInterface& cpu, u32 svc, Core::System& system) {
     const u32 index = svc - SlowGateSvcBase;

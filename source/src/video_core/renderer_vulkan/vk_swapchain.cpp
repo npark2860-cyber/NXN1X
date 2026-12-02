@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -213,6 +215,7 @@ void Swapchain::Create(
     u32 width_,
     u32 height_)
 {
+    shutting_down.store(false, std::memory_order_relaxed);
     is_outdated = false;
     is_suboptimal = false;
     width = width_;
@@ -237,10 +240,25 @@ void Swapchain::Create(
 extern "C" __attribute__((weak)) void nvn_pwait_enter(int slot, const char* what);   // pwait (host/dm/windows/gfx_vk_core.c)
 extern "C" __attribute__((weak)) void nvn_pwait_leave(int slot);
 bool Swapchain::AcquireNextImage() {
-    if (nvn_pwait_enter) nvn_pwait_enter(0, "present thread: vkAcquireNextImageKHR (no timeout)");   // pwait
-    const VkResult result = device.GetLogical().AcquireNextImageKHR(
-        *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
-        VK_NULL_HANDLE, &image_index);
+    if (nvn_pwait_enter) nvn_pwait_enter(0, "present thread: vkAcquireNextImageKHR (bounded)");   // pwait
+    VkResult result = VK_TIMEOUT;
+    for (;;) {
+        if (shutting_down.load(std::memory_order_acquire)) {
+            if (nvn_pwait_leave) nvn_pwait_leave(0);
+            return false;
+        }
+        result = device.GetLogical().AcquireNextImageKHR(
+            *swapchain, 500'000ULL, *present_semaphores[frame_index],
+            VK_NULL_HANDLE, &image_index);
+        if (result != VK_TIMEOUT && result != VK_NOT_READY) {
+            break;
+        }
+        if (shutting_down.load(std::memory_order_acquire)) {
+            if (nvn_pwait_leave) nvn_pwait_leave(0);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds{250});
+    }
     if (nvn_pwait_leave) nvn_pwait_leave(0);
     switch (result) {
     case VK_SUCCESS:

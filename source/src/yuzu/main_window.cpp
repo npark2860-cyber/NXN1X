@@ -72,8 +72,10 @@
 #include <QActionGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -1514,7 +1516,7 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
         state != Qt::ApplicationActive) {
         LOG_DEBUG(Frontend, "ApplicationState unusual flag: {} ", state);
     }
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (SnapGo::IsRemotePlayActive()) {
@@ -1551,7 +1553,8 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
 
 void MainWindow::PollSnapGoState() {
     const auto status = SnapGo::GetStatus();
-    const bool running = emulation_running && QtCommon::emu_thread;
+    const bool running =
+        emulation_running && !stopping_async && !shutting_down_sync && QtCommon::emu_thread;
     const bool compact = running && render_window->IsLoadingComplete() && SnapGo::IsCompactActive();
     const auto presentation = SelectSnapGoModePresentation(
         status.enabled, running || go_game_loading, compact,
@@ -1843,7 +1846,7 @@ void MainWindow::SetupPrepareForSleep() {
 void MainWindow::OnPrepareForSleep(bool prepare_sleep) {
     go_os_suspended = prepare_sleep;
     SnapGo::SetSuspended(prepare_sleep);
-    if (QtCommon::emu_thread == nullptr)
+    if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync)
         return;
 
     if (prepare_sleep) {
@@ -2113,6 +2116,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
             Settings::NpuSession::StartupRead npu_startup_read;
             QtConfig per_game_config(config_file_name, Config::ConfigType::PerGameConfig);
         }
+        Settings::SetCurrentProgramID(title_id);
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
     }
@@ -2156,7 +2160,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         [this](std::size_t program_index_) { render_window->ExecuteProgram(program_index_); });
 
     QtCommon::system->RegisterExitCallback([this] {
-        QtCommon::emu_thread->ForceStop();
+        if (auto* emu = QtCommon::emu_thread.get()) {
+            emu->ForceStop();
+        }
         render_window->Exit();
     });
 
@@ -2261,31 +2267,47 @@ bool MainWindow::OnShutdownBegin() {
     }
 
     QtCommon::system->SetShuttingDown(true);
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
     discord_rpc->Pause();
 
     RequestGameExit();
     QtCommon::emu_thread->disconnect();
     QtCommon::emu_thread->SetRunning(true);
 
-    connect(QtCommon::emu_thread.get(), &QThread::finished, this, &MainWindow::OnEmulationStopped);
+    stopping_async = true;
+    connect(QtCommon::emu_thread.get(), &QThread::finished, this, &MainWindow::OnEmulationStopped,
+            Qt::UniqueConnection);
     emit EmulationStopping();
 
     int shutdown_time = 1000;
 
-    if (QtCommon::system->DebuggerEnabled()) {
+    if (QtCommon::system->DebuggerEnabled() || Settings::CurrentProgramIsSwitch2()) {
+        // Switch 2 titles run Ounce TIPC services rather than Switch 1 appletOE exit messages,
+        // so waiting 1-5 s before ForceStop only stalls Stop/Exit.
         shutdown_time = 0;
     } else if (QtCommon::system->GetExitLocked()) {
-        shutdown_time = 5000;
+        shutdown_time = 1500;
     }
-
-    shutdown_timer.setSingleShot(true);
-    shutdown_timer.start(shutdown_time);
-    connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeExpired);
 
     // Disable everything to prevent anything from being triggered here
     ui->action_Pause->setEnabled(false);
     ui->action_Restart->setEnabled(false);
     ui->action_Stop->setEnabled(false);
+
+    if (QtCommon::emu_thread->isFinished()) {
+        OnEmulationStopped();
+        return false;
+    }
+
+    if (shutdown_time <= 0) {
+        OnEmulationStopTimeExpired();
+    } else {
+        shutdown_timer.setSingleShot(true);
+        connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeExpired,
+                Qt::UniqueConnection);
+        shutdown_timer.start(shutdown_time);
+    }
 
     return true;
 }
@@ -2304,10 +2326,25 @@ void MainWindow::OnEmulationStopTimeExpired() {
 }
 
 void MainWindow::OnEmulationStopped() {
+    if (shutting_down_sync || (!emulation_running && !QtCommon::emu_thread)) {
+        return;
+    }
+    stopping_async = false;
     shutdown_timer.stop();
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
+    if (perf_overlay) {
+        perf_overlay->hide();
+        perf_overlay->deleteLater();
+        perf_overlay = nullptr;
+    }
     if (QtCommon::emu_thread) {
         QtCommon::emu_thread->disconnect();
-        QtCommon::emu_thread->wait();
+        shutting_down_sync = true;
+        while (QtCommon::emu_thread && !QtCommon::emu_thread->wait(10)) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
+        }
+        shutting_down_sync = false;
         QtCommon::emu_thread.reset();
     }
     SnapGo::SetGameRunning(false);
@@ -2381,19 +2418,37 @@ void MainWindow::OnEmulationStopped() {
 
     Settings::NpuSession::Drained();
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-    QtCommon::system->HIDCore().ReloadInputDevices();
+    if (!closing_main_window) {
+        QtCommon::system->HIDCore().ReloadInputDevices();
+    }
     UpdateStatusButtons();
 }
 
 void MainWindow::ShutdownGame() {
-    if (!emulation_running) {
+    if ((!emulation_running && !QtCommon::emu_thread) || shutting_down_sync) {
         return;
     }
 
-    // TODO(crueter): make this common as well (frontend_common?)
-    play_time_manager->Stop();
-    OnShutdownBegin();
-    OnEmulationStopTimeExpired();
+    shutting_down_sync = true;
+    status_bar_update_timer.stop();
+    disconnect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
+    if (!stopping_async) {
+        // TODO(crueter): make this common as well (frontend_common?)
+        play_time_manager->Stop();
+        OnShutdownBegin();
+    }
+    shutdown_timer.stop();
+    if (QtCommon::emu_thread) {
+        disconnect(QtCommon::emu_thread.get(), &QThread::finished, this,
+                   &MainWindow::OnEmulationStopped);
+        QtCommon::emu_thread->ForceStop();
+        // Pump non-input Win32/Qt messages while waiting on EmuControlThread so the render_window
+        // HWND never deadlocks DXGI / Vulkan WSI / Streamline presentation teardown on close.
+        while (QtCommon::emu_thread && !QtCommon::emu_thread->wait(10)) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
+        }
+    }
+    shutting_down_sync = false;
     OnEmulationStopped();
 }
 
@@ -3192,7 +3247,8 @@ void MainWindow::OnStartGame() {
 }
 
 void MainWindow::OnRestartGame() {
-    if (!QtCommon::system->IsPoweredOn()) {
+    if (!emulation_running || stopping_async || shutting_down_sync ||
+        !QtCommon::system->IsPoweredOn()) {
         return;
     }
 
@@ -3214,7 +3270,7 @@ void MainWindow::OnPauseGame() {
 }
 
 void MainWindow::OnPauseContinueGame() {
-    if (emulation_running) {
+    if (emulation_running && !stopping_async && !shutting_down_sync && QtCommon::emu_thread) {
         auto_paused = false;
         if (QtCommon::emu_thread->IsRunning()) {
             OnPauseGame();
@@ -3225,6 +3281,9 @@ void MainWindow::OnPauseContinueGame() {
 }
 
 void MainWindow::OnStopGame() {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
+        return;
+    }
     if (ConfirmShutdownGame()) {
         play_time_manager->Stop();
         // Update game list to show new play time
@@ -3281,6 +3340,13 @@ void MainWindow::OnExecuteProgram(std::size_t program_index) {
 }
 
 void MainWindow::OnExit() {
+    if (!emulation_running || shutting_down_sync) {
+        return;
+    }
+    if (stopping_async) {
+        OnEmulationStopTimeExpired();
+        return;
+    }
     ShutdownGame();
 }
 
@@ -3370,7 +3436,7 @@ void MainWindow::OnOpenFAQ() {
 }
 
 void MainWindow::ToggleFullscreen() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (ui->action_Fullscreen->isChecked()) {
@@ -3709,7 +3775,7 @@ void MainWindow::OnConfigureTas() {
 }
 
 void MainWindow::OnTasStartStop() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
 
@@ -3723,7 +3789,7 @@ void MainWindow::OnTasStartStop() {
 }
 
 void MainWindow::OnTasRecord() {
-    if (!emulation_running) {
+    if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
     if (is_tas_recording_dialog_active) {
@@ -4294,7 +4360,8 @@ void MainWindow::OnTasStateChanged() {
 }
 
 void MainWindow::UpdateStatusBar() {
-    if (QtCommon::emu_thread == nullptr || !QtCommon::system->IsPoweredOn()) {
+    if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync ||
+        QtCommon::system->IsShuttingDown() || !QtCommon::system->IsPoweredOn()) {
         status_bar_update_timer.stop();
         return;
     }
@@ -4452,7 +4519,7 @@ void MainWindow::UpdateUISettings() {
 }
 
 void MainWindow::UpdateInputDrivers() {
-    if (!input_subsystem)
+    if (!input_subsystem || shutting_down_sync || closing_main_window)
         return;
     input_subsystem->PumpEvents();
 }
@@ -4668,10 +4735,23 @@ bool MainWindow::ConfirmClose() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (closing_main_window) {
+        event->ignore();
+        return;
+    }
+    if (shutting_down_sync) {
+        event->ignore();
+        QTimer::singleShot(0, this, &QWidget::close);
+        return;
+    }
     if (!ConfirmClose()) {
         event->ignore();
         return;
     }
+
+    closing_main_window = true;
+    update_input_timer.stop();
+    status_bar_update_timer.stop();
 
     UpdateUISettings();
     game_list->SaveInterfaceLayout();

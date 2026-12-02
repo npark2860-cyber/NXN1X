@@ -2029,6 +2029,7 @@ static struct pending_scale_write {
     VkRect2D rect;
 } pending_scale[9];
 static unsigned pending_scale_count;
+static pthread_mutex_t g_pending_scale_mu = PTHREAD_MUTEX_INITIALIZER;
 static int collect_scale, lazy_scale, pending_guest_barrier;
 static int carry_one_draw;
 static int draw_uses_only_uniforms(int prim);
@@ -2105,13 +2106,37 @@ static void scale_writeback_native(vkimg_t *im) {
     vk_rescale_blit(cb, im, 0, im->aspect, (VkRect2D){{0, 0}, {im->w, im->h}});
     after_scale_transfer(cb);
 }
+void vk_scale_drop_img(vkimg_t *im) {
+    if (!im) return;
+    im->scaled_valid = 0;
+    im->native_stale = 0;
+    if (!__atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_pending_scale_mu);
+    unsigned count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+    for (unsigned i = count; i-- > 0;) {
+        if (pending_scale[i].im == im) {
+            pending_scale[i] = pending_scale[--count];
+        }
+    }
+    __atomic_store_n(&pending_scale_count, count, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pending_scale_mu);
+}
 static void materialize_scale(vkimg_t *overwritten) {
-    if (!pending_scale_count) return;
+    if (!__atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE)) return;
+    struct pending_scale_write local[9];
+    unsigned count = 0;
+    pthread_mutex_lock(&g_pending_scale_mu);
+    count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+    if (count > 9) count = 9;
+    if (count) memcpy(local, pending_scale, count * sizeof *local);
+    __atomic_store_n(&pending_scale_count, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pending_scale_mu);
+    if (!count) return;
     VkCommandBuffer cb = vk_cmd();
     int copied = 0;
-    for (unsigned i = 0; i < pending_scale_count; ++i) {
-        struct pending_scale_write *p = &pending_scale[i];
-        if (p->im == overwritten) { ++scale_elided; continue; }
+    for (unsigned i = 0; i < count; ++i) {
+        struct pending_scale_write *p = &local[i];
+        if (p->im == overwritten || !p->im || !p->im->scaled || !p->im->img || !p->im->scaled->img) { ++scale_elided; continue; }
         if (!copied) before_scale_transfer(cb);
         copied = 1;
         wb_blit(p->im, p->aspects, p->rect);
@@ -2120,14 +2145,22 @@ static void materialize_scale(vkimg_t *overwritten) {
     if (pending_guest_barrier) vk_img_barrier_all(cb);
     else if (copied) after_scale_transfer(cb);
     pending_guest_barrier = 0;
-    pending_scale_count = 0;
 }
 static void choose_pass_scale(void) {
     pass_scale = 1;
     memset(scale_writes, 0, sizeof scale_writes);
 #ifdef DM_NXN1X
-    if (!vk_eden_mode() || !nvn_eden_resolution_x2()) return;
+    if (!vk_eden_mode() || !vk_scale2x_on()) return;
     int ready = 0;
+    // An array target is taken at 2X only beside a one-layer target the pass also scales: a pass of arrays alone (shadow cascades) stays at 1X, as before
+    int arrays = 0, singles = 0;
+    for (int i = 0; i < 9; ++i) {
+        vkimg_t *im = P_att[i].im;
+        if (!im || !vk_rescale_eligible(im)) continue;
+        if (im->layers > 1) arrays++;
+        else singles++;
+    }
+    if (arrays && !singles) return;
     for (int i = 0; i < 9; ++i) {
         vkimg_t *im = P_att[i].im;
         if (!im) continue;
@@ -2164,7 +2197,26 @@ static void choose_pass_scale(void) {
         const view_t *view = i == 8 ? (S.rt_has_dview ? &S.rt_dview : NULL)
                                     : (S.rt_has_cview[i] ? &S.rt_cview[i] : NULL);
         views[i] = vk_rescaled_view(P_att[i].im, tex, view, 0xff, 0, 1);
-        if (!views[i]) return;
+        if (!views[i]) {
+            if (P_att[i].im->layers > 1) VKRED_ONCE(204, "2X array: no 4K view for a %ux%u target of %u layers (slot %d): the pass stays at 1X", P_att[i].im->w, P_att[i].im->h, P_att[i].im->layers, i);
+            return;
+        }
+    }
+    for (int i = 0; i < 9; ++i) {
+        if (P_att[i].im && !P_att[i].im->scaled) return;
+    }
+    if (arrays) {
+        static struct { uint32_t w, h, layers, fmt; } seen[16];
+        static unsigned nseen;
+        for (int i = 0; i < 9; ++i) {
+            const vkimg_t *im = P_att[i].im;
+            if (!im || im->layers <= 1) continue;
+            unsigned j = 0;
+            while (j < nseen && !(seen[j].w == im->w && seen[j].h == im->h && seen[j].layers == im->layers && seen[j].fmt == (uint32_t)im->fmt)) j++;
+            if (j < nseen || nseen == 16) continue;
+            seen[nseen++] = (typeof(seen[0])){im->w, im->h, im->layers, (uint32_t)im->fmt};
+            VKLOG("2X array: %ux%u target of %u layers, format %u (slot %d), scaled with its pass (NXN1X_SCALE2X_ARRAY=0 off)", im->w, im->h, im->layers, (unsigned)im->fmt, i);
+        }
     }
     VkCommandBuffer cb = vk_cmd();
     int copied = 0;
@@ -2303,7 +2355,7 @@ static void persist_sync_key(uint64_t key) {   // the learned bindings of one sh
     }
 }
 static int persist_sync_active(void) {
-    return !g_wk && nvnh_opt(NVNH_OPT_SCALE2X_PERSIST) && persist_sync_on() && nvn_eden_resolution_x2();
+    return !g_wk && nvnh_opt(NVNH_OPT_SCALE2X_PERSIST) && persist_sync_on() && vk_scale2x_on();
 }
 // 2X persist, direct 4K views (gfx_vk_eden.inc can_scale): two kinds of binding that read the 1X copy get the 4K view instead, as Eden gives them
 // (pipeline_helper.h PushImageDescriptors: depth textures and storage images are rescaled too). A depth-compare texture with one element (XC3
@@ -2426,6 +2478,10 @@ static void finish_pass_scale(void) {
     if (nvnh_opt(NVNH_OPT_SCALE2X_PERSIST)) {
         for (int i = 0; i < 9; ++i) {
             if (!P_att[i].im) continue;
+            if (!P_att[i].im->scaled) {
+                P_att[i].im->scaled_valid = 0;
+                continue;
+            }
             P_att[i].im->scaled_valid = 1;
             // the 1X copy is brought up to it when a 1X pass uses the image (begin_pass). A target the pass only cleared is behind too (its draws
             // wrote nothing, so scale_writes misses it: Astra 11-29)
@@ -2440,26 +2496,34 @@ static void finish_pass_scale(void) {
     VkCommandBuffer cb = vk_cmd();
     // The one-draw pass loaded the same scaled attachments and had no image
     // descriptors. Its forthcoming writeback can cover an older pending one.
-    if (carry_one_draw && pending_scale_count) {
-        for (unsigned n = pending_scale_count; n-- > 0;) {
+    if (carry_one_draw && __atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_pending_scale_mu);
+        unsigned count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+        for (unsigned n = count; n-- > 0;) {
             const struct pending_scale_write *p = &pending_scale[n];
             for (int i = 0; i < 9; ++i) {
                 if (P_att[i].im != p->im || (p->aspects & ~scale_writes[i])) continue;
                 if (scale_dirty.left <= p->rect.offset.x && scale_dirty.top <= p->rect.offset.y &&
                     scale_dirty.right >= p->rect.offset.x + (int)p->rect.extent.width &&
                     scale_dirty.bottom >= p->rect.offset.y + (int)p->rect.extent.height) {
-                    pending_scale[n] = pending_scale[--pending_scale_count];
+                    pending_scale[n] = pending_scale[--count];
                     ++scale_elided;
                 }
                 break;
             }
         }
+        __atomic_store_n(&pending_scale_count, count, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_pending_scale_mu);
         materialize_scale(NULL);
     }
     int transferring = 0;
     for (int i = 0; i < 9; ++i) {
         vkimg_t *im = P_att[i].im;
         if (!im) continue;
+        if (!im->scaled) {
+            im->scaled_valid = 0;
+            continue;
+        }
         const VkRect2D area = {{P_ri.renderArea.offset.x / 2, P_ri.renderArea.offset.y / 2},
                                {P_ri.renderArea.extent.width / 2, P_ri.renderArea.extent.height / 2}};
         VkImageAspectFlags changed = scale_writes[i];
@@ -2473,7 +2537,7 @@ static void finish_pass_scale(void) {
             continue;
         }
         int defer = collect_scale && !clears && !im->external_use && !im->novl &&
-                    !im->packaged && pending_scale_count < 9;
+                    !im->packaged && __atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE) < 9;
         if (!defer && !transferring) {
             if (scale_time_mode == 2) vk_pass_ts(0, 0, 0, VK_TS_SCALE_WRITEBACK, 0);
             before_scale_transfer(cb);
@@ -2500,14 +2564,32 @@ static void finish_pass_scale(void) {
                 update.extent = (VkExtent2D){scale_dirty.right - scale_dirty.left, scale_dirty.bottom - scale_dirty.top};
             }
             if (defer) {
-                pending_scale[pending_scale_count++] = (struct pending_scale_write){im, changed, update};
-                ++scale_deferred;
+                int pushed = 0;
+                pthread_mutex_lock(&g_pending_scale_mu);
+                unsigned count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+                if (count < 9) {
+                    pending_scale[count++] = (struct pending_scale_write){im, changed, update};
+                    __atomic_store_n(&pending_scale_count, count, __ATOMIC_RELEASE);
+                    pushed = 1;
+                }
+                pthread_mutex_unlock(&g_pending_scale_mu);
+                if (pushed) {
+                    ++scale_deferred;
+                } else {
+                    if (!transferring) {
+                        if (scale_time_mode == 2) vk_pass_ts(0, 0, 0, VK_TS_SCALE_WRITEBACK, 0);
+                        before_scale_transfer(cb);
+                        transferring = 1;
+                    }
+                    wb_blit(im, changed, update);
+                    vk_rescale_blit(cb, im, 0, changed, update);
+                }
             } else {
                 wb_blit(im, changed, update);
                 vk_rescale_blit(cb, im, 0, changed, update);
             }
         }
-        im->scaled_valid = 1;
+        im->scaled_valid = im->scaled != NULL;
     }
     if (transferring) {
         after_scale_transfer(cb);
@@ -2703,13 +2785,13 @@ static int pass_commit(void) {
         fbkey fk; memset(&fk, 0, sizeof fk); VkImageView views[9]; VkClearValue cv[9]; uint32_t na = 0;
         for (uint32_t i = 0; i < k.ncol; i++) if (P_ca[i].imageView) {
             k.cfmt[i] = P_att[i].fmt; k.cload[i] = P_ca[i].loadOp; cv[na] = P_ca[i].clearValue; views[na] = P_ca[i].imageView;
-            fk.a[na].usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; fk.a[na].flags = (pass_scale == 2 ? P_att[i].im->scaled : P_att[i].im)->cflags; fk.a[na].w = P_att[i].image_w * pass_scale; fk.a[na].h = P_att[i].image_h * pass_scale; fk.a[na].layers = P_att[i].layers;
+            fk.a[na].usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; fk.a[na].flags = (pass_scale == 2 && P_att[i].im->scaled ? P_att[i].im->scaled : P_att[i].im)->cflags; fk.a[na].w = P_att[i].image_w * pass_scale; fk.a[na].h = P_att[i].image_h * pass_scale; fk.a[na].layers = P_att[i].layers;
             fk.a[na].fmt = P_att[i].fmt; na++; }
         if (P_ri.pDepthAttachment || P_ri.pStencilAttachment) {
             k.dfmt = P_att[8].fmt; k.dload = P_da.loadOp; k.sload = P_sa.imageView ? P_sa.loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE; k.dstore = P_da.storeOp;
             cv[na] = P_da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? P_da.clearValue : P_sa.clearValue; if (P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) cv[na].depthStencil.stencil = P_sa.clearValue.depthStencil.stencil;
             views[na] = P_da.imageView;
-            fk.a[na].usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; fk.a[na].flags = (pass_scale == 2 ? P_att[8].im->scaled : P_att[8].im)->cflags; fk.a[na].w = P_att[8].w * pass_scale; fk.a[na].h = P_att[8].h * pass_scale; fk.a[na].layers = P_att[8].layers; fk.a[na].fmt = P_att[8].fmt; na++; }
+            fk.a[na].usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; fk.a[na].flags = (pass_scale == 2 && P_att[8].im->scaled ? P_att[8].im->scaled : P_att[8].im)->cflags; fk.a[na].w = P_att[8].w * pass_scale; fk.a[na].h = P_att[8].h * pass_scale; fk.a[na].layers = P_att[8].layers; fk.a[na].fmt = P_att[8].fmt; na++; }
         VkRenderPass rp = rp_get(&k);
         fk.rp = rp_compat(k.ncol, k.cfmt, k.dfmt, k.samples); fk.w = S.pass_w * pass_scale; fk.h = S.pass_h * pass_scale;   /* r89: the target's size (the render area may be cut, pass_area) */ fk.layers = P_ri.layerCount; fk.n = na;
         VkFramebuffer fb = rp && fk.rp ? fb_get(&fk) : VK_NULL_HANDLE;
@@ -3623,15 +3705,54 @@ static void pass_resolve_targets_on(const rec_state_t *st, VkCommandBuffer cb, p
     for (int i = 0; i < st->rt_n; i++) {
         col[i] = (pass_tgt){0};
         if (!st->rt_has_col[i]) continue;
+        const vkfmt_t *cf = vk_fmt(st->rt_col[i].d.format);
+        if (!cf || cf->depth || cf->stencil) {
+            static uint64_t n_drop_desc;
+            const uint64_t c = __atomic_add_fetch(&n_drop_desc, 1, __ATOMIC_RELAXED);
+            if (c <= 8 || !(c & (c - 1))) {
+                VKLOG("rtrule: colour slot %d descriptor %ux%u nvn format %#x is not a colour target: left unattached (%llu so far)",
+                      i, st->rt_col[i].d.width, st->rt_col[i].d.height, (unsigned)st->rt_col[i].d.format, (unsigned long long)c);
+            }
+            continue;
+        }
         vkimg_t *im; VkImageView v = vk_tex_view(&st->rt_col[i], st->rt_has_cview[i] ? &st->rt_cview[i] : NULL, 0xff, 0, 1, &im);
-        if (!v) continue;
+        if (!v || !im) continue;
+        if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+            static uint64_t n_drop;
+            const uint64_t c = __atomic_add_fetch(&n_drop, 1, __ATOMIC_RELAXED);
+            if (c <= 8 || !(c & (c - 1))) {
+                VKLOG("rtrule: colour slot %d holds non-colour image %ux%u nvn format %#x (vk %d aspect %#x): left unattached (%llu so far)",
+                      i, im->w, im->h, im->nvn_format, (int)im->fmt, (unsigned)im->aspect, (unsigned long long)c);
+            }
+            continue;
+        }
         tgt_prepare(cb, im);
         col[i] = (pass_tgt){v, im, vk_view_fmt, vk_view_layers};
     }
     *dep = (pass_tgt){0};
     if (st->rt_has_dep) {
+        const vkfmt_t *df = vk_fmt(st->rt_dep.d.format);
+        if (!df || (!df->depth && !df->stencil)) {
+            static uint64_t n_ddrop_desc;
+            const uint64_t c = __atomic_add_fetch(&n_ddrop_desc, 1, __ATOMIC_RELAXED);
+            if (c <= 8 || !(c & (c - 1))) {
+                VKLOG("rtrule: depth slot descriptor %ux%u nvn format %#x is not a depth/stencil target: left unattached (%llu so far)",
+                      st->rt_dep.d.width, st->rt_dep.d.height, (unsigned)st->rt_dep.d.format, (unsigned long long)c);
+            }
+            return;
+        }
         vkimg_t *im; VkImageView v = vk_tex_view(&st->rt_dep, st->rt_has_dview ? &st->rt_dview : NULL, 0xff, 0, 1, &im);
-        if (v) { tgt_prepare(cb, im); *dep = (pass_tgt){v, im, vk_view_fmt, vk_view_layers}; }
+        if (v && im && (im->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
+            tgt_prepare(cb, im);
+            *dep = (pass_tgt){v, im, vk_view_fmt, vk_view_layers};
+        } else if (v && im) {
+            static uint64_t n_ddrop;
+            const uint64_t c = __atomic_add_fetch(&n_ddrop, 1, __ATOMIC_RELAXED);
+            if (c <= 8 || !(c & (c - 1))) {
+                VKLOG("rtrule: depth slot holds non-depth image %ux%u nvn format %#x (vk %d aspect %#x): left unattached (%llu so far)",
+                      im->w, im->h, im->nvn_format, (int)im->fmt, (unsigned)im->aspect, (unsigned long long)c);
+            }
+        }
     }
 }
 static void pass_resolve_targets(VkCommandBuffer cb, pass_tgt col[8], pass_tgt *dep) { struct rec_ctx *const g_rec = rec_cur(); pass_resolve_targets_on(&S, cb, col, dep); }
@@ -3737,7 +3858,7 @@ static int begin_pass_0(void) {
         // Imageless attachment metadata uses the image mip extent. Rendering
         // through a raw BC4 view addresses one output pixel per encoded block.
         P_att[i].image_w = iw; P_att[i].image_h = ih;
-        if (im->fmt == VK_FORMAT_BC4_UNORM_BLOCK && vk_view_fmt == VK_FORMAT_R16G16B16A16_UINT) {
+        if (vk_raw_block_view(im->fmt, vk_view_fmt)) {
             iw = (iw + 3) / 4;
             ih = (ih + 3) / 4;
         }
@@ -3767,7 +3888,27 @@ static int begin_pass_0(void) {
         if (bare) { double x1 = S.vp[0][2] ? fmax(S.vp[0][0], S.vp[0][0] + S.vp[0][2]) : S.sc_set ? (double)S.sc.x + S.sc.w : 1, y1 = S.vp[0][3] ? fmax(S.vp[0][1], S.vp[0][1] + S.vp[0][3]) : S.sc_set ? (double)S.sc.y + S.sc.h : 1;
             w = (uint32_t)fmin(fmax(ceil(x1), 1.0), 16384.0); h = (uint32_t)fmin(fmax(ceil(y1), 1.0), 16384.0); samples = 1; have = 1;
             static int n; if (n < 4) { n++; VKLOG("attachment-less pass: the game draws with no render target set, pass opened at the viewport size %ux%u", w, h); } } }
-    if (!have) { VKRED_ONCE(30, "draw with no usable render target: skipped"); return 0; }
+    if (!have) {
+        VKRED_ONCE(30, "draw with no usable render target: skipped");
+        static uint64_t nskip; const uint64_t n = __atomic_add_fetch(&nskip, 1, __ATOMIC_RELAXED);
+        if (n <= 16 || !(n & (n - 1))) {
+            char t[512]; int o = 0;
+            for (int i = 0; i < S.rt_n && i < 8 && o < (int)sizeof t - 100; i++) if (S.rt_has_col[i]) {
+                const int wlen = snprintf(t + o, sizeof t - (size_t)o, " [colour %d: %ux%u nvn format %#x target %u, view format %#x, image %s, view %s]", i, S.rt_col[i].d.width, S.rt_col[i].d.height,
+                                          (unsigned)S.rt_col[i].d.format, (unsigned)S.rt_col[i].d.target, S.rt_has_cview[i] && S.rt_cview[i].set_format ? (unsigned)S.rt_cview[i].format : 0u,
+                                          rcol[i].im ? "made" : "none", rcol[i].v ? "made" : "none");
+                if (wlen > 0) o += wlen < (int)sizeof t - 1 - o ? wlen : (int)sizeof t - 1 - o;
+            }
+            if (S.rt_has_dep && o < (int)sizeof t - 100) {
+                const int wlen = snprintf(t + o, sizeof t - (size_t)o, " [depth: %ux%u nvn format %#x target %u, image %s, view %s]", S.rt_dep.d.width, S.rt_dep.d.height,
+                                          (unsigned)S.rt_dep.d.format, (unsigned)S.rt_dep.d.target, rdep.im ? "made" : "none", rdep.v ? "made" : "none");
+                if (wlen > 0) o += wlen < (int)sizeof t - 1 - o ? wlen : (int)sizeof t - 1 - o;
+            }
+            VKLOG("rtskip: draw with no usable render target skipped (%llu so far, present %llu; vs %016llx fs %016llx):%s", (unsigned long long)n, (unsigned long long)g_tex_frame,
+                  (unsigned long long)(S.sh[0] ? S.sh[0]->key : 0), (unsigned long long)(S.sh[1] ? S.sh[1]->key : 0), o ? t : " no target set");
+        }
+        return 0;
+    }
     if (!g_seg_cuts && (psplit || (g_x_cbdraws > 0 && g_cb_draws >= g_x_cbdraws))) {   // (S1d (parallel recording): not while the dry pass places the cuts)
         part_cut(psplit); cb = vk_cmd();
     }
@@ -4427,6 +4568,9 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
             const uint64_t nf = mtl_last_fence() + 1;
             if (__atomic_load_n(&g_tvc[ck].im->last_use, __ATOMIC_RELAXED) != nf)
                 __atomic_store_n(&g_tvc[ck].im->last_use, nf, __ATOMIC_RELAXED);
+            vkimg_t *sc = scaled && *scaled ? __atomic_load_n(&g_tvc[ck].im->scaled, __ATOMIC_ACQUIRE) : NULL;
+            if (sc && __atomic_load_n(&sc->last_use, __ATOMIC_RELAXED) != nf)
+                __atomic_store_n(&sc->last_use, nf, __ATOMIC_RELAXED);
         }
         vk_texdump_note(g_tvc[ck].im); s64_fb_note(g_tvc[ck].im); return g_tvc[ck].num;
     }
@@ -4991,7 +5135,7 @@ static int prepare_draw_body(int prim, int indexed, const p_draw *arrays, const 
     persist_sync_reads();   // 2X persist: the 1X copies a draw samples without the 4K view, written back first
 #endif
     if (!begin_pass()) { g_vkst.skip_rt++; return 0; }
-    if (carry_one_draw && pending_scale_count && !draw_uses_only_uniforms(prim)) materialize_scale(NULL);
+    if (carry_one_draw && __atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE) && !draw_uses_only_uniforms(prim)) materialize_scale(NULL);
     if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
     if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;
     g_pkm7_tr = 0;
@@ -7178,6 +7322,10 @@ static void copy_t2t(const p_copy_t2t *c) {
         if (!source) { VKRED_ONCE(75, "could not stage an overlapping image copy"); return; }
         ss.mipLevel = ss.baseArrayLayer = 0;
     }
+    materialize_scale(NULL);
+    const int d_was_scaled = d->scaled_valid && d->scaled != NULL;
+    const int full_dst = !k.dr.xoffset && !k.dr.yoffset && k.dr.width == (int)d->w &&
+                         k.dr.height == (int)d->h && d->layers <= 1;
     wb_use(s, WB_COPY); wb_use(d, WB_OTHER);
     vk_tex_content_changed(d); d->gpu_w = 1;
     if (c->flags & DM_COPY_RESOLVE) {
@@ -7188,9 +7336,9 @@ static void copy_t2t(const p_copy_t2t *c) {
                          {(uint32_t)c->sr.width, (uint32_t)(c->sr.height ? c->sr.height : 1), s->layers > 1 ? 1 : (uint32_t)(c->sr.depth ? c->sr.depth : 1)}};
         vkCmdCopyImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         // Games can copy their final color target to a separate display texture.
-        if (s->scaled_valid && s != d && d->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
-            !r.dstOffset.x && !r.dstOffset.y && r.extent.width == d->w && r.extent.height == d->h &&
-            vk_rescale_eligible(d) && vk_rescaled_view(d, c->dst, NULL, 0xff, 0, 1)) {
+        if (s != d && s->scaled_valid && s->scaled && full_dst && d->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+            vk_rescale_eligible(d) && vk_rescaled_view(d, c->dst, NULL, 0xff, 0, VK_VIEW_ATTACHMENT) &&
+            d->scaled && s->scaled && d->scaled->img && s->scaled->img) {
             vk_tex_prepare(cb, d->scaled);
             r.srcOffset.x *= 2; r.srcOffset.y *= 2;
             r.extent.width *= 2; r.extent.height *= 2;
@@ -7204,7 +7352,9 @@ static void copy_t2t(const p_copy_t2t *c) {
         if (mirror & NVN_COPY_FLAGS_MIRROR_X_BIT) { const int32_t t = r.srcOffsets[0].x; r.srcOffsets[0].x = r.srcOffsets[1].x; r.srcOffsets[1].x = t; }   // copymirror
         if (mirror & NVN_COPY_FLAGS_MIRROR_Y_BIT) { const int32_t t = r.srcOffsets[0].y; r.srcOffsets[0].y = r.srcOffsets[1].y; r.srcOffsets[1].y = t; }
         vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, (c->flags & 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-        if (s->scaled_valid && s->scaled && vk_rescale_eligible(d) && vk_rescaled_view(d, c->dst, NULL, 0xff, 0, 1)) {
+        if (s != d && s->scaled_valid && s->scaled && (full_dst || d_was_scaled) &&
+            vk_rescale_eligible(d) && vk_rescaled_view(d, c->dst, NULL, 0xff, 0, VK_VIEW_ATTACHMENT) &&
+            d->scaled && s->scaled && d->scaled->img && s->scaled->img) {
             vk_tex_prepare(cb, d->scaled);
             VkImageBlit r2 = r;
             r2.srcOffsets[0].x *= 2; r2.srcOffsets[0].y *= 2;
@@ -7226,12 +7376,14 @@ static void end_pass_for_scale(void) {
 static void clear_tex(const p_clear_tex *c) {
     end_pass_for_scale();
     vkimg_t *im = NULL;
-    if (pending_scale_count && c->tex && !c->r.xoffset && !c->r.yoffset && !c->r.zoffset &&
+    if (__atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE) && c->tex && !c->r.xoffset && !c->r.yoffset && !c->r.zoffset &&
         c->r.depth == 1 && (!c->has_view || ((!c->view.set_levels || !c->view.base_level) &&
         (!c->view.set_layers || !c->view.min_layer)))) {
         vkimg_t *resident = vk_tex_peek(c->tex);
-        for (unsigned i = 0; i < pending_scale_count; ++i) {
-            if (resident == pending_scale[i].im && c->r.width == (int)resident->w &&
+        pthread_mutex_lock(&g_pending_scale_mu);
+        const unsigned count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+        for (unsigned i = 0; i < count; ++i) {
+            if (resident && resident == pending_scale[i].im && c->r.width == (int)resident->w &&
                 c->r.height == (int)resident->h && c->mask == 0xf &&
                 resident->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                 !(c->tex->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
@@ -7241,6 +7393,7 @@ static void clear_tex(const p_clear_tex *c) {
                 break;
             }
         }
+        pthread_mutex_unlock(&g_pending_scale_mu);
     }
     materialize_scale(im);
     if (!im) im = vk_tex(c->tex);
@@ -7787,8 +7940,16 @@ static int private_scale_draw(uint32_t op, const uint8_t *next) {
     if (end.op != OP_BARRIER) return 0;
     // No target changes are allowed in the carry window. Exclude images that
     // might be re-uploaded from guest memory or observed outside this queue.
-    for (unsigned n = 0; n < pending_scale_count; ++n) {
-        vkimg_t *im = pending_scale[n].im;
+    vkimg_t *local_ims[9];
+    unsigned count = 0;
+    pthread_mutex_lock(&g_pending_scale_mu);
+    count = __atomic_load_n(&pending_scale_count, __ATOMIC_RELAXED);
+    if (count > 9) count = 9;
+    for (unsigned n = 0; n < count; ++n) local_ims[n] = pending_scale[n].im;
+    pthread_mutex_unlock(&g_pending_scale_mu);
+    for (unsigned n = 0; n < count; ++n) {
+        vkimg_t *im = local_ims[n];
+        if (!im || !im->scaled) return 0;
         int private_target = 0;
         for (int i = 0; i < 9; ++i) {
             if (P_att[i].im != im) continue;
@@ -7938,7 +8099,7 @@ static void exec_ops(const uint8_t *p) {
         const uint8_t *a = p + 8;
         if (full_barrier_current && !(FB_KEEP >> h.op & 1)) full_barrier_current = 0;   // (S1b: FB_KEEP, was a switch here)
         g_xo_next = p + h.size; g_xo_op = h.op; if (!(((S45_KSAFE | (sw2_perf_on() ? S45_B(OP_BIND_PROGRAM) : 0ull)) >> h.op) & 1)) g_s45_kgen++;   /* s45 */   // r89 pass_area
-        if (pending_scale_count) {
+        if (__atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE)) {
             switch (h.op) {
             case OP_CLEAR_TEX: case OP_SCISSOR: case OP_SCISSORS: case OP_DEPTH_RANGE: case OP_DEPTH_RANGES: case OP_VIEWPORTS:
             case OP_COPY_STRIDE: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
@@ -8078,7 +8239,7 @@ static void exec_ops(const uint8_t *p) {
                 }
             }
             end_pass_for_scale();
-            if (pending_scale_count) pending_guest_barrier = 1;
+            if (__atomic_load_n(&pending_scale_count, __ATOMIC_ACQUIRE)) pending_guest_barrier = 1;
             else if (cbar_on() && (vk_bar_mode() & 2) && S.pass_open == 0 && g_disp_seq == g_bar_seq && g_disp_cb == vk_cmd() && vk_cbar_next_dispatch(g_xo_next)) {
                 uint64_t n = ++g_cbar_skip;   // cbar1: between two dispatches: r89's barriers order it (above)
                 if (n <= 2 || !(n & (n - 1))) VKLOG("cbar1: guest barrier %#x between two dispatches left to their compute barriers (%llu so far, %llu kept full)", *(const int32_t *)a, (unsigned long long)n, (unsigned long long)g_cbar_kept);
@@ -8663,7 +8824,7 @@ static int seg_refuse(void) {   // why a list is not cut (Stage 1 "Threads": par
     // NVN2 (dm_sdk_ounce) is NOT refused (11-21): Ocarina of Time, the target, is an NVN2 title (0400... id) and every list was refused. The dry pass and SERIALSEG run on the
     // replay thread in stream order, so the NVN2 paths (s2tile_refresh, residency, image_version_advance, F0 drop accounting) see the same calls; the worker step must make them
     // per segment or keep their draws serial (design doc "NVN2 specifics"). Slot 2 of the refusal counts stays, always 0
-    if (nvn_eden_resolution_x2()) return 3;   // resolution scale (pass_scale, materialize_scale cross passes)
+    if (vk_scale2x_on()) return 3;   // resolution scale (pass_scale, materialize_scale cross passes)
     if (fg_frames_left) return 4;   // frame-gen capture
     if (g_bis_on || g_bis_trace >= 0 || g_oplog_n || g_oplog_seg) return 5;   // diagnostics that follow the replay order (item 33; the rest with the workers)
     return 0;
@@ -9045,7 +9206,7 @@ static int sec_wk_on(void) {
     static long gen = -1; static int on = 1;
     if (gen != dm_env_gen) { gen = dm_env_gen; const char *e = getenv("DM_VK_WK_SEC"); on = !(e && *e == '0'); }
 #endif
-    return on && rp_on() && !nvn_eden_resolution_x2() && !g_x_depth && !g_x_color && !g_x_listpasses && !g_x_traceframe[0] && g_x_tracepass < 0 && !fg_frames_left && !ootd_on();
+    return on && rp_on() && !vk_scale2x_on() && !g_x_depth && !g_x_color && !g_x_listpasses && !g_x_traceframe[0] && g_x_tracepass < 0 && !fg_frames_left && !ootd_on();
 }
 static int sec_run_build(sec_pass_info *out) {
     memset(out, 0, sizeof *out);
@@ -9062,7 +9223,7 @@ static int sec_run_build(sec_pass_info *out) {
         uint32_t lv = S.rt_has_cview[i] && S.rt_cview[i].set_levels ? S.rt_cview[i].base_level : 0;
         uint32_t iw = im->w >> lv ? im->w >> lv : 1, ih = im->h >> lv ? im->h >> lv : 1;
         out->att[i].image_w = iw; out->att[i].image_h = ih;
-        if (im->fmt == VK_FORMAT_BC4_UNORM_BLOCK && fmt == VK_FORMAT_R16G16B16A16_UINT) { iw = (iw + 3) / 4; ih = (ih + 3) / 4; }
+        if (vk_raw_block_view(im->fmt, fmt)) { iw = (iw + 3) / 4; ih = (ih + 3) / 4; }
         if (iw < w) w = iw; if (ih < h) h = ih; samples = im->samples; have = 1;
         static int dup_on = -1; if (dup_on < 0) { const char *e = getenv("DM_VK_DUP_ATT"); dup_on = !e || atoi(e) != 0; }
         int dup = -1; for (int j = 0; dup_on && j < i; j++) if (cviews[j] == v) { dup = j; break; }

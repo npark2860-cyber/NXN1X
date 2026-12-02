@@ -278,7 +278,7 @@ struct Values {
     // NCE games' GPU path (NXN1X docs NVN_HOST_BRIDGE.md 4.6): Nvn sends the game's NVN calls to the NVN host
     // layer (src/nvn_host); Emulation is the Maxwell GPU emulation. Read once at boot (core/nvn/nvn_layer.cpp Wanted);
     // a boot that cannot take the NVN path falls back to Emulation with one log line.
-    SwitchableSetting<NceGpuPath, true> nce_gpu_path{linkage,           NceGpuPath::Emulation,
+    SwitchableSetting<NceGpuPath, true> nce_gpu_path{linkage,           NceGpuPath::Nvn,
                                                      NceGpuPath::Emulation, NceGpuPath::Nvn,
                                                      "nce_gpu_path",    Category::Cpu,
                                                      Specialization::Radio};

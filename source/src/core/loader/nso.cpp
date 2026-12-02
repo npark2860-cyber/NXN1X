@@ -30,6 +30,7 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/loader/fortune_weave_fps_patch.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -250,6 +251,51 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         if (load_into_process) {
             LOG_INFO(Loader, "wonderheap: main+{:#x} {} (NXN1X_WONDER_HEAP_MARGIN)", Site,
                      !site_ok ? "not the expected build or word, left as it is" : (off && off[0] == '0') ? "left as it is (off)" : "model heaps get 64 KB beyond the size table");
+        }
+    }
+
+    // Fire Emblem: Fortune's Weave (04007EF01F8AE000): the engine's gxc object keeps a target frame rate (60 in menus,
+    // 30 in gameplay; 59 logic readers step by 60.0f / target and present requests interval 60 / target). Locate the
+    // unique (global_ptr, field) pair by instruction pattern across builds and redirect 30-stores to 60 so gameplay
+    // steps and presents at 60 FPS on both NVN and emulation paths. NXN1X_FE_60FPS=0 keeps the game's 30 FPS gameplay.
+    if (name == "main" && program_id == FortuneWeaveProgramId) {
+        const char* const fe_env = std::getenv("NXN1X_FE_60FPS");
+        const bool fe_on = !(fe_env && fe_env[0] == '0');
+        const auto& text = nso_header.segments[0];
+        const u64 stub_limit = (std::min)(static_cast<u64>(text.location) + PageAlignSize(text.size),
+                                          static_cast<u64>(nso_header.segments[1].location));
+        std::span<u8> img_span{codeset.memory.data() + module_start, codeset.memory.size() - module_start};
+        const auto fe = ApplyFortuneWeave60FpsPatch(img_span, text.location, text.size, stub_limit,
+                                                    nso_header.segments[2].location, fe_on);
+        if (load_into_process) {
+            switch (fe.status) {
+            case FortuneWeavePatchStatus::PatchedTrampoline:
+                LOG_INFO(Loader,
+                         "Fire Emblem Fortune's Weave: 60 FPS gameplay enabled ([main+{:#x}]+{:#x}, {} readers, {} store(s) redirected via stub main+{:#x}; NXN1X_FE_60FPS=0 for 30)",
+                         fe.global_offset, fe.field_offset, fe.reader_count, fe.patched_sites, fe.stub_offset);
+                break;
+            case FortuneWeavePatchStatus::PatchedInPlace:
+                LOG_INFO(Loader,
+                         "Fire Emblem Fortune's Weave: 60 FPS gameplay enabled in-place ([main+{:#x}]+{:#x}, {} readers, {} store(s); NXN1X_FE_60FPS=0 for 30)",
+                         fe.global_offset, fe.field_offset, fe.reader_count, fe.patched_sites);
+                break;
+            case FortuneWeavePatchStatus::Disabled:
+                LOG_INFO(Loader,
+                         "Fire Emblem Fortune's Weave: 60 FPS patch off via NXN1X_FE_60FPS=0 ([main+{:#x}]+{:#x}, {} readers)",
+                         fe.global_offset, fe.field_offset, fe.reader_count);
+                break;
+            case FortuneWeavePatchStatus::Ambiguous:
+                LOG_WARNING(Loader, "Fire Emblem Fortune's Weave: multiple FPS target candidates matched, left untouched");
+                break;
+            case FortuneWeavePatchStatus::NoStubRoom:
+                LOG_WARNING(Loader,
+                            "Fire Emblem Fortune's Weave: FPS target at [main+{:#x}]+{:#x} found, but no stub room in .text tail",
+                            fe.global_offset, fe.field_offset);
+                break;
+            case FortuneWeavePatchStatus::NotFound:
+                LOG_WARNING(Loader, "Fire Emblem Fortune's Weave: FPS target pattern not found, left untouched");
+                break;
+            }
         }
     }
 

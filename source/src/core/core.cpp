@@ -433,6 +433,7 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        Settings::UpdateRescalingInfo();
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);
@@ -497,9 +498,6 @@ struct System::Impl {
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 
-        // Reset per-game flags
-        Settings::values.use_squashed_iterated_blend = false;
-
         is_powered_on = false;
         Core::Sv1::StopWatchdog();   // combined1120: its threads hold this system
         Core::NvnLayer::OnShutdown();
@@ -512,6 +510,7 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
+        Core::NvnLayer::DrainHostWork();
         kernel.CloseServices();
         kernel.ShutdownCores();
         services.reset();
@@ -537,6 +536,11 @@ struct System::Impl {
 
         // Reset all glue registrations
         arp_manager.ResetAll();
+
+        // Reset per-game flags after GPU, NVN host, and kernel worker threads have joined
+        Settings::values.use_squashed_iterated_blend = false;
+        Settings::SetCurrentProgramID(0);
+        Settings::UpdateRescalingInfo();
 
         // The guest RAM section keeps every page the game touched until it is destroyed (up to
         // 12 GiB), and the next Load reuses it. Switch 2 only: Switch 1 keeps its behaviour.

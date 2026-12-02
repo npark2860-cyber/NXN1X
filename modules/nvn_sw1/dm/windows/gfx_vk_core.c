@@ -6340,6 +6340,13 @@ static void occ2_init(void) {   // slots_init, after g_oq
         e = "s3";
         VKLOG("occ-s3: title default from its policy (occ_s3; DM_VK_OCC2=0 the old path)");
     }
+    // occs3all (NPARK 12-01): every title. The old path (occkey) writes each report from the same report's count one frame before; since 2.1 made that live
+    // (2.0 wrote a fixed 4096), FF Resonance, Octopath Traveler and Triangle Strategy flipped between 0 and non-zero every frame and their picture broke.
+    // s3 counts as the GPU does, in stream order, as nxnative does for every game; without the GPU features s3 needs, occ2_s2_init falls back to the old path
+    if (!(e && *e)) {
+        e = "s3";
+        VKLOG("occ-s3: default for every title (occs3all; DM_VK_OCC2=0 the old path)");
+    }
     if (e && *e) {
         if ((e[0] == 's' || e[0] == 'S') && e[1] >= '1' && e[1] <= '3' && !e[2]) want = e[1] - '0';
         else if (strcmp(e, "0")) want = -1;

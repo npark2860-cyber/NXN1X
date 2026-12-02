@@ -1234,7 +1234,7 @@ void KernelCore::SuspendEmulation(bool suspended) {
     };
 
     while (!TryWait()) {
-        // ...
+        std::this_thread::yield();
     }
 }
 

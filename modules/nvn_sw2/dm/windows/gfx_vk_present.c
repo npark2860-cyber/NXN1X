@@ -1339,6 +1339,35 @@ void mtl_present_wait(uint64_t tk) {   // NVN acquire: the window texture's last
     while (g_pq_done < tk && !s58_free(tk) && pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &dl) == 0) {}   // s58: or its copy is queued
     pthread_mutex_unlock(&g_pq_mu);
 }
+int mtl_present_wait_timeout(uint64_t tk, uint64_t timeout_ns) {
+    if (!tk) return 1;
+    if (!timeout_ns) return mtl_present_done(tk);
+    if (timeout_ns == UINT64_MAX) { mtl_present_wait(tk); return 1; }
+    const uint64_t start = now_ns(), stall_cap = 1000000000ull;
+    const uint64_t eff = timeout_ns < stall_cap ? timeout_ns : stall_cap;
+    pthread_mutex_lock(&g_pq_mu);
+    while (g_pq_done < tk && !s58_free(tk)) {
+        const uint64_t now = now_ns();
+        if (now >= start + eff) {
+            const int stalled = timeout_ns >= stall_cap;
+            pthread_mutex_unlock(&g_pq_mu);
+            return stalled;
+        }
+        const uint64_t left = start + eff - now;
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        const uint64_t ns = (uint64_t)dl.tv_nsec + left;
+        dl.tv_sec += (time_t)(ns / 1000000000ull);
+        dl.tv_nsec = (long)(ns % 1000000000ull);
+        if (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &dl) != 0 && now_ns() >= start + eff) {
+            const int d = (g_pq_done >= tk || s58_free(tk)) ? 1 : (timeout_ns >= stall_cap ? 1 : 0);
+            pthread_mutex_unlock(&g_pq_mu);
+            return d;
+        }
+    }
+    pthread_mutex_unlock(&g_pq_mu);
+    return 1;
+}
 double mtl_presented_time(uint64_t n) { return present_time_get(n); }
 double vk_refresh_ms(void) { return V.has_dtiming && g_pres_recorded && g_refresh_ns ? g_refresh_ns / 1e6 : 0; }   // perf_android.c's late check: the display's refresh, when display times are what it gets
 uint32_t mtl_present_qos(void) { return 0; }
@@ -1482,15 +1511,24 @@ int mtl_link_active(void) {
     return atomic_load(&g_vbl_on) && !mtl_link_stalled();
 }
 int mtl_link_rate(void) { return 60; }
+static uint64_t g_vbl_started_tick;
+int mtl_link_ready(int ticks) {
+    if (!mtl_link_active()) return 1;
+    const uint64_t step = ticks < 1 ? 1 : (uint64_t)ticks;
+    pthread_mutex_lock(&g_vbl_mu);
+    int r = g_vbl_n >= g_vbl_started_tick + step;
+    pthread_mutex_unlock(&g_vbl_mu);
+    return r;
+}
 int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) {   // nvn_mtl.m: go at once when the ticks already passed since the previous frame started (behind), else wait for them
     if (!mtl_link_active()) return 0;
-    static uint64_t started_tick; const uint64_t step = ticks < 1 ? 1 : (uint64_t)ticks;
+    const uint64_t step = ticks < 1 ? 1 : (uint64_t)ticks;
     pthread_mutex_lock(&g_vbl_mu);
-    if (g_vbl_n >= started_tick + step) { started_tick = g_vbl_n; pthread_mutex_unlock(&g_vbl_mu); return 1; }
+    if (g_vbl_n >= g_vbl_started_tick + step) { g_vbl_started_tick = g_vbl_n; pthread_mutex_unlock(&g_vbl_mu); return 1; }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += timeout_ns / 1000000000ull; ts.tv_nsec += timeout_ns % 1000000000ull; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (g_vbl_n < started_tick + step) if (pthread_cond_timedwait(&g_vbl_cv, &g_vbl_mu, &ts) == ETIMEDOUT) { pthread_mutex_unlock(&g_vbl_mu); return 0; }
-    started_tick = g_vbl_n; pthread_mutex_unlock(&g_vbl_mu); return 1;
+    while (g_vbl_n < g_vbl_started_tick + step) if (pthread_cond_timedwait(&g_vbl_cv, &g_vbl_mu, &ts) != 0) { pthread_mutex_unlock(&g_vbl_mu); return 0; }
+    g_vbl_started_tick = g_vbl_n; pthread_mutex_unlock(&g_vbl_mu); return 1;
 }
 int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) { if (!mtl_link_active()) return 0; return mtl_link_wait_ticks(vsyncs < 1 ? 1 : vsyncs, timeout_ns); }
 int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) {   // vi::GetDisplayVsyncEvent (hle_sdk16.c), as nvn_mtl.m at 60 Hz: the next tick after *seen
@@ -1499,7 +1537,7 @@ int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) {   // vi::GetDispl
     if (*seen > g_vbl_n || g_vbl_n > *seen + 4) *seen = g_vbl_n;   // first call, or far behind (a stall): from the current tick on, no burst
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += timeout_ns / 1000000000ull; ts.tv_nsec += timeout_ns % 1000000000ull; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (g_vbl_n < *seen + 1) if (pthread_cond_timedwait(&g_vbl_cv, &g_vbl_mu, &ts) == ETIMEDOUT) { pthread_mutex_unlock(&g_vbl_mu); return 0; }
+    while (g_vbl_n < *seen + 1) if (pthread_cond_timedwait(&g_vbl_cv, &g_vbl_mu, &ts) != 0) { pthread_mutex_unlock(&g_vbl_mu); return 0; }
     *seen += 1; pthread_mutex_unlock(&g_vbl_mu); return 1;
 }
 // s15: this thread's cycles (user and kernel) and the process's page faults, for gfx_vk_core.c's slow-submission line

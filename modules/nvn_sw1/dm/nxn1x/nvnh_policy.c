@@ -90,6 +90,59 @@ static const nvnh_game_profile_t g_game_profiles[] = {
             OPT_END,
         },
     },
+    {
+        .id        = 0x0100BC4010896000ull,
+        .name      = "Catherine: Full Body (KR/Asian)",
+        .channel   = NVNH_CH_SWITCH1,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_TEX_FLUSH_UPLOAD, 1 },   // CRI Sofdec2 USM movies decode on CPU into memory-pool textures
+            { NVNH_OPT_TEX_DIRTY_UPLOAD, 1 },
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x0100BF00112C0000ull,
+        .name      = "Catherine: Full Body",
+        .channel   = NVNH_CH_SWITCH1,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_TEX_FLUSH_UPLOAD, 1 },   // CRI Sofdec2 USM movies decode on CPU into memory-pool textures
+            { NVNH_OPT_TEX_DIRTY_UPLOAD, 1 },
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x010018E00A146000ull,
+        .name      = "Catherine: Full Body (JP)",
+        .channel   = NVNH_CH_SWITCH1,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_TEX_FLUSH_UPLOAD, 1 },   // CRI Sofdec2 USM movies decode on CPU into memory-pool textures
+            { NVNH_OPT_TEX_DIRTY_UPLOAD, 1 },
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x0100606026F12000ull,
+        .name      = "FINAL FANTASY RESONANCE",
+        .channel   = NVNH_CH_SWITCH1,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_OCC_S3, 1 },
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x0100B8A026F14000ull,
+        .name      = "FINAL FANTASY RESONANCE (KR/Asian)",
+        .channel   = NVNH_CH_SWITCH1,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_OCC_S3, 1 },
+            OPT_END,
+        },
+    },
 
     // ======================== Channel 2: Switch 2 (NVN2) ========================
     {
@@ -265,6 +318,7 @@ static const char *const g_opt_names[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_LIGHTING_SAMPLERS] = "oot_lighting_samplers",
     [NVNH_OPT_OOT_EAGER_POOLS] = "oot_eager_pools",
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "oot_join_replay_present",
+    [NVNH_OPT_SCALE2X_OFF]         = "scale2x_off",
 };
 
 static const char *const g_opt_env[NVNH_OPT_COUNT] = {
@@ -304,6 +358,7 @@ static const char *const g_opt_env[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_OCC_UNKNOWN_VISIBLE] = "NXN1X_OOT_OCC_UNKNOWN_VISIBLE",
     [NVNH_OPT_OOT_LIGHTING_SAMPLERS] = "NXN1X_OOT_LIGHTING_SAMPLERS",
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "NXN1X_OOT_JOIN_REPLAY_PRESENT",
+    [NVNH_OPT_SCALE2X_OFF]         = "NXN1X_SCALE2X_OFF",
 };
 
 // ---------------- Channel default builders (strictly separated) ----------------
@@ -347,9 +402,11 @@ static void policy_defaults_common(int v[NVNH_OPT_COUNT]) {
     v[NVNH_OPT_OOT_LIGHTING_SAMPLERS] = 0;
     v[NVNH_OPT_OOT_EAGER_POOLS] = 0;
     v[NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = 0;
+    v[NVNH_OPT_SCALE2X_OFF] = 0;
 }
 static void policy_defaults_sw1(int v[NVNH_OPT_COUNT]) {
     policy_defaults_common(v);
+    v[NVNH_OPT_OCC_S3] = 1;   // occs3all: GPU stream-order occlusion reports by default for all Switch 1 titles
 }
 static void policy_defaults_sw2(int v[NVNH_OPT_COUNT]) {
     policy_defaults_common(v);

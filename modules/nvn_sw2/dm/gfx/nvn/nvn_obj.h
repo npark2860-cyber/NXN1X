@@ -19,7 +19,7 @@ typedef struct {
     uint32_t flags, prio, cmd_sz, comp_sz, ctl_sz, flush, rt_sz, _pad;
 } queue_builder_t;
 FITS(queue_builder_t, NVNqueueBuilder);
-typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; int origin_ll; uint64_t serial; } queue_t;  FITS(queue_t, NVNqueue);
+typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; int origin_ll; uint64_t serial; _Atomic uint64_t wait_acq; } queue_t;  FITS(queue_t, NVNqueue);
 
 typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
 // A virtual pool (flags 0x200) keeps its sparse state in vp (hle_nvn.c struct vpool, NULL for an aliased one); vmode: 0 not mapped yet, 1 aliased onto one physical pool, 2 sparse
@@ -59,7 +59,8 @@ typedef struct { uint32_t magic; samp_par p; } samp_t;                          
 // The per-stage shader keys are not kept in prog_t: the game's real NVNprogram may be smaller than the header's 0xC0 (growing prog_t corrupted the adjacent object in Mario); see prog_keys in hle_nvn.c
 typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; } prog_t;     FITS(prog_t, NVNprogram);   // serial: table key for the replay layer's resolved result
 
-typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;   /* fenced 2: by WindowAcquireTexture */                           FITS(sync_t, NVNsync);
+typedef struct { uint32_t magic; _Atomic uint32_t fenced; _Atomic uint64_t fence; } sync_t;   /* fenced 1: queue, 2: sync acquire, 4: deferred acquire (acq_id) */ FITS(sync_t, NVNsync);
+_Static_assert(sizeof(sync_t) == 16, "sync_t must remain 16 bytes");
 typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);
 typedef struct { uint32_t magic; volatile uint32_t *val; } ev_t;                              FITS(ev_t, NVNevent);
 
@@ -73,6 +74,7 @@ typedef struct {
     int32_t ntex, interval, next, active, crop[4];
     NVNtexture *tex[4];
     uint64_t presents, avail[4], pace, ticket[4], render_fence[4];
+    uint64_t pending_acq;
 } win_t;
 FITS(win_t, NVNwindow);
 

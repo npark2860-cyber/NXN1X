@@ -44,5 +44,9 @@ size_t GateHookCount();
 size_t GateHooksWithoutStart();
 // SlowGateCall (nvn_layer.h): the S function svc - SlowGateSvcBase with the thread's saved arguments, on the core's host thread
 void GateSlowCall(Core::ArmInterface& cpu, u32 svc, Core::System& system);   // s52: system
+// Drains async replay (dm-nvn-replay) and GPU completion (dm-vk-complete) once per NVN boot.
+void GateDrainHostWork();
+// Clears kernel/TLS callbacks registered with the loaded NVN backend DLL before process exit.
+void GateDetachHostHooks();
 
 } // namespace Core::NvnLayer

@@ -68,6 +68,11 @@ public:
     bool HasFailed() const {
         return failure.load(std::memory_order_acquire) != VK_SUCCESS;
     }
+    bool IsShuttingDown() const {
+        return shutting_down.load(std::memory_order_acquire);
+    }
+    void NotifyShutdown();
+    void StopThread();
     // Stop admission and wake waiters; keep owned frames until teardown.
     // No submit, semaphore signal, fence reset, or frame recycling.
     void StopForMemoryPressure() { SetFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY); }
@@ -153,6 +158,7 @@ private:
     std::atomic<u64> original_presents{};
     s64 original_not_before_ns{}; ///< Present thread only.
     std::atomic<bool> reset_remote_pacing{};
+    std::atomic<bool> shutting_down{};
     std::atomic<VkResult> failure{VK_SUCCESS};
     std::jthread present_thread;
     bool blit_supported;

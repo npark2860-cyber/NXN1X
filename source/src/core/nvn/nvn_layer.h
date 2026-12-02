@@ -32,8 +32,13 @@ bool Available();
 // The application's program metadata was read (loader, after Settings::SetNceEnabled): decides this boot's path once.
 // Nvn when nce_gpu_path is Nvn, NCE runs the game, the host layer is linked and has not run in this process before
 // (its state lives for the process); otherwise Emulation, with one log line when Nvn was asked for
-void OnAppLoad();
+void OnAppLoad(u64 title_id = 0);
 void OnShutdown();
+// Drains NVN async replay and Vulkan completion workers once guest threads are suspended,
+// before services, VkDevice, Scheduler::submit_mutex, or guest RAM are torn down.
+void DrainHostWork();
+// Detaches host callbacks and silences backend logging right before final process exit.
+void PrepareProcessExit();
 void SetTitleId(unsigned long long title_id);   // s31: per-title profile defaults
 
 // This boot's path, as OnAppLoad decided it (false before it, and in builds without the layer).
@@ -143,10 +148,12 @@ void OutputDone(u64 ticket);
 // replaces), so HardwareComposer never takes the layer's presents. The nx2:vi2 session sets this when it opens on an NVN boot: each present
 // with an image is then handed to it at once (nx2_gsv.h Nx2ComposeNvnFrame, as nx2:vi2 Composite hands a present to the GPU), and is in flight
 // until OutputDone as before. Presents before it is set are given back at once (not shown)
-void SetNx2Compose(std::function<void(const OutputFrame&)> compose);
+u64 SetNx2Compose(std::function<void(const OutputFrame&)> compose);
+void ClearNx2Compose(u64 owner);
 // NVN2 native images (Switch 2 NVN boots): the nx2:gsv session sets this when it opens; the host's nvnTextureInitializeFromNativeImage asks it for a handle's picture
 // (hle_nvn.c dm_native_image). True and the picture's CPU memory, size, width, height, row pitch and layout (gob_h: log2 of the block height in GOBs, -1 pitch-linear)
 struct NativeImage { u8* mem; u64 size; u32 width, height, pitch; int gob_h; };
-void SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup);
+u64 SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup);
+void ClearNx2NativeImages(u64 owner);
 
 } // namespace Core::NvnLayer

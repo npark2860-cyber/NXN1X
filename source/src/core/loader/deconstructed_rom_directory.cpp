@@ -197,9 +197,13 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         metadata.GetAddressSpaceType() == FileSys::ProgramAddressSpaceType::Is39Bit;
     const bool is_application = metadata.GetPoolPartition() == FileSys::PoolPartition::Application;
     Settings::SetNceEnabled(is_39bit);
+    if (is_application) {
+        Settings::SetCurrentProgramID(metadata.GetTitleID());
+        Settings::UpdateRescalingInfo();
+    }
 #ifdef HAS_NCE
     if (is_application) {
-        Core::NvnLayer::OnAppLoad();
+        Core::NvnLayer::OnAppLoad(metadata.GetTitleID());
         Core::NvnLayer::SetTitleId(metadata.GetTitleID()); // s31: per-title profile defaults
         Core::NvnLayer::SetGuestMemory(process.GetMemory()); // s23: pool imports through the backing (NVN boots only)
         Core::NvnLayer::SetBackingMemory(system.DeviceMemory().buffer); // s28: a range across views as one view of its backing pages

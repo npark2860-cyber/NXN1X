@@ -69,9 +69,46 @@ std::atomic_bool inputs_seen{};
 std::atomic_bool discovery_quit{};
 // fgrecon (gfx_vk_fg_recon.inc): a title whose inputs a host path hands over itself keeps collecting; fgquit would stop it before its first scene
 std::atomic_bool explicit_source{};
+std::atomic<u64> configured_title_id{};
+std::atomic_bool sr_available{};
+std::atomic<int> oot_dlss_env{-1};   // -1 unset, 0 off, 1 on (cached off per-draw hot path)
+std::atomic_bool fg_recon_env{true};
+std::atomic_bool fg_camera_env{true};
 std::atomic_bool keep_on_resize{};   // fgcamera: a scene size change keeps DLSS-G's history (TotK's dynamic resolution; its inputs are sub-rectangles of fixed images)
 std::atomic<int64_t> last_ready_ns{};   // fghold: the last present whose DLSS-G inputs were complete (steady clock ns)
 std::atomic<uint64_t> discovery_presents{};
+
+void RefreshFgEnvFlags() {
+    const char* const oot = std::getenv("DM_VK_OOT_DLSS");
+    oot_dlss_env.store(oot && *oot ? (std::atoi(oot) != 0 ? 1 : 0) : -1, std::memory_order_relaxed);
+    const char* const rec = std::getenv("NXN1X_FG_RECON");
+    fg_recon_env.store(!(rec && rec[0] == '0'), std::memory_order_relaxed);
+    const char* const cam = std::getenv("NXN1X_FG_CAMERA");
+    fg_camera_env.store(!(cam && cam[0] == '0'), std::memory_order_relaxed);
+}
+
+bool OotDlssFgActive() {
+    if (configured_title_id.load(std::memory_order_relaxed) != 0x0400486024DEC000ULL ||
+        !sr_available.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const int env = oot_dlss_env.load(std::memory_order_relaxed);
+    return env >= 0 ? env != 0 : Settings::dlss_upscale.GetValue();
+}
+
+bool HasExplicitFgSource() {
+    const u64 tid = configured_title_id.load(std::memory_order_relaxed);
+    if (tid == 0x0400486024DEC000ULL) {
+        return OotDlssFgActive();
+    }
+    if (tid == 0x010074F013262000ULL) {
+        return fg_recon_env.load(std::memory_order_relaxed);
+    }
+    if (tid == 0x0100F2C0115B6000ULL || tid == 0x01004A4010FEA000ULL) {
+        return fg_camera_env.load(std::memory_order_relaxed);
+    }
+    return explicit_source.load(std::memory_order_relaxed);
+}
 uint64_t FgQuitLimit() {
     static const uint64_t limit = [] {
         const char* const e = std::getenv("NXN1X_FG_DISCOVERY_PRESENTS");
@@ -93,7 +130,10 @@ unsigned monitor_hz{};
 Clock::time_point next_monitor_query{}, retry_auto{};
 double native_baseline{};
 bool supports_dynamic{}, dynamic_active{};
-bool dlssg_failed{};
+bool dlssg_failed{}, prev_fg_setting{};
+uint32_t range_ow{}, range_oh{}, rmin[5][2]{}, rmax[5][2]{};
+bool have_ranges{};
+sl::DLSSMode cur_mode = sl::DLSSMode::eOff;
 unsigned sample_shown{}, sample_gen_presents{}, zero_run{};   // dlssgcheck2: frames DLSS-G presents showed, its presents, presents in a row that showed none   // dlssgcheck: DLSS-G was on and the SDK presented under half the originals (11-21: 1 or 2 presents in 2 s, the picture stood still)
 
 unsigned MonitorHz(Clock::time_point now) {
@@ -275,13 +315,31 @@ void Shutdown() {
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
     if (active.exchange(false)) {
+        ready.store(false, std::memory_order_release);
         cadence = {};
         multiplier = 1;
         if (enabled) fg_options(sl::ViewportHandle{0}, sl::DLSSGOptions{});
         sr_options = nullptr;
+        sr_available.store(false, std::memory_order_relaxed);
+        configured_title_id.store(0, std::memory_order_relaxed);
         sr_history = false;
+        sr_network = 0;
+        range_ow = range_oh = 0;
+        have_ranges = false;
+        cur_mode = sl::DLSSMode::eOff;
+        dlssg_failed = false;
+        prev_fg_setting = false;
+        zero_run = 0;
+        present_stage = "startup";
+        inputs_seen.store(false, std::memory_order_relaxed);
+        discovery_quit.store(false, std::memory_order_relaxed);
+        explicit_source.store(false, std::memory_order_relaxed);
+        keep_on_resize.store(false, std::memory_order_relaxed);
+        last_ready_ns.store(0, std::memory_order_relaxed);
+        discovery_presents.store(0, std::memory_order_relaxed);
+        VideoCommon::FgStatus::mode.store(VideoCommon::FgStatus::Off, std::memory_order_relaxed);
         shutdown_sl();
-        ready = enabled = false; presenting = previous = pending = {}; sealed = {}; profile = {}; generation = last_ticket = 0;
+        enabled = false; presenting = previous = pending = {}; sealed = {}; profile = {}; generation = last_ticket = 0;
     }
 #endif
 }
@@ -289,6 +347,7 @@ void Shutdown() {
 void Configure(void* physical_device, void* window) {
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
+    ready.store(false, std::memory_order_release);
     render_hwnd = static_cast<HWND>(window);
     next_monitor_query = retry_auto = {};
     native_baseline = 0;
@@ -297,11 +356,29 @@ void Configure(void* physical_device, void* window) {
     sample_generation = false;
     counted_ticket = 0;
     sample_optical = 0;
+    sample_shown = sample_gen_presents = zero_run = 0;
+    dlssg_failed = false;
+    prev_fg_setting = Settings::dlss_frame_generation.GetValue();
+    present_stage = "startup";
+    profile = {};
+    range_ow = range_oh = 0;
+    have_ranges = false;
+    cur_mode = sl::DLSSMode::eOff;
+    sr_available.store(false, std::memory_order_relaxed);
+    configured_title_id.store(0, std::memory_order_relaxed);
+    inputs_seen.store(false, std::memory_order_relaxed);
+    discovery_quit.store(false, std::memory_order_relaxed);
+    explicit_source.store(false, std::memory_order_relaxed);
+    keep_on_resize.store(false, std::memory_order_relaxed);
+    last_ready_ns.store(0, std::memory_order_relaxed);
+    discovery_presents.store(0, std::memory_order_relaxed);
+    VideoCommon::FgStatus::mode.store(VideoCommon::FgStatus::Off, std::memory_order_relaxed);
     if (!Active()) return;
     sl::AdapterInfo adapter{};
     adapter.vkPhysicalDevice = physical_device;
     if (supported(sl::kFeatureDLSS, adapter) == sl::Result::eOk)
         Function(sl::kFeatureDLSS, "slDLSSSetOptions", sr_options);
+    sr_available.store(sr_options != nullptr, std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "Guest NVN DLSS SR available={}", sr_options != nullptr);
     LogRuntime();
     if (!fg_requested) return;
@@ -323,8 +400,17 @@ void Configure(void* physical_device, void* window) {
     max_generated = capabilities.numFramesToGenerateMax;
     supports_dynamic = capabilities.bIsDynamicMFGSupported == sl::eTrue;
     dynamic_active = false;
+    const u64 title_id = Settings::GetCurrentProgramID();
+    configured_title_id.store(title_id, std::memory_order_relaxed);
+    RefreshFgEnvFlags();
+    // fgcamera (TotK / Bayonetta 3) and ootdlss (OoT S2) pass sub-rectangles of fixed-size images; restore keep_on_resize on every Configure.
+    if (title_id == 0x0400486024DEC000ULL ||
+        ((title_id == 0x0100F2C0115B6000ULL || title_id == 0x01004A4010FEA000ULL) &&
+         fg_camera_env.load(std::memory_order_relaxed))) {
+        keep_on_resize.store(true, std::memory_order_relaxed);
+    }
     const auto path = Common::FS::GetExeDirectory() / "streamline" / "profiles" /
-                      fmt::format("{:016x}.fg", Settings::GetCurrentProgramID());
+                      fmt::format("{:016x}.fg", title_id);
     std::ifstream in(path);
     nvn_fg_profile p{};
     if (in >> std::hex >> p.vertex >> p.fragment >> std::dec >> p.camera_ubo >>
@@ -340,7 +426,6 @@ void Configure(void* physical_device, void* window) {
 namespace {
 #ifdef NXN1X_STREAMLINE_SDK
 // srmode: each DLSS mode's render range for an output size, asked of the runtime once per output size (slDLSSGetOptimalSettings); under mutex
-uint32_t range_ow, range_oh, rmin[5][2], rmax[5][2]; bool have_ranges; sl::DLSSMode cur_mode = sl::DLSSMode::eOff;
 constexpr sl::DLSSMode order[4]{sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance};
 constexpr const char* names[4]{"Quality", "Balanced", "Performance", "Ultra Performance"};
 void SrRanges(uint32_t ow, uint32_t oh) {
@@ -458,6 +543,7 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
         tags[i] = sl::ResourceTag(&r, roles[i], sl::ResourceLifecycle::eValidUntilEvaluate, &extents[i]);
         inputs[count++] = &tags[i];
     }
+    discovery_quit.store(false, std::memory_order_relaxed);
     if (result == sl::Result::eOk) result = evaluate(sl::kFeatureDLSS, *frame, inputs, count, cmd);
     sr_history = result == sl::Result::eOk;
     sr_network = network;
@@ -468,7 +554,10 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
 }
 
 extern "C" int nvn_dlss_sr_wanted(void) { return Settings::dlss_upscale.GetValue() ? 1 : 0; }   // dlsstoggle: the setting (and its hotkey), read live by gfx_vk_exec.c ootdl_on
-extern "C" void nvn_fg_explicit_source(void) { explicit_source.store(true, std::memory_order_relaxed); }   // fgrecon: no fgquit for this title
+extern "C" void nvn_fg_explicit_source(void) {
+    explicit_source.store(true, std::memory_order_relaxed);
+    discovery_quit.store(false, std::memory_order_relaxed);
+}   // fgrecon / fgcamera / ootdlss: no fgquit for this title
 extern "C" void nvn_fg_keep_history_on_resize(void) { keep_on_resize.store(true, std::memory_order_relaxed); }   // fgcamera (gfx_vk_fg_camera.inc)
 // fghold (Ocarina 11-29: with F10 on, DLSS-G generated only while the originals stayed under half the target; at 31-45 fps the 2x multiple went over 60,
 // generation turned off and on again every few seconds, which read as the interpolation failing). While DLSS-G has the game's inputs and a fixed target, the
@@ -486,8 +575,8 @@ extern "C" double nvn_fg_hold_fps(void) {
 extern "C" int nvn_fg_collecting() {
 #ifdef NXN1X_STREAMLINE_SDK
     // fgtoggle: the setting is read live (F10), so with frame generation switched off the replay collects nothing for it and its segments may go to the workers
-    return Active() && ready && Settings::dlss_frame_generation.GetValue() &&
-           !(discovery_quit.load(std::memory_order_relaxed) && !profile.vertex);
+    return Active() && ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() &&
+           (!discovery_quit.load(std::memory_order_relaxed) || profile.vertex != 0 || HasExplicitFgSource());
 #else
     return 0;
 #endif
@@ -613,9 +702,18 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
     if (!Active()) return;
     std::scoped_lock lock{mutex};
     if (!ready) return;
+    RefreshFgEnvFlags();
+    const bool fg_on = Settings::dlss_frame_generation.GetValue();
+    if (fg_on && !prev_fg_setting) {
+        dlssg_failed = false;
+        zero_run = 0;
+        discovery_quit.store(false, std::memory_order_relaxed);
+        discovery_presents.store(0, std::memory_order_relaxed);
+    }
+    prev_fg_setting = fg_on;
     const auto& f = sealed[ticket % sealed.size()];
     sl::Constants c{};
-    present_stage = !Settings::dlss_frame_generation.GetValue() ? "switched-off" : Settings::dlss_fg_source.GetValue() == 2 ? "optical-chosen" : dlssg_failed ? "dlssg-not-presenting" : !ticket ? "geometry-or-ticket" :   // fgtoggle: F10 off turns DLSS-G off below
+    present_stage = !fg_on ? "switched-off" : Settings::dlss_fg_source.GetValue() == 2 ? "optical-chosen" : dlssg_failed ? "dlssg-not-presenting" : !ticket ? "geometry-or-ticket" :   // fgtoggle: F10 off turns DLSS-G off below
         ticket <= last_ticket || f.ticket != ticket ? "frame-ticket" :
         !f.camera ? "camera" : f.ambiguous ? "conflicting-cameras" :
         !f.tagged ? "depth-motion-tag" : f.multiple_inputs ? "multiple-inputs" :
@@ -674,7 +772,7 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
 void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool generated) {
     // Presents count only while frame generation is on: with it off nothing collects inputs, and an early quit would leave F10 nothing to turn on
     if (ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
-        !discovery_quit.load(std::memory_order_relaxed) && !explicit_source.load(std::memory_order_relaxed) && FgQuitLimit() != 0 &&
+        !discovery_quit.load(std::memory_order_relaxed) && !HasExplicitFgSource() && FgQuitLimit() != 0 &&
         discovery_presents.fetch_add(1, std::memory_order_relaxed) + 1 >= FgQuitLimit()) {
         discovery_quit.store(true, std::memory_order_relaxed);
         LOG_INFO(Render_Vulkan, "fgquit: no frame generation inputs found in {} presents: automatic frame generation input discovery stops, the draws go to "

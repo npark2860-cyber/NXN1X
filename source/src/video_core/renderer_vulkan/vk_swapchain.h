@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "common/common_types.h"
@@ -35,6 +36,10 @@ public:
         VkSurfaceKHR_T* surface,
         u32 width,
         u32 height);
+
+    void NotifyShutdown() {
+        shutting_down.store(true, std::memory_order_release);
+    }
 
     /// Acquires the next image in the swapchain, waits as needed.
     bool AcquireNextImage();
@@ -139,6 +144,7 @@ private:
     Scheduler& scheduler;
 
     vk::SwapchainKHR swapchain;
+    std::atomic<bool> shutting_down{};
 
     std::size_t image_count{};
     std::vector<VkImage> images;

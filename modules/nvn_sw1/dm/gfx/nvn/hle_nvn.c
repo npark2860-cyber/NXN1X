@@ -1873,6 +1873,7 @@ NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     ubosnap_begun(c);   // ubosnap
     cmd_t *o = CB(c);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
+    o->begin = NULL;
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
     if (vbtrace_on()) vbtrace_begin(c);
     if (vbtrace_on()) vbtrace_used0(c, h_nvnCommandBufferGetCommandMemoryUsed(c));
@@ -3158,15 +3159,17 @@ extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the
 // fg2x (NPARK 11-29: the games that cannot hold 60 run at 30 with frame generation to 60): NXN1X_FPS_CAP=<fps> holds the game to at most that many frames a
 // second. Each acquire waits until one frame time after the previous frame's start; a frame that ran late starts the next interval from now, so no debt builds
 // up. Frame generation's even spacing needs originals that come at a steady rate. Unset or 0: no cap
+double nvn_fg_hold_fps(void);   // nvn_streamline.cpp fghold: half the frame generation target while DLSS-G has the game's inputs, else 0
 static void fps_cap_wait(void) {   // read at every frame, so a DM_CTL "env NXN1X_FPS_CAP=..." line applies at once
     static uint64_t step = ~0ull, next;
     const char *e = getenv("NXN1X_FPS_CAP");
-    const double fps = e ? atof(e) : 0;
+    // without an explicit cap: half the frame generation target while DLSS-G generates (fghold), so its 2x multiple holds
+    const double fps = e ? atof(e) : nvn_fg_hold_fps();
     const uint64_t want = fps >= 1 ? (uint64_t)(1e9 / fps) : 0;
     if (want != step) {
         step = want;
         next = 0;
-        LOG("[nvn] fg2x: %s%.1f fps (NXN1X_FPS_CAP, live)", step ? "the game is held to " : "no cap ", step ? fps : 0.0);
+        LOG("[nvn] fg2x: %s%.1f fps (%s)", step ? "the game is held to " : "no cap ", step ? fps : 0.0, e ? "NXN1X_FPS_CAP, live" : "half the frame generation target while DLSS-G has the game's inputs");
     }
     if (!step) return;
     const uint64_t now = now_ns();

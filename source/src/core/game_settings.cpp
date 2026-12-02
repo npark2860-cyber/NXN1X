@@ -126,6 +126,8 @@ void LoadOverrides(std::uint64_t program_id, const VideoCore::RendererBase& rend
             break;
     }
 
+    Settings::UpdateRescalingInfo();
+
     LOG_INFO(Core, "Applied game settings for title ID {:016X} on OS {}, GPU vendor {} ({})",
              program_id,
              static_cast<int>(env.os),
