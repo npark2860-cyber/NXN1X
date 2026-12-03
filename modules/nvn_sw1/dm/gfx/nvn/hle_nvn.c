@@ -4521,6 +4521,7 @@ void nvnh_video_target(uint64_t address, uint64_t length);     // windows/gfx_vk
 enum { NVRM_SURFACE_BYTES = 0x58, NVRM_LAYOUT_PITCH = 1, NVRM_LAYOUT_BLOCK = 3, NVRM_KIND_BLOCK = 0xfe };
 static const struct { int nvn; uint64_t nvrm; } k_nvrm_color[] = {
     {NVN_FORMAT_RGBA8, 0x0000000200a62120ull},   // the SDK's conversion of NVN_FORMAT_RGBA8 (Astra 11-29)
+    {NVN_FORMAT_RGBA8_SRGB, 0x0000000200a62120ull},   // the SDK gives sRGB the same value (sdk 19.3.15; Metroid Prime 4 title movie)
 };
 static uint64_t nvrm_color(int format) {
     for (size_t i = 0; i < sizeof k_nvrm_color / sizeof k_nvrm_color[0]; i++)

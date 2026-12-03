@@ -30,6 +30,10 @@ static const shape_t driver[] = {
     {"sparse DXT1 384x384, narrower than a tile",   1, 0x45, 0x20, 384, 384, 1, 1, 0, 0,     0x20000, 0x20000, 0, 0x10000, 4, 0},
     {"sparse DXT5 384x384, a tile wide",            1, 0x48, 0x20, 384, 384, 1, 1, 0, 0,     0x40000, 0x40000, 0, 0x10000, 3, 0},
     {"sparse BGRA8 1350x270",                       1, 0x9c, 0x20, 1350, 270, 1, 1, 0, 0,    0x210000, 0x210000, 0, 0x10000, 4, 0},
+    // Metroid Prime 4 Maxwell TIC word 3 = 0x00070908; sizes from adjacent GPU base addresses.
+    {"sparse 3D BC1 light volume",                  2, 0x42, 0x20, 384, 192, 528, 1, 0, 0, 0x1290000, 0x1290000, 0, 0x10000, 1, 4},
+    {"sparse 3D BC6H light volume",                 2, 0x50, 0x20, 384, 192, 528, 1, 0, 0, 0x2520000, 0x2520000, 0, 0x10000, 1, 4},
+    {"sparse 3D BC1 with only a mip tail",          2, 0x42, 0x20, 384,  63,  16, 1, 0, 0,   0x30000,   0x30000, 0, 0x10000, 0, 4},
 };
 
 int main(void) {
@@ -48,6 +52,26 @@ int main(void) {
     nvn_texdesc icon = {.target = 1, .format = 0x48, .flags = 0x20, .width = 192, .height = 160, .depth = 1, .levels = 1};
     uint32_t tw, th, td; int tiled = nvn_tex_sparse_tiles(&icon, &tw, &th, &td);
     if (tw != 256 || th != 256 || tiled) { fail++; printf("FAIL sparse DXT5 192x160: tile %ux%u texels, %d tiled levels; want 256x256, 0\n", tw, th, tiled); }
-    printf("t_tex_layout: %d of %d shapes match\n", n + 1 - fail, n + 1);
+    n++;
+    // One whole tile, plus smaller mips; the SDK query returns sizes in texels.
+    static const struct { int format; uint32_t w, h, d; } tiles[] = {
+        {0x01, 64, 32, 32}, {0x0d, 32, 32, 32}, {0x25, 32, 32, 16},
+        {0x42, 128, 64, 16}, {0x50, 64, 64, 16},
+    };
+    for (unsigned i = 0; i < sizeof tiles / sizeof *tiles; i++) {
+        nvn_texdesc volume = {.target = 2, .format = tiles[i].format, .flags = 0x20,
+                              .width = tiles[i].w, .height = tiles[i].h, .depth = tiles[i].d, .levels = 2};
+        n++;
+        if (nvn_tex_sparse_tiles(&volume, &tw, &th, &td) != 1 || tw != volume.width || th != volume.height ||
+            td != volume.depth || nvn_tex_level_offset(&volume, 1) != 0x10000) {
+            fail++; printf("FAIL 3D format %#x: full tile %ux%ux%u or mip tail offset\n", volume.format, tw, th, td);
+        }
+        volume.width--;
+        n++;
+        if (nvn_tex_sparse_tiles(&volume, &tw, &th, &td) != 0 || tw || th || td) {
+            fail++; printf("FAIL 3D format %#x: a sub-tile width must give an empty sparse layout\n", volume.format);
+        }
+    }
+    printf("t_tex_layout: %d of %d shapes match\n", n - fail, n);
     return fail != 0;
 }

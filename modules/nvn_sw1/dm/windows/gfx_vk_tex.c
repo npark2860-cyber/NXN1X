@@ -302,9 +302,14 @@ static int img_typed_storage_ok(const vkfmt_t *f) {
 }
 int nvn_sparse_any(const void *pool, uint64_t a, uint64_t n); uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp);
-// NVN2 (Switch 2 boots): a texture in a vmode-2 (sparse) virtual pool. Its storage address lies in the pool's own range, which on Windows never holds pages (hle_nvn.c
-// vpool_map: the mapping is kept in the page table only), so the CPU reads it through the page table (nvn_sparse_copy: unmapped pages read 0), never directly
-static int vp2_tex(const tex_t *t) { return dm_sdk_ounce() && t->pool && t->pool->vp && t->pool->vmode == 2 && t->mem; }
+// A texture in a vmode-2 (sparse) virtual pool. Its storage address lies in the pool's own range, which on Windows never holds pages (hle_nvn.c
+// vpool_map: the mapping is kept in the page table only), so the CPU reads it through the page table (nvn_sparse_copy: unmapped pages read 0), never directly.
+// Any SDK: this core answers SUPPORTS_SPARSE_TILED_PACKAGED_TEXTURES = 1, and Switch 1 SDK games map such pools too (Metroid Prime 4's 3D lighting volumes)
+// NXN1X_VP2_ANY_SDK=0 (start-up): only Switch 2 SDKs, as before
+static int vp2_any_sdk(void) { static int on = -1; if (on < 0) { const char *e = getenv("NXN1X_VP2_ANY_SDK"); on = !(e && *e == '0'); } return on; }
+static int vp2_tex(const tex_t *t) { return (vp2_any_sdk() || dm_sdk_ounce()) && t->pool && t->pool->vp && t->pool->vmode == 2 && t->mem; }
+// A vmode-2 texture with some page mapped: the game's data is in the page table, so it is uploaded from there (vk_tex) and kept current by nvn_sparse_since
+static int vp2_mapped(const tex_t *t) { return vp2_tex(t) && t->L.size && nvn_sparse_any(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); }
 extern uint64_t g_tex_frame;   // (below)
 static VkDeviceSize s2tile_cap(void) {   // Lichii SparseLayersCap (vk_texture_cache.cpp BindLayers): by the device-local memory
     static VkDeviceSize cap = 0; if (cap) return cap;
@@ -1587,17 +1592,17 @@ static int s24_seen(const void *m, const void **ring, unsigned *ri, unsigned cap
 static void s24_check(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // (the replay thread, as pkg_upload)
     uint64_t q = now_ns(); im->pkg_vframe = g_tex_frame; g_s24_checks++;
 #if defined(DM_NXN1X)
+    if (vp2_tex(t)) {   // a vmode-2 texture (any SDK): through the page table, never its unbacked storage address
+        const int other = t->serial != im->pkg_tser; im->pkg_tser = t->serial; g_s27_checks += other;
+        if (s24_hash_vp(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size) != im->pkg_vhash) { g_s24_hits++; g_s27_hits += other; pkg_upload(im, t, f); }
+        g_s24_ns += now_ns() - q;
+        return; }
     if (dm_sdk_ounce()) {
         static int trace = -1; if (trace < 0) { const char *e = getenv("DM_VK_S24_TRACE"); trace = e && atoi(e) > 0; }
         static const void *tseen[1024]; static unsigned tri; static int tn;
         if (trace && tn < 512 && !s24_seen(t->mem, tseen, &tri, 1024)) { tn++;
             VKLOG("s24 trace: texture serial %llu (%ux%ux%u, nvn format %#x, %u levels) storage %p +%#llx, checked first at present %llu", (unsigned long long)t->serial, t->d.width,
                 t->d.height, t->d.depth, t->d.format, im->levels, (const void *)t->mem, (unsigned long long)t->L.size, (unsigned long long)g_tex_frame); }
-        if (vp2_tex(t)) {   // a vmode-2 texture: through the page table
-            const int other = t->serial != im->pkg_tser; im->pkg_tser = t->serial; g_s27_checks += other;
-            if (s24_hash_vp(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size) != im->pkg_vhash) { g_s24_hits++; g_s27_hits += other; pkg_upload(im, t, f); }
-            g_s24_ns += now_ns() - q;
-            return; }
         if (!t->mem || !s24_readable(im, t)) {
             static const void *sseen[256]; static unsigned sri; g_s24_skips++;
             if (!s24_seen(t->mem, sseen, &sri, 256)) VKLOG("[RED] NVN2 s24: packaged texture serial %llu (%ux%u, nvn format %#x): its storage %p +%#llx is not readable any more: not checked (%llu skipped so far)",
@@ -2457,7 +2462,8 @@ vkimg_t *vk_tex(const tex_t *t) {
                 }
             }
         } else if (!pkg && !t->has_layout && __atomic_load_n(&im->no_pkg_ser, __ATOMIC_ACQUIRE) == t->serial &&
-                   __atomic_load_n(&im->no_pkg_cwgen, __ATOMIC_RELAXED) == __atomic_load_n(&g_cw_gen, __ATOMIC_ACQUIRE)) {
+                   __atomic_load_n(&im->no_pkg_cwgen, __ATOMIC_RELAXED) == __atomic_load_n(&g_cw_gen, __ATOMIC_ACQUIRE) &&
+                   (!vp2_tex(t) || __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE) == nvn_sparse_gen())) {   // a vmode-2 one: no page mapped or unmapped since
             const uint8_t bcw = __atomic_load_n(&im->bc_wait_cpu, __ATOMIC_ACQUIRE);
             if (!bcw || g_tex_frame < __atomic_load_n(&im->pkg_vframe, __ATOMIC_ACQUIRE) + (bcw <= 16 ? 4u : 30u))
                 return im;
@@ -2492,8 +2498,9 @@ vkimg_t *vk_tex(const tex_t *t) {
     }
 #endif
     const uint64_t cwgen0 = __atomic_load_n(&g_cw_gen, __ATOMIC_ACQUIRE);
+    const uint64_t sgen0 = nvn_sparse_gen();   // before vp2_mapped looks: a mapping made after it changes the generation again
     if (t->mem && lin_copy(im, t, f)) {}
-    else if (t->mem && (packaged_tex(t) || cpu_first_use(im, t, f))) {   // r73: or written by the CPU before its first use
+    else if (t->mem && (packaged_tex(t) || vp2_mapped(t) || cpu_first_use(im, t, f))) {   // r73: or written by the CPU before its first use; or mapped through the page table
         __atomic_store_n(&im->pkg_used, g_tex_frame, __ATOMIC_RELAXED);
         if (!__atomic_load_n(&im->packaged, __ATOMIC_RELAXED)) {
             __atomic_store_n(&im->pkg_seen, 0, __ATOMIC_RELEASE);
@@ -2515,6 +2522,7 @@ vkimg_t *vk_tex(const tex_t *t) {
         zero_fill(im, f); }
     else if (!fresh && !linear_storage(t) && !__atomic_load_n(&im->packaged, __ATOMIC_RELAXED) && !t->has_layout) {
         __atomic_store_n(&im->no_pkg_cwgen, cwgen0, __ATOMIC_RELAXED);
+        if (vp2_tex(t)) __atomic_store_n(&im->pkg_sgen, sgen0, __ATOMIC_RELAXED);   // no page mapped as of this generation (the fast path looks again after a change)
         __atomic_store_n(&im->no_pkg_ser, t->serial, __ATOMIC_RELEASE);
     }
     vk_par_unlock();   // R6/R7/R8 (parallel recording), R8

@@ -131,12 +131,28 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
 
 namespace {
 
+// Experiment (12-02, Switch 2 Editions built on a Switch 1 SDK): NXN1X_FORCE_SW2=1 boots every program on the Switch 2 core whatever its
+// ACID layout says (memory layout, guest clock, nxn1x_nvn_sw2.dll). Off by default
+bool ForceSwitch2Core() {
+    static const bool on = [] {
+        const char* const v = std::getenv("NXN1X_FORCE_SW2");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 // The program id from a Switch 2 program's main.npdm, if it is one.
 std::optional<u64> Switch2ProgramId(FileSys::ProgramMetadata& metadata,
                                     const FileSys::VirtualFile& npdm) {
-    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success ||
-        !metadata.IsSwitch2()) {
+    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success) {
         return std::nullopt;
+    }
+    if (!metadata.IsSwitch2()) {
+        if (!ForceSwitch2Core()) {
+            return std::nullopt;
+        }
+        LOG_WARNING(Core, "forcesw2: program {:016X} has the Switch 1 ACID layout; booting it on the Switch 2 core (NXN1X_FORCE_SW2=1)",
+                    metadata.GetTitleID());
     }
     return metadata.GetTitleID();
 }

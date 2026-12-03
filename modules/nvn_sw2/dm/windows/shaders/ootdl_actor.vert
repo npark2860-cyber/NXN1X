@@ -53,6 +53,7 @@ void main() {
     const vec4 p = (pc.formats & 1u) != 0u ? vec4(unpackHalf2x16(vb.w[q]), unpackHalf2x16(vb.w[q + 1u]).x, 1.0)
                                            : vec4(uintBitsToFloat(vb.w[q]), uintBitsToFloat(vb.w[q + 1u]), uintBitsToFloat(vb.w[q + 2u]), 1.0);
     vec3 now = vec3(0.0), then = vec3(0.0);
+    float set0_weight = 0.0;
     for (uint s = 0u; s < pc.sets; s++) {
         const uint n = (pc.formats & (8u << s)) != 0u ? 1u : (pc.formats & (32u << s)) != 0u ? 2u : 4u;
         const bool byte_joints = (pc.formats & (2u << s)) != 0u, no_weight = (pc.formats & (128u << s)) != 0u;
@@ -62,6 +63,16 @@ void main() {
             j[k] = byte_joints ? byte_at(vb, pc.joints[s] + k) : short_at(vb, pc.joints[s] + 2u * k);
             wt[k] = no_weight ? 1.0 : float(byte_at(vb, pc.weights[s] + k)) / 255.0;
         }
+        // (Longshot 12-03: Link's sheath, arms and legs) four RGBA8 weights whose first three already weigh 1: the fourth is not a
+        // weight (OoT's skinned meshes keep 255 there), so its bone is left out. Counted, every such vertex was skinned twice over
+        // and drawn far off, away from its pixels: they kept the camera's motion. (The three bytes sum to 1 within rounding,
+        // 252/255 and up, so a 255 there with any weight before it is the marker.)
+        if (n == 4u && !no_weight && wt.w >= 1.0 && wt.x + wt.y + wt.z > 0.0) wt.w = 0.0;
+        // (and a second set that would bring the weight to 2 is not more influences: OoT's 225-bone meshes have two RGBA8 sets
+        // that each weigh 1; counted both, they were skinned twice over too. A real fifth bone brings it to 1)
+        const float here = wt.x + wt.y + wt.z + wt.w;
+        if (s == 0u) set0_weight = here;
+        else if (set0_weight + here > 1.5) continue;
         skin(Words(add(pc.origins[0], 16u)), j, wt, p, now);
         skin(Words(add(pc.origins[1], 16u)), j, wt, p, then);
     }

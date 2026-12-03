@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.6
+# NXN1X 2.6.1
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -62,6 +62,7 @@ ninja -C build/release
 - [2.5 변경 사항 (2026-11-29)](docs/RELEASE_2026-11-29.md): 오카리나 조명, 2X 30→60 DLSS-G 보간(제노블레이드 3, 젤다 왕국의 눈물, 베요네타 3), 제노블레이드 3 2X 벽, 마리오 파티 잼버리 무비, F10 보간
 - [2.5.1 핫픽스 (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 마우스 모드(레드 데드 리뎀션 조준), 마리오 테니스 피버 벽, 대재앙의 시대 2X 가로줄
 - [2.6 변경 사항 (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): Switch 1/2 NVN 백엔드 DLL 분리, 파이어 엠블렘 만자천홍 60 FPS, 마리오 원더 S2 지연 acquire, Switch 1 호환성 및 정상 종료 개선
+- [2.6.1 변경 사항 (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): 메트로이드 프라임 4 텍스처·타이틀 무비·폴더 실행, 오카리나 S2 DLSS 카메라 컷과 링크 칼집·팔다리 모션
 - 설계 문서: [`design/`](design/)
 
 ## 라이선스
@@ -72,7 +73,7 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.6 (English)
+# NXN1X 2.6.1 (English)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
@@ -132,6 +133,7 @@ Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (lo
 - [2.5 changes (2026-11-29)](docs/RELEASE_2026-11-29.md): Ocarina lighting, 2X 30-to-60 DLSS-G frame generation (Xenoblade 3, Tears of the Kingdom, Bayonetta 3), Xenoblade 3 2X walls, Mario Party Jamboree movie, F10 frame generation
 - [2.5.1 hotfix (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 mouse mode (Red Dead Redemption aiming), Mario Tennis Fever walls, Age of Calamity 2X lines
 - [2.6 changes (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): modular Switch 1/2 NVN backend DLLs, Fire Emblem Fortune's Weave 60 FPS patch, Mario Wonder S2 deferred acquire, Switch 1 fixes and clean shutdown
+- [2.6.1 changes (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): Metroid Prime 4 textures, title movie and folder boot, Ocarina S2 DLSS camera cuts and Link's sheath/limb motion
 - Design documents: [`design/`](design/)
 
 ## License

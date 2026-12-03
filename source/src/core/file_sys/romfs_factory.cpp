@@ -68,11 +68,16 @@ VirtualFile RomFSFactory::OpenPatchedRomFS(u64 title_id, ContentRecordType type)
 VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 program_index,
                                                            ContentRecordType type) const {
     const auto res_title_id = GetBaseTitleIDWithProgramIndex(title_id, program_index);
+    // A NUP container is never in the content provider, whichever core runs it
+    // (a Switch 2 Edition built with a Switch 1 SDK runs on the Switch 1 core).
+    const bool serve_loaded_romfs = nup_boot || Settings::CurrentProgramIsSwitch2();
 
-    // The running NUP already includes its update. Its own Program storage
-    // must match OpenCurrentProcess even when another revision is installed.
+    // A loader whose RomFS is final (not updatable: a NUP, which already includes its update, or an extracted
+    // ExeFS/RomFS folder) is not in the content provider. The running program's own Program storage is that
+    // RomFS, and must match OpenCurrentProcess even when another revision is installed (Metroid Prime 4 from
+    // a folder asked for program_index 0 and panicked with 2511-8191 when only NUPs were served).
     if (res_title_id == title_id && type == ContentRecordType::Program &&
-        !updatable && file && Settings::CurrentProgramIsSwitch2()) {
+        !updatable && file) {
         LOG_INFO(Loader, "Loaded program RomFS selected for index {} ({:016X})",
                  program_index, title_id);
         return file;
@@ -96,14 +101,13 @@ VirtualFile RomFSFactory::OpenPatchedRomFSWithProgramIndex(u64 title_id, u8 prog
     // "Could not open storage with program_index=1", then SetTerminateResult 2511-8191 and a userspace panic). A NUP container is not in the content
     // provider, so only index 0 fell back to the loader's RomFS; the program's own index (the title id asked is the running one) is that RomFS too
     const bool own = res_title_id == title_id;
-    if (romfs == nullptr && (program_index == 0 || own) && !updatable &&
-        Settings::CurrentProgramIsSwitch2()) {
+    if (romfs == nullptr && (program_index == 0 || own) && !updatable && serve_loaded_romfs) {
         // Switch 2: a NUP container is not in the content provider; use the loader's RomFS.
         LOG_INFO(Loader, "NUP: data storage of program index {} ({:016X}{}) served from the loaded program's RomFS", program_index,
                  res_title_id, own ? ", the running program" : "");
         return file;
     }
-    if (romfs == nullptr && Settings::CurrentProgramIsSwitch2()) {
+    if (romfs == nullptr && serve_loaded_romfs) {
         LOG_ERROR(Loader, "[RED] NUP: no data storage for program index {} ({:016X}; running {:016X}): another program of this application, not in the container",
                   program_index, res_title_id, title_id);
     }

@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <string>
 #include <unordered_map>
 #include <openssl/evp.h>
@@ -96,6 +99,51 @@ u64 TextHash(const std::vector<u8>& memory, const Kernel::CodeSet::Segment& code
 }
 } // namespace
 #endif
+
+namespace {
+// The image offset of a function the module defines, found by name in its dynamic symbol table (MOD0 -> .dynamic -> DT_SYMTAB / DT_STRTAB / DT_HASH);
+// nullopt when the module has no such symbol or its tables fall outside the image
+std::optional<u64> DynamicSymbolOffset(std::span<const u8> image, std::string_view wanted) {
+    const auto read32 = [&](u64 at) -> std::optional<u32> {
+        if (at + 4 > image.size()) return std::nullopt;
+        u32 v;
+        std::memcpy(&v, image.data() + at, 4);
+        return v;
+    };
+    const auto mod0 = read32(4);
+    if (!mod0 || *mod0 + 8 > image.size() || std::memcmp(image.data() + *mod0, "MOD0", 4) != 0) return std::nullopt;
+    s32 dyn_rel;
+    std::memcpy(&dyn_rel, image.data() + *mod0 + 4, 4);
+    const u64 dynamic = static_cast<u64>(static_cast<s64>(*mod0) + dyn_rel);
+    u64 symtab = 0, strtab = 0, hash = 0;
+    for (u64 at = dynamic; at + 16 <= image.size(); at += 16) {
+        s64 tag;
+        u64 value;
+        std::memcpy(&tag, image.data() + at, 8);
+        std::memcpy(&value, image.data() + at + 8, 8);
+        if (tag == 0) break;
+        if (tag == 6 && !symtab) symtab = value;
+        if (tag == 5 && !strtab) strtab = value;
+        if (tag == 4 && !hash) hash = value;
+    }
+    const auto count = hash ? read32(hash + 4) : std::nullopt;
+    if (!symtab || !strtab || !count) return std::nullopt;
+    for (u64 i = 0; i < *count; ++i) {
+        const u64 sym = symtab + i * 24;
+        if (sym + 24 > image.size()) return std::nullopt;
+        u32 name_off;
+        u16 section;
+        u64 value;
+        std::memcpy(&name_off, image.data() + sym, 4);
+        std::memcpy(&section, image.data() + sym + 6, 2);
+        std::memcpy(&value, image.data() + sym + 8, 8);
+        const u64 name_at = strtab + name_off;
+        if (section == 0 || !value || name_at + wanted.size() + 1 > image.size()) continue;
+        if (std::memcmp(image.data() + name_at, wanted.data(), wanted.size()) == 0 && image[name_at + wanted.size()] == 0) return value;
+    }
+    return std::nullopt;
+}
+} // namespace
 
 std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file, VAddr load_base, bool should_pass_arguments, bool load_into_process, std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches, s32 patch_index, u64 planning_program_id) {
     if (nso_file.GetSize() < sizeof(NSOHeader))
@@ -224,6 +272,41 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         pi_header = pm->PatchNSO(pi_header, name);
 
         std::copy(pi_header.begin() + sizeof(NSOHeader), pi_header.end(), patchable_section.data());
+    }
+
+    // Experiment (12-02, Metroid Prime 4 / Pokemon Z-A Switch 2 Editions): in a Switch 1 SDK (spec NX) nn::pl::IsRunningOnOunce() is defined in the
+    // game's own sdk module as "mov w0, wzr; ret", so the game always sees "not on a Switch 2". NXN1X_OUNCE_TRUE=1 makes it return 1, to see what the
+    // game changes with it. Patched only when the two words are exactly that. Off by default
+    if (name == "sdk") {
+        static const bool ounce_true = [] {
+            const char* const v = std::getenv("NXN1X_OUNCE_TRUE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (ounce_true) {
+            constexpr u32 MovW0Zero = 0x2a1f03e0U;   // mov w0, wzr
+            constexpr u32 Ret = 0xd65f03c0U;         // ret
+            constexpr u32 MovW0One = 0x52800020U;    // mov w0, #1
+            u8* const image = codeset.memory.data() + module_start;
+            const std::span<const u8> view{image, codeset.memory.size() - module_start};
+            const auto& text = nso_header.segments[0];
+            const auto at = DynamicSymbolOffset(view, "_ZN2nn2pl16IsRunningOnOunceEv");
+            u32 w0 = 0, w1 = 0;
+            const bool in_text = at && *at + 8 <= static_cast<u64>(text.location) + text.size;
+            if (in_text) {
+                std::memcpy(&w0, image + *at, 4);
+                std::memcpy(&w1, image + *at + 4, 4);
+            }
+            const bool patch = in_text && w0 == MovW0Zero && w1 == Ret;
+            if (patch) {
+                std::memcpy(image + *at, &MovW0One, 4);
+            }
+            if (load_into_process) {
+                const std::string what = !at ? std::string{"not in the sdk's symbols, left as it is"}
+                                       : patch ? fmt::format("at sdk+{:#x} now returns 1", *at)
+                                               : fmt::format("at sdk+{:#x} is not 'mov w0, wzr; ret' ({:#010x} {:#010x}), left as it is", *at, w0, w1);
+                LOG_INFO(Loader, "ouncetrue: nn::pl::IsRunningOnOunce {} (NXN1X_OUNCE_TRUE=1)", what);
+            }
+        }
     }
 
     // Super Mario Bros. Wonder S2 Edition (Program 1, build ec47e6f8): each model's resource heap is made from the size table's

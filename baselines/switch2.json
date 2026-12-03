@@ -2,11 +2,11 @@
   "module_id": "nvn_sw2",
   "status": "FROZEN",
   "baseline_commit": "054bb87a3b74a35527c179f7f3bd77f310d76de7",
-  "baseline_note": "054bb87 + user-authorized v2.6 Wonder S2 (040015100B514001) scoped deferred nvnWindowAcquireTexture wait (nvn_obj.h, hle_nvn.c, gfx_vk_present.c; gfx_vk_exec.c 100% 054bb87)",
+  "baseline_note": "054bb87 + user-authorized v2.6 Wonder S2 (040015100B514001) scoped deferred nvnWindowAcquireTexture wait (nvn_obj.h, hle_nvn.c, gfx_vk_present.c; gfx_vk_exec.c 100% 054bb87) + user-authorized v2.6.1 OoT DLSS camera cut (gfx_vk_exec.c odl_camera_cut) and actor motion weights (shaders/ootdl_actor.vert, vkgen/ootdl_actor_vert.spv.h)",
   "module_root": "modules/nvn_sw2/dm",
   "output_dll": "bin/nxn1x_nvn_sw2.dll",
   "frozen_file_count": 1665,
   "freeze_manifest": "baselines/nvn_sw2_files.sha256",
-  "freeze_manifest_sha256": "7d16b398bbd75e73cd19ede134bf0a6d1b1982368512b61e66d5ea2eecabf43a",
+  "freeze_manifest_sha256": "3267cf05a0f5ab57ee555aea518773e6e5deb984035b802642fdc4a20ad250df",
   "hardware_validation": "PENDING"
 }

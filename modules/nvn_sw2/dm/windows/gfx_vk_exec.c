@@ -6658,6 +6658,26 @@ static int odl_reprojection(const float *cur, const float *prev, float out[16]) 
         if (!isfinite(v) || fabs(v) > 3.0e38) return 0; out[r * 4 + c] = (float)v; }
     return 1;
 }
+// camera cut (Longshot 856e3e34 dlss_math.h camera_cut, GPL-3.0; NPARK 12-03): this frame's picture shows little of what the frame
+// before's did (a cutscene's next shot, another place), so DLSS's history and the motion mean nothing for it. reproject: this frame's
+// clip space to the frame before's (odl_reprojection); projection: this frame's, row major (UBO0 0x70). 75 points across the screen
+// (x, y at -0.8..0.8), 2, 8 and 32 units from the camera, are taken back to the frame before: seen when on that screen and at 0.8..1.25
+// times the distance. Fewer than a fifth seen is a cut (Longshot: a cutscene's next shot leaves 0-5, the camera's quick swing behind
+// Link 25-36). 0 when the projection is not a perspective one (w row 0 0 -1 0). DM_VK_OOT_DLSS_CUT=0: off
+static int odl_camera_cut(const float reproject[16], const float projection[16], int *seen_out) {
+    if (seen_out) *seen_out = 0;
+    if (projection[12] != 0.0f || projection[13] != 0.0f || projection[14] != -1.0f || projection[15] != 0.0f) return 0;
+    static const float place[5] = {-0.8f, -0.4f, 0.0f, 0.4f, 0.8f}, distance[3] = {2.0f, 8.0f, 32.0f};
+    int n = 0, all = 0;
+    for (int di = 0; di < 3; di++) { const float d = distance[di]; const float z = -projection[10] + projection[11] / d;
+        for (int yi = 0; yi < 5; yi++) for (int xi = 0; xi < 5; xi++) { const float x = place[xi], y = place[yi]; float b[4]; all++;
+            for (int r = 0; r < 4; r++) b[r] = reproject[r * 4] * x + reproject[r * 4 + 1] * y + reproject[r * 4 + 2] * z + reproject[r * 4 + 3];
+            if (!(b[3] > 0.8f && b[3] < 1.25f)) continue;
+            const float bx = b[0] / b[3], by = b[1] / b[3];
+            if (bx >= -1.0f && bx <= 1.0f && by >= -1.0f && by <= 1.0f) n++; } }
+    if (seen_out) *seen_out = n;
+    return 5 * n < all;
+}
 static int ootdl_dispatch(const vkshader_t *cs) {   // 1: DLSS wrote the network's output, the dispatch is not made
     if (g_wk) return 0;
     { static uint64_t rf = ~0ull; if (rf != g_tex_frame) { rf = g_tex_frame; ootdl_resfix_tick(); } }   // resfix: once a present, replay thread
@@ -6751,7 +6771,12 @@ static int ootdl_dispatch(const vkshader_t *cs) {   // 1: DLSS wrote the network
     float prev[16];   // the frame before's camera without its jitter (actor motion's too)
     if (motion) { memcpy(prev, g_odl.prev_vp, sizeof prev);
         for (int k = 0; k < 4; k++) { prev[k] -= g_odl.prev_jit[0] * prev[12 + k]; prev[4 + k] -= g_odl.prev_jit[1] * prev[12 + k]; }   // dlss_math unjitter
-        have_m = odl_reprojection(vp, prev, pc.m); }
+        have_m = odl_reprojection(vp, prev, pc.m);
+        static int cut_on = -1; if (cut_on < 0) { const char *ce = getenv("DM_VK_OOT_DLSS_CUT"); cut_on = !ce || atoi(ce) != 0; }
+        int seen = 0;
+        if (have_m && cut_on && odl_camera_cut(pc.m, c + 0x70 / 4, &seen)) {   // (a camera cut: DLSS's history starts again, with no motion)
+            have_m = 0; static uint64_t cuts; const uint64_t n = ++cuts;
+            if (n <= 20 || n % 100 == 0) VKLOG("ootdlss: a camera cut at present %llu (%llu so far): %d of 75 points were in the frame before's: the history starts again", (unsigned long long)g_tex_frame, (unsigned long long)n, seen); } }
     pc.jit[0] = jit[0]; pc.jit[1] = jit[1]; pc.size[0] = (int32_t)dw; pc.size[1] = (int32_t)dh;
     pc.dz[0] = c[0x98 / 4]; pc.dz[1] = c[0x9c / 4]; pc.dz[2] = c[0xa8 / 4]; pc.dz[3] = c[0xac / 4];   // the projection's [2][2] [2][3] [3][2] [3][3]
     // NPARK 11-21 (1): HDR flag and exposure. The network's input holds the square root of the scene colour, which goes past 1 in the highlights (E5B9G9R9): DLSS

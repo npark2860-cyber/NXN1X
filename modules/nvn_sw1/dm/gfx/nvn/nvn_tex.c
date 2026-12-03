@@ -85,6 +85,31 @@ static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !(d->fl
 // are laid out as 48 (level 1: 22 -> 32), read as 43 the level came out in bands shifted 20 blocks per block row with the padding between them (Viola's face in black and white patches)
 static unsigned pkg_bw(const nvn_texdesc *d) { unsigned b = ((unsigned)d->pkg_block_h >> 16) & 0xff; return b <= 5 ? b : 0; }   // (bits 16-23 of pkg_block_h, hle_nvn.c)
 static int sparse_tile_h(unsigned bpb) { return bpb == 1 ? 5 : bpb == 2 || bpb == 4 ? 4 : bpb == 8 || bpb == 16 ? 3 : -1; }
+typedef struct {
+    unsigned log_height, log_depth;
+    uint32_t width, height, depth;  // dimensions of a 64 KiB tile in texels
+} volume_tile_t;
+
+// Automatic sparse 3D layout. MP4's SDK selects the shape by bytes per format
+// block, then tests the original texel dimensions before using that shape.
+static int sparse_volume_tile(const nvn_texdesc *d, fmt_t t, volume_tile_t *tile) {
+    if (d->target != 2 || !sparse_of(d) || d->pkg_block_h || (d->flags & 0x2) ||
+        !t.bpb || (t.bpb & (t.bpb - 1))) return 0;
+
+    tile->log_height = t.bpb >= 8 ? 1 : 2;
+    tile->log_depth = t.bpb <= 2 ? 5 : 4;
+    unsigned gobs_wide = 128u >> (tile->log_height + tile->log_depth);
+    tile->width = gobs_wide * 64 / t.bpb * t.bw;
+    tile->height = (8u << tile->log_height) * t.bh;
+    tile->depth = 1u << tile->log_depth;
+    return 1;
+}
+
+static int volume_tile_fits(const nvn_texdesc *d, unsigned level, const volume_tile_t *tile) {
+    return mip(d->width, level) >= tile->width && mip(d->height, level) >= tile->height &&
+           mip(d->depth, level) >= tile->depth;
+}
+
 // The block height that shapes a sparse texture's 64 KB tiles: the standard one for its block size, or its own when it has a packaged layout or another block size
 static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH) {
     return dpl == 2 && !d->pkg_block_h && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
@@ -96,6 +121,9 @@ static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, u
     unsigned sh = tile_shape_h(d, dpl, t, tileH);
     uint32_t tw = 128u >> (sh + tileD); if (!tw) tw = 1;   // GOB columns of a 64 KB tile
     int tiled = sparse_of(d);   // still in a sparse texture's tiled levels
+    volume_tile_t volume;
+    if (tiled && dpl == 3 && sparse_volume_tile(d, t, &volume))
+        tiled = volume_tile_fits(d, 0, &volume);  // an all-tail volume has no tile-width padding
     uint64_t off = 0;
     for (unsigned i = 0;; i++) {
         uint32_t lw = blk(mip(w * sx, i), t.bw);
@@ -159,7 +187,15 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk(w * sx, t.bw) * t.bpb >= (128u >> sparse_tile_h(t.bpb)) * 64
                && blk(h * sy, t.bh) >= 8u << sparse_tile_h(t.bpb)) tileH = (unsigned)sparse_tile_h(t.bpb);
     else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
-    else if (dpl == 3) tileD = pick_tile(z + z / 2);
+    else if (dpl == 3) {
+        volume_tile_t volume;
+        if (sparse_volume_tile(d, t, &volume) && volume_tile_fits(d, 0, &volume)) {
+            tileH = volume.log_height;
+            tileD = volume.log_depth;
+        } else {
+            tileD = pick_tile(z + z / 2);
+        }
+    }
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
     // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
@@ -200,6 +236,17 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
     shape(d, &dpl, &layered, &w, &h, &z);
     *tw = *th = *td = 0;
     if (!sparse_of(d) || !t.bpb) return 0;
+    volume_tile_t volume;
+    if (sparse_volume_tile(d, t, &volume)) {
+        unsigned levels = d->levels ? d->levels : 1, n = 0;
+        while (n < levels && volume_tile_fits(d, n, &volume)) n++;
+        if (n) {
+            *tw = volume.width;
+            *th = volume.height;
+            *td = volume.depth;
+        }
+        return (int)n;
+    }
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     nvn_texlayout L; nvn_tex_layout(d, &L);
     unsigned sh = tile_shape_h(d, dpl, t, L.tileH);

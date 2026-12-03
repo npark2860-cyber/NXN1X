@@ -98,6 +98,105 @@ static void dd_nvn_texel_bytes(dd_record *record, unsigned stage, unsigned ordin
     if (bytes) dd_texture_bytes(record, stage, ordinal, bytes, (size_t)size);
 }
 
+// Diagnostic (MP4 dark arm cannon, 12-02): an image texture's guest bytes (hash and first 16) and the host
+// image's state, so a capture shows whether the game's data and the image the draw samples disagree.
+enum { DD_IMAGE_HASH_MAX = 1024 * 1024 };
+static uint64_t dd_words_hash(const uint8_t *bytes, uint64_t size) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint64_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t w;
+        memcpy(&w, bytes + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < size; i++) h = (h ^ bytes[i]) * 0x100000001b3ull;
+    return h;
+}
+// Why the GPU-side copy of a guest range cannot be read now (the same tests dd_pool_data makes), or "readable"
+static const char *dd_pool_state(uint64_t address, uint64_t size) {
+    const vkpool_t *pool = vk_drawdiff_pool(&address, size);
+    if (!pool) return "no single pool chunk";
+    if (vk_gpu_pending(address, size)) return "GPU write pending";
+    if (vk_sub_gw_overlaps(address, size)) return "GPU-written in this submission";
+    if (pool->dl) {
+        if (!pool->synced) return "device-local copy not synced";
+        if (pool->rb_sub || pool->pc_wfence > vk_fence_done()) return "device-local copy readback pending";
+        return "readable (device-local copy)";
+    }
+    if (pool->noncoh) return "non-coherent pool";
+    if (pool->zero_copy) return "readable (zero-copy)";
+    return pool->shadow ? "readable (shadow)" : "no shadow";
+}
+static void dd_hex16(char out[33], const uint8_t *bytes, uint64_t size) {
+    out[0] = 0;
+    for (unsigned i = 0; i < 16 && i < size; i++) snprintf(out + 2 * i, 3, "%02x", bytes[i]);
+}
+// The game's bytes are read from guest memory itself (the CPU's view), whatever state the GPU copy is in.
+static void dd_nvn_image_contents(dd_record *record, unsigned stage, unsigned ordinal, const tex_t *tex) {
+    if (!tex || !tex->mem || tex->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
+    uint64_t size = tex->L.size < DD_IMAGE_HASH_MAX ? tex->L.size : DD_IMAGE_HASH_MAX;
+    const pool_t *pool = tex->pool;
+    const int inside = pool && pool->mem && !pool->vp && tex->mem >= pool->mem &&
+                       (uint64_t)(tex->mem - pool->mem) <= pool->size;
+    if (!inside) size = 0;
+    else if (size > pool->size - (uint64_t)(tex->mem - pool->mem)) size = pool->size - (uint64_t)(tex->mem - pool->mem);
+    char head[33] = "";
+    if (size) dd_hex16(head, tex->mem, size);
+    const vkimg_t *im = vk_tex_peek(tex);
+    char note[384];
+    snprintf(note, sizeof note,
+             "image %u:%u: guest %llu of %llu bytes hash %016llx head %s; GPU copy %s; host %s packaged %d gpu_w %d scaled %d pool %#llx+%#llx",
+             stage, ordinal, (unsigned long long)size, (unsigned long long)tex->L.size,
+             (unsigned long long)(size ? dd_words_hash(tex->mem, size) : 0), size ? head : "not in a plain pool",
+             size ? dd_pool_state((uint64_t)(uintptr_t)tex->mem, size) : "-", im ? "image" : "none",
+             im ? im->packaged : -1, im ? im->gpu_w : -1, im && im->scaled ? 1 : 0,
+             (unsigned long long)(im ? im->pool : 0), (unsigned long long)(im ? im->off : 0));
+    dd_note(record, note);
+}
+// A storage buffer the shader reads through c[cbuf][offset] (eden_ssbo): its address and size, the pool found for it, the buffer the
+// descriptor really holds (the zero stand-in when no pool was found), and the game's first bytes there.
+static void dd_nvn_storage(dd_record *record, unsigned stage, const nvn_eden_bind *b, uint32_t k, const eden_entry *e, int dbuf) {
+    char note[384];
+    if (b->cbuf == 0xFE || b->cbuf == 0xFF || b->indirect_offset != ~0u) {
+        snprintf(note, sizeof note, "storage %u:c%u+%#x[%u]: special binding (cbuf %#x, indirect %#x)", dd_nvn_stage[stage], b->cbuf, b->offset, k,
+                 b->cbuf, b->indirect_offset);
+        dd_note(record, note);
+        return;
+    }
+    const uint32_t off = b->offset + 16 * k;
+    const uint64_t a = (uint64_t)eden_cbuf_word((int)stage, b->cbuf, off) | (uint64_t)eden_cbuf_word((int)stage, b->cbuf, off + 4) << 32;
+    const uint64_t n = eden_cbuf_word((int)stage, b->cbuf, off + 8);
+    const vkpool_t *p = a ? ((n ? vk_pool_of(a, n) : NULL) ?: vk_pool_of(a, 1)) : NULL;
+    const char *bound = "?";
+    if (!dbuf) {
+        bound = e->buffer.buffer == vk_zero_buffer() ? "ZERO stand-in" : e->buffer.buffer == vk_wsink_buffer() ? "write sink" :
+                p && e->buffer.buffer == p->buf ? "its pool buffer" : "another buffer";
+    } else {
+        bound = p && p->gpu && e->addr.address >= p->gpu && e->addr.address - p->gpu <= p->hi - p->lo ? "its pool buffer (address)" : "another address";
+    }
+    const uint64_t avail = p && a >= p->lo && a < p->hi ? p->hi - a : 0;
+    const uint64_t take = avail < 64 ? avail : 64;
+    char head[33] = "";
+    if (take) dd_hex16(head, (const uint8_t *)(uintptr_t)a, take);
+    const uint64_t hashed = avail < n ? avail : n < DD_IMAGE_HASH_MAX ? n : DD_IMAGE_HASH_MAX;
+    uint64_t nonzero = 0, first_nonzero = UINT64_MAX;
+    for (uint64_t i = 0; i < hashed; i++) {
+        if (!((const uint8_t *)(uintptr_t)a)[i]) continue;
+        nonzero++;
+        if (first_nonzero == UINT64_MAX) first_nonzero = i;
+    }
+    snprintf(note, sizeof note,
+             "storage %u:c%u+%#x[%u]%s: address %#llx size %llu; pool %s (chunk %#llx-%#llx, dl %d zero_copy %d synced %d); bound %s range %llu; "
+             "guest hash %016llx over %llu (nonzero bytes %llu, first at %#llx) head %s; GPU copy %s",
+             dd_nvn_stage[stage], b->cbuf, off, k, b->is_written || b->is_atomic ? " WRITTEN" : "", (unsigned long long)a, (unsigned long long)n, p ? "found" : "NONE",
+             (unsigned long long)(p ? p->lo : 0), (unsigned long long)(p ? p->hi : 0), p ? p->dl : -1, p ? p->zero_copy : -1, p ? p->synced : -1,
+             bound, (unsigned long long)(dbuf ? e->addr.range : e->buffer.range),
+             (unsigned long long)(hashed ? dd_words_hash((const uint8_t *)(uintptr_t)a, hashed) : 0), (unsigned long long)hashed,
+             (unsigned long long)nonzero, (unsigned long long)(first_nonzero == UINT64_MAX ? 0 : first_nonzero), take ? head : "-",
+             hashed ? dd_pool_state(a, hashed) : "-");
+    dd_note(record, note);
+}
+
 static void dd_nvn_texture(dd_record *record, unsigned stage, unsigned ordinal,
                            const nvn_eden_bind *binding, uint32_t element, const eden_entry *entry, int dbuf) {
     const uint64_t host = eden_handle((int)stage, binding, element);
@@ -127,6 +226,7 @@ static void dd_nvn_texture(dd_record *record, unsigned stage, unsigned ordinal,
     dd_texture(record, dd_nvn_stage[stage], ordinal, handle, sampled ? si : DD_UNKNOWN, info.width,
                info.height, info.depth, info.format, info.levels, info.layers, info.type);
     if (texel) dd_nvn_texel_bytes(record, dd_nvn_stage[stage], ordinal, texture, entry, dbuf);
+    else dd_nvn_image_contents(record, dd_nvn_stage[stage], ordinal, texture);
     if (info.width == DD_UNKNOWN) dd_note(record, "bound texture view unavailable");
 }
 
@@ -136,7 +236,14 @@ static void dd_nvn_resources(dd_record *record, const nvn_eden_pipeline_info *pi
     for (uint32_t i = 0; i < pi->num_binds; ++i) {
         const nvn_eden_bind *binding = &pi->binds[i];
         const unsigned stage = binding->nvn_stage;
-        if (stage >= 5 || binding->kind == NVN_EB_SSBO) continue;
+        if (stage >= 5) continue;
+        if (binding->kind == NVN_EB_SSBO) {
+            for (uint32_t j = 0; j < binding->count; ++j) {
+                const uint64_t at = (uint64_t)binding->first_entry + j;
+                if (at < pi->num_entries && at < EDEN_MAXE) dd_nvn_storage(record, stage, binding, j, &entries[at], pi->descriptor_buffer);
+            }
+            continue;
+        }
         for (uint32_t j = 0; j < binding->count; ++j) {
             if (binding->first_entry >= pi->num_entries || j >= pi->num_entries - binding->first_entry ||
                 binding->first_entry + j >= EDEN_MAXE) {

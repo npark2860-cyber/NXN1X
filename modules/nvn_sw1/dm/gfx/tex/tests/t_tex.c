@@ -247,6 +247,24 @@ int main(void) {
               (unsigned long long)nvn_tex_level_offset(&d, 1), (unsigned long long)L.size);
     }
 
+    // One 64 KiB BC1 volume tile, encoded independently of the swizzler.
+    // MP4's TIC selects 4 GOB columns, 2 GOB rows and 16 slices.
+    {
+        nvn_texdesc d = {.target = 2, .format = 0x42, .flags = 0x20, .width = 128, .height = 64, .depth = 16, .levels = 1};
+        static const struct { unsigned offset, x_byte, block_y, z; } markers[] = {
+            {0x0200, 0, 8, 0}, {0x0400, 0, 0, 1}, {0x4000, 64, 0, 0}, {0xfff8, 248, 15, 15},
+        };
+        static uint8_t storage[65536], linear[65536];
+        for (unsigned i = 0; i < sizeof markers / sizeof *markers; i++)
+            memset(storage + markers[i].offset, (int)i + 1, 8);
+        CHECK(!nvn_deswizzle(&d, 0, 0, storage, linear, 256), "sparse BC1 volume deswizzle failed");
+        for (unsigned i = 0; i < sizeof markers / sizeof *markers; i++) {
+            size_t offset = (markers[i].z * 16 + markers[i].block_y) * 256 + markers[i].x_byte;
+            CHECK(!memcmp(linear + offset, storage + markers[i].offset, 8),
+                  "sparse BC1 block at %#x decoded at the wrong coordinates", markers[i].offset);
+        }
+    }
+
     printf("%s: %d/%d checks passed\n", fails ? "RED" : "all passed", checks - fails, checks);
     return fails ? 1 : 0;
 }

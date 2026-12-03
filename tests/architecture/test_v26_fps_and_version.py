@@ -573,18 +573,50 @@ def parse_callback_names() -> list[str]:
     return names
 
 
+def parse_zero_context_diff(diff_text: str) -> tuple[list[str], list[int]]:
+    """Removed lines and the new-side line numbers of added lines, from a `git diff -U0` of one file."""
+    removed: list[str] = []
+    added_lines: list[int] = []
+    new_line = 0
+    for line in diff_text.splitlines():
+        if line.startswith("@@"):
+            new_start = line.split("+", 1)[1].split(" ", 1)[0]
+            new_line = int(new_start.split(",", 1)[0])
+        elif line.startswith("+++") or line.startswith("---"):
+            continue
+        elif line.startswith("-"):
+            removed.append(line[1:])
+        elif line.startswith("+"):
+            added_lines.append(new_line)
+            new_line += 1
+    return removed, added_lines
+
+
+def camera_cut_line_ranges(lines: list[str]) -> list[tuple[int, int]]:
+    """1-based inclusive ranges of the v2.6.1 OoT DLSS camera cut: odl_camera_cut and its block in ootdl_dispatch."""
+    ranges: list[tuple[int, int]] = []
+    for i, text in enumerate(lines):
+        if text.startswith("// camera cut (Longshot"):
+            end = next(j for j in range(i, len(lines)) if lines[j] == "}")
+            ranges.append((i + 1, end + 1))
+        elif text == "        have_m = odl_reprojection(vp, prev, pc.m);":
+            end = next(j for j in range(i, len(lines)) if "the history starts again" in lines[j])
+            ranges.append((i + 1, end + 1))
+    return ranges
+
+
 class V26FpsAndVersionTests(unittest.TestCase):
     @unittest.skipUnless((BIN_DIR / "NXN1X.exe").is_file(), "NXN1X.exe not built yet")
     def test_exe_version_info_and_process_name_cleanup(self) -> None:
         info = query_pe_version_strings(BIN_DIR / "NXN1X.exe")
         self.assertEqual(info.get("FileDescription"), "NXN1X")
         self.assertEqual(info.get("ProductName"), "NXN1X")
-        self.assertEqual(info.get("FileVersion"), "2.6.0.0")
-        self.assertEqual(info.get("ProductVersion"), "2.6.0.0")
+        self.assertEqual(info.get("FileVersion"), "2.6.1.0")
+        self.assertEqual(info.get("ProductVersion"), "2.6.1.0")
         self.assertEqual(info.get("OriginalFilename"), "NXN1X.exe")
 
         scm_rev = (REPO_ROOT / "build/release/src/common/scm_rev.cpp").read_text(encoding="utf-8")
-        self.assertIn('#define BUILD_VERSION "2.6"', scm_rev)
+        self.assertIn('#define BUILD_VERSION "2.6.1"', scm_rev)
         self.assertIn('#define BUILD_FULLNAME "NXN1X"', scm_rev)
 
         main_cpp = (REPO_ROOT / "source/src/yuzu/main.cpp").read_text(encoding="utf-8")
@@ -669,11 +701,26 @@ class V26FpsAndVersionTests(unittest.TestCase):
             self.assertIn("SW2_DEFERRED_ACQ_OK", out)
 
     def test_oot_baseline_restored_and_wonder_defer_scoped(self) -> None:
+        # v2.6.1 (user-approved 12-03): gfx_vk_exec.c may differ from 7a1757e only by the OoT DLSS camera cut,
+        # i.e. the odl_camera_cut function and the DM_VK_OOT_DLSS_CUT block in ootdl_dispatch
+        exec_rel = "modules/nvn_sw2/dm/windows/gfx_vk_exec.c"
         exec_diff = subprocess.check_output(
-            ["git", "diff", "7a1757e", "--", "modules/nvn_sw2/dm/windows/gfx_vk_exec.c"],
+            ["git", "diff", "-U0", "7a1757e", "--", exec_rel],
             cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
         )
-        self.assertEqual(exec_diff, b"", "gfx_vk_exec.c must match verified 054bb87/7a1757e baseline byte-for-byte")
+        removed, added_lines = parse_zero_context_diff(exec_diff)
+        self.assertEqual(
+            removed,
+            ["        have_m = odl_reprojection(vp, prev, pc.m); }"],
+            "only the reprojection line may be replaced in gfx_vk_exec.c",
+        )
+        current = (REPO_ROOT / exec_rel).read_text(encoding="utf-8").splitlines()
+        allowed = camera_cut_line_ranges(current)
+        self.assertEqual(len(allowed), 2, "odl_camera_cut and its ootdl_dispatch block must both be present")
+        outside = [n for n in added_lines if not any(lo <= n <= hi for lo, hi in allowed)]
+        self.assertEqual(outside, [], "gfx_vk_exec.c lines changed outside the v2.6.1 camera cut")
 
         hle_c = (REPO_ROOT / "modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c").read_text(encoding="utf-8")
         self.assertIn("tid == 0x040015100B514001ULL", hle_c)
