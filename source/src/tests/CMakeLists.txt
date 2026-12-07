@@ -20,7 +20,7 @@ add_executable(tests
     common/undefined_fix.cpp
     common/unique_function.cpp
     core/core_timing.cpp
-    core/snapgo_compact_profile.cpp
+    core/nxn1x_go_compact_profile.cpp
     core/internal_network/network.cpp
     video_core/ampere_i2f.cpp
     video_core/ampere_lowering.cpp
@@ -48,13 +48,13 @@ add_test(NAME tests COMMAND tests)
 if(WIN32)
     # A status-only ABI fake validates the real boot snapshot without loading the
     # product host or touching the network/profile. Never place it in product bin.
-    add_library(snapgo_compact_test_host SHARED common/snapgo_compact_test_host.cpp)
-    target_include_directories(snapgo_compact_test_host PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    set_target_properties(snapgo_compact_test_host PROPERTIES PREFIX ""
+    add_library(nxn1x_go_compact_test_host SHARED common/nxn1x_go_compact_test_host.cpp)
+    target_include_directories(nxn1x_go_compact_test_host PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    set_target_properties(nxn1x_go_compact_test_host PROPERTIES PREFIX ""
         RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/../evidence/compact-totk")
     target_compile_definitions(tests PRIVATE
-        SNAPGO_COMPACT_TEST_HOST_PATH="$<TARGET_FILE:snapgo_compact_test_host>")
-    add_dependencies(tests snapgo_compact_test_host)
+        NXN1X_GO_COMPACT_TEST_HOST_PATH="$<TARGET_FILE:nxn1x_go_compact_test_host>")
+    add_dependencies(tests nxn1x_go_compact_test_host)
 endif()
 
 # needed for vma

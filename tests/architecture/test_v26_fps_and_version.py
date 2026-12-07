@@ -611,12 +611,12 @@ class V26FpsAndVersionTests(unittest.TestCase):
         info = query_pe_version_strings(BIN_DIR / "NXN1X.exe")
         self.assertEqual(info.get("FileDescription"), "NXN1X")
         self.assertEqual(info.get("ProductName"), "NXN1X")
-        self.assertEqual(info.get("FileVersion"), "2.6.1.0")
-        self.assertEqual(info.get("ProductVersion"), "2.6.1.0")
+        self.assertEqual(info.get("FileVersion"), "2.7.0.0")
+        self.assertEqual(info.get("ProductVersion"), "2.7.0.0")
         self.assertEqual(info.get("OriginalFilename"), "NXN1X.exe")
 
         scm_rev = (REPO_ROOT / "build/release/src/common/scm_rev.cpp").read_text(encoding="utf-8")
-        self.assertIn('#define BUILD_VERSION "2.6.1"', scm_rev)
+        self.assertIn('#define BUILD_VERSION "2.7"', scm_rev)
         self.assertIn('#define BUILD_FULLNAME "NXN1X"', scm_rev)
 
         main_cpp = (REPO_ROOT / "source/src/yuzu/main.cpp").read_text(encoding="utf-8")
@@ -701,26 +701,27 @@ class V26FpsAndVersionTests(unittest.TestCase):
             self.assertIn("SW2_DEFERRED_ACQ_OK", out)
 
     def test_oot_baseline_restored_and_wonder_defer_scoped(self) -> None:
-        # v2.6.1 (user-approved 12-03): gfx_vk_exec.c may differ from 7a1757e only by the OoT DLSS camera cut,
-        # i.e. the odl_camera_cut function and the DM_VK_OOT_DLSS_CUT block in ootdl_dispatch
+        # v2.6.1 + v2.7 (user-approved 12-07): OoT DLSS camera cut (odl_camera_cut and its ootdl_dispatch block)
+        # must stay intact and unmodified from 51807b3, and Yoshi's vsmir / pkg_level_upload must remain default-off.
         exec_rel = "modules/nvn_sw2/dm/windows/gfx_vk_exec.c"
-        exec_diff = subprocess.check_output(
-            ["git", "diff", "-U0", "7a1757e", "--", exec_rel],
+        current = (REPO_ROOT / exec_rel).read_text(encoding="utf-8").splitlines()
+        allowed = camera_cut_line_ranges(current)
+        self.assertEqual(len(allowed), 2, "odl_camera_cut and its ootdl_dispatch block must both be present")
+
+        exec_diff_from_261 = subprocess.check_output(
+            ["git", "diff", "-U0", "51807b3", "--", exec_rel],
             cwd=str(REPO_ROOT),
             text=True,
             encoding="utf-8",
         )
-        removed, added_lines = parse_zero_context_diff(exec_diff)
-        self.assertEqual(
-            removed,
-            ["        have_m = odl_reprojection(vp, prev, pc.m); }"],
-            "only the reprojection line may be replaced in gfx_vk_exec.c",
-        )
-        current = (REPO_ROOT / exec_rel).read_text(encoding="utf-8").splitlines()
-        allowed = camera_cut_line_ranges(current)
-        self.assertEqual(len(allowed), 2, "odl_camera_cut and its ootdl_dispatch block must both be present")
-        outside = [n for n in added_lines if not any(lo <= n <= hi for lo, hi in allowed)]
-        self.assertEqual(outside, [], "gfx_vk_exec.c lines changed outside the v2.6.1 camera cut")
+        _, added_since_261 = parse_zero_context_diff(exec_diff_from_261)
+        touched_oot_cut = [n for n in added_since_261 if any(lo <= n <= hi for lo, hi in allowed)]
+        self.assertEqual(touched_oot_cut, [], "OoT camera-cut / ootdl_dispatch lines must remain untouched from 2.6.1")
+
+        policy_c = (REPO_ROOT / "modules/nvn_sw2/dm/nxn1x/nvnh_policy.c").read_text(encoding="utf-8")
+        self.assertIn("v[NVNH_OPT_PKG_LEVEL_UPLOAD]    = 0;", policy_c)
+        self.assertIn("v[NVNH_OPT_VS_MIRROR]           = 0;", policy_c)
+        self.assertIn("0x0400245021D2C000ull", policy_c)
 
         hle_c = (REPO_ROOT / "modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c").read_text(encoding="utf-8")
         self.assertIn("tid == 0x040015100B514001ULL", hle_c)

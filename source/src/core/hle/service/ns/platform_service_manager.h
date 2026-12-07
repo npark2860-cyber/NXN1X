@@ -72,9 +72,22 @@ private:
                                           Out<bool> out_fonts_are_loaded, Out<u32> out_font_count,
                                           Set::LanguageCode language_code);
 
+    /// One entry of the Switch 2 built-in font list (pl:u 2020): the SDK reads the type from the
+    /// first byte, a flag from bit 0 of the second, the offset into the font shared memory from the
+    /// upper half of the first eight bytes and the size from the last four.
+    struct BuiltInFontEntry {
+        u8 type;
+        u8 flags;
+        u16 reserved;
+        u32 offset;
+        u32 size;
+    };
+    static_assert(sizeof(BuiltInFontEntry) == 0xC, "BuiltInFontEntry has the wrong size");
+
     void RequestLoadNxFont(HLERequestContext& ctx);
     void GetBuiltInFontSharedMemory(HLERequestContext& ctx);
     void GetBuiltInFontData(HLERequestContext& ctx);
+    void GetBuiltInFontDataList(HLERequestContext& ctx);
 
     struct Impl;
     std::unique_ptr<Impl> impl;

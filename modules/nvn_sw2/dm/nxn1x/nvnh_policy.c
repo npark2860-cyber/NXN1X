@@ -223,6 +223,17 @@ static const nvnh_game_profile_t g_game_profiles[] = {
             OPT_END,
         },
     },
+    {
+        .id        = 0x0400245021D2C000ull,
+        .name      = "Yoshi and the Mysterious Book",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_PKG_LEVEL_UPLOAD, 1 },   // streamed textures: old mips come by GPU copy, new ones by CPU; a whole upload put stale storage over the copied mips (black, rainbow Yoshis)
+            { NVNH_OPT_VS_MIRROR, 1 },          // its skinning vertex shader reads bone rows (texel buffer) and storage buffers per vertex: from imported memory 0.3-1.5 ms a 434k-index draw, from device-local copies 0.03-0.09 ms
+            OPT_END,
+        },
+    },
 };
 
 // Environment variable mapping for each policy option.
@@ -265,6 +276,8 @@ static const char *const g_opt_names[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_LIGHTING_SAMPLERS] = "oot_lighting_samplers",
     [NVNH_OPT_OOT_EAGER_POOLS] = "oot_eager_pools",
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "oot_join_replay_present",
+    [NVNH_OPT_PKG_LEVEL_UPLOAD]    = "pkg_level_upload",
+    [NVNH_OPT_VS_MIRROR]           = "vs_mirror",
 };
 
 static const char *const g_opt_env[NVNH_OPT_COUNT] = {
@@ -304,6 +317,8 @@ static const char *const g_opt_env[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_OCC_UNKNOWN_VISIBLE] = "NXN1X_OOT_OCC_UNKNOWN_VISIBLE",
     [NVNH_OPT_OOT_LIGHTING_SAMPLERS] = "NXN1X_OOT_LIGHTING_SAMPLERS",
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "NXN1X_OOT_JOIN_REPLAY_PRESENT",
+    [NVNH_OPT_PKG_LEVEL_UPLOAD]    = "NXN1X_PKG_LEVEL_UPLOAD",
+    [NVNH_OPT_VS_MIRROR]           = "NXN1X_VS_MIRROR",
 };
 
 // ---------------- Channel default builders (strictly separated) ----------------
@@ -347,6 +362,8 @@ static void policy_defaults_common(int v[NVNH_OPT_COUNT]) {
     v[NVNH_OPT_OOT_LIGHTING_SAMPLERS] = 0;
     v[NVNH_OPT_OOT_EAGER_POOLS] = 0;
     v[NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = 0;
+    v[NVNH_OPT_PKG_LEVEL_UPLOAD]    = 0;
+    v[NVNH_OPT_VS_MIRROR]           = 0;
 }
 static void policy_defaults_sw1(int v[NVNH_OPT_COUNT]) {
     policy_defaults_common(v);

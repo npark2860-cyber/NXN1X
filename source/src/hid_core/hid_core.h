@@ -22,7 +22,7 @@ namespace Core::HID {
 class EmulatedConsole;
 class EmulatedController;
 class EmulatedDevices;
-class SnapGoInputBridge;
+class Nxn1xGoInputBridge;
 } // namespace Core::HID
 
 namespace Core::HID {
@@ -47,7 +47,7 @@ public:
     EmulatedDevices* GetEmulatedDevices();
     const EmulatedDevices* GetEmulatedDevices() const;
 
-    SnapGoInputBridge& GoInput();
+    Nxn1xGoInputBridge& GoInput();
 
     void SetSupportedStyleTag(NpadStyleTag style_tag);
     NpadStyleTag GetSupportedStyleTag() const;
@@ -106,7 +106,7 @@ public:
     std::unique_ptr<EmulatedController> handheld;
     std::unique_ptr<EmulatedConsole> console;
     std::unique_ptr<EmulatedDevices> devices;
-    std::unique_ptr<SnapGoInputBridge> go_input;
+    std::unique_ptr<Nxn1xGoInputBridge> go_input;
     Kernel::KernelCore& kernel;
     NpadStyleTag supported_style_tag{NpadStyleSet::All};
     NpadIdType last_active_controller{NpadIdType::Handheld};

@@ -1223,7 +1223,7 @@ static uint64_t pool_release(uint64_t want, uint64_t idle, int now) {   // now: 
         for (int i = 0; i < g_npool; i++) { vkpool_t *p = &g_pool[i]; if (p->buf && (!g_rel_zc_only || p->zero_copy) && p->used + idle < g_nsubs && (!o || p->used < o->used)) o = p; }
         if (!o) break;
         uint64_t n = o->hi - o->lo;
-        if (now) { vkDestroyBuffer(V.dev, o->buf, NULL); if (o->mem) vkFreeMemory(V.dev, o->mem, NULL); if (o->mem2) vkFreeMemory(V.dev, o->mem2, NULL); }
+        if (now) { void vk_tbuf_forget(VkBuffer); vk_tbuf_forget(o->buf); vkDestroyBuffer(V.dev, o->buf, NULL); if (o->mem) vkFreeMemory(V.dev, o->mem, NULL); if (o->mem2) vkFreeMemory(V.dev, o->mem2, NULL); }
         else { vk_defer_free_buffer(o->buf, o->mem); if (o->mem2) vk_defer_free_buffer(VK_NULL_HANDLE, o->mem2); }   // (mem2: a sparse bridge's second piece, s29)
         if (o->zero_copy) g_zc_bytes -= n; else g_cp_bytes -= n;
         if (o->s48) { s48_unref(o->s48 - 1); o->s48 = 0; }   // NVN2: its range freed when no chunk holds it
@@ -1799,7 +1799,7 @@ static void hy_made_copy(vkpool_t *p, int zc) {   // pool_make_0 made p a copy i
 void vk_hy_request(uint64_t lo, uint64_t hi, uint64_t key, int why) {
     if (!pc_hybrid() || hi <= lo) return;
     pthread_mutex_lock(&g_hy_mu);
-    g_hy_req[why & 1]++;
+    g_hy_req[why == 1]++;   // (why 3, vsmir: counted with the storage requests)
     int had = 0; for (int i = 0; i < g_hy_nq && !had; i++) had = g_hy_q[i].lo <= lo && hi <= g_hy_q[i].hi;
     if (!had) { if (g_hy_nq < HY_MAXQ) { g_hy_q[g_hy_nq].lo = lo; g_hy_q[g_hy_nq].hi = hi; g_hy_q[g_hy_nq].key = key; g_hy_q[g_hy_nq].why = why; g_hy_nq++; } else g_hy_qfull++; }
     pthread_mutex_unlock(&g_hy_mu);
@@ -1818,7 +1818,7 @@ static void hy_convert(vkpool_t *p, uint64_t key, int why) {   // an imported ch
     if (!g_snaps && (g_snaps = calloc(SNAP_N, sizeof *g_snaps))) nvn_dirty_set_snap_hook(snap_hook);
     g_hy_chunks++; g_hy_bytes += n;
     static int nl; if (nl++ < 64) VKLOG("hybrid1: chunk %#llx +%#llx (backing %#llx) is a device-local copy from this submission on: %s, shader %016llx (%llu chunks, %.1f MB converted, %llu units)",
-        (unsigned long long)p->lo, (unsigned long long)n, (unsigned long long)hy_alias(p), why == 0 ? "a storage buffer its shader runs an atomic on" : why == 1 ? "a page a raw global memory write log of an atomic shader lists" : "it shares pages with a converted chunk",
+        (unsigned long long)p->lo, (unsigned long long)n, (unsigned long long)hy_alias(p), why == 0 ? "a storage buffer its shader runs an atomic on" : why == 1 ? "a page a raw global memory write log of an atomic shader lists" : why == 3 ? "a vertex shader reads what earlier GPU work in the submission wrote (vsmir)" : "it shares pages with a converted chunk",
         (unsigned long long)key, (unsigned long long)g_hy_chunks, g_hy_bytes / 1048576.0, (unsigned long long)g_hy_units);
 }
 static void hy_apply(void) {   // at a submission's start (mtl_sub_begin, the replay thread), before the copied pools' scan
@@ -1940,6 +1940,36 @@ static void pc_input_captured(vkpool_t *p, uint64_t off, uint64_t n) {
     }
     g_pc_inputs[g_pc_input_count++] = (pc_input_range){lo, hi};
 }
+// latesync (12-05, Yoshi and the Mysterious Book in hybrid mode): a chunk made during a submission (late) over a backing range another synced copy already shares
+// (pc_range: the same device-local memory and shadow) must not overwrite that memory with the game's pages whole. Bytes an earlier submission's GPU work wrote
+// there are not merged into the game's pages yet (stage2c merges after completion), so the whole copy put old bytes over them: objects drew from stale data.
+// The submission-start full sync waits for those merges (g_pc_drain); here the shared memory is synced like an incremental sync instead: only bytes where the
+// game's pages differ from the shared shadow (exact runs while a sharing chunk's GPU work is not merged, pool_sync_copy). Returns 1 when that sync was done
+static void pool_sync_copy(vkpool_t *p, uint64_t off, uint64_t n, int compare);
+static uint64_t g_late_shared, g_late_whole;
+static int late_shared_sync(vkpool_t *p, uint64_t size) {
+    if (!p->dl || !p->pcr) return 0;
+    const uint64_t al = hy_alias(p);
+    if (!al) return 0;
+    uint64_t wf = 0;
+    int live = 0;
+    for (int i = 0; i < g_npool; i++) {
+        const vkpool_t *q = &g_pool[i];
+        if (q == p || !q->dl || !q->synced || q->pcr != p->pcr) continue;
+        const uint64_t qa = hy_alias(q), qn = q->hi - q->lo;
+        if (!qa || qa >= al + size || al >= qa + qn) continue;
+        live = 1;
+        if (q->pc_wfence > wf) wf = q->pc_wfence;
+    }
+    if (!live) return 0;
+    p->synced = 1;
+    if (p->pc_wfence < wf) p->pc_wfence = wf;
+    pool_sync_copy(p, 0, size, 1);
+    const uint64_t c = ++g_late_shared;
+    if (c <= 4 || !(c & (c - 1))) VKLOG("latesync: chunk %#llx +%#llx made during a submission over a shared device-local copy: synced by difference, not whole (%llu such, %llu whole)",
+                                        (unsigned long long)p->lo, (unsigned long long)size, (unsigned long long)c, (unsigned long long)g_late_whole);
+    return 1;
+}
 static void pool_make_0(vkpool_t *p, int late);
 static void pool_make(vkpool_t *p, int late) {   // s47: timed
     uint64_t t = s47_on() ? s47_ns() : 0, a = p->lo, l = p->hi - p->lo; pool_make_0(p, late);
@@ -1984,8 +2014,11 @@ static void pool_make_0(vkpool_t *p, int late) {   // the chunk's buffer: import
             uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t st = nvn_dirty_now();
             if (!p->span && pool_tracked(p)) p->span = nvn_dirty_span(lo, size);   // (s28)
             if (p->span) nvn_dirty_protect(lo, size);
-            pc_input_captured(p, 0, size);
-            memcpy(p->shadow, lo, size); shadow_range(p, 0, size, 0); pc_upload(p, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->stamp0 = p->stamp = st; p->sync_epoch = g_pool_sync_epoch; g_shadow_pools = 1; if (t47c) s47_add(S47_COPY, s47_ns() - t47c); }
+            if (!late_shared_sync(p, size)) {   // latesync: a shared copy synced by difference
+                pc_input_captured(p, 0, size);
+                memcpy(p->shadow, lo, size); shadow_range(p, 0, size, 0); pc_upload(p, 0, size); g_sync_bytes += size; g_sync_full++; g_late_whole++;
+            }
+            p->synced = 1; p->stamp0 = p->stamp = st; p->sync_epoch = g_pool_sync_epoch; g_shadow_pools = 1; if (t47c) s47_add(S47_COPY, s47_ns() - t47c); }
     }
     if (zc) g_cp_bytes += size; else g_zc_bytes += size;
     static int nlog; static uint64_t mark = 256ull << 20; int big = g_zc_bytes + g_cp_bytes >= mark; if (big) mark += 256ull << 20;
@@ -2016,6 +2049,25 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     g_npool++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     pool_unlock();
     if (pool_lazy()) { static int nlog; if (nlog++ < 24) VKLOG("memory pool %p +%#llx: registered, its GPU buffer made at its first GPU use (r77; %.1f MB in pools)", mem, (unsigned long long)size, g_reg_bytes / 1048576.0); }
+}
+// DM_VK_CRUMBS (log only, at a device lost): whether the chunk with this buffer and serial is still in the pool table, and the chunk that holds [a, a+n) now.
+// Read without the pool lock: the report runs after the device is lost, where waiting on a writer could hang it
+int vk_crumbs_chunk_state(VkBuffer buf, uint64_t serial, uint64_t a, uint64_t n, uint64_t *now_lo, uint64_t *now_hi, VkBuffer *now_buf, uint64_t *now_serial) {
+    int live = 0;
+    *now_lo = *now_hi = *now_serial = 0; *now_buf = VK_NULL_HANDLE;
+    for (int i = 0; i < g_npool; i++) {
+        const vkpool_t *p = &g_pool[i];
+        if (p->buf == buf && p->serial == serial) live = 1;
+        if (a && a >= p->lo && a + (n ? n : 1) <= p->hi && !*now_buf) { *now_lo = p->lo; *now_hi = p->hi; *now_buf = p->buf; *now_serial = p->serial; }
+    }
+    return live;
+}
+uint64_t vk_crumbs_buf_serial(VkBuffer buf) {   // DM_VK_CRUMBS (log only): the serial of the chunk that owns buf now, 0 if none
+    uint64_t s = 0;
+    pool_rdlock();
+    for (int i = 0; i < g_npool && !s; i++) if (g_pool[i].buf == buf) s = g_pool[i].serial;
+    pool_unlock();
+    return s;
 }
 void mtl_pool_del(const void *mem) {
     pool_wrlock();
@@ -2414,16 +2466,28 @@ static void pool_diag_rev(vkpool_t *p, uint64_t off, uint64_t n) {   // before m
 // uploading the whole page put the copy's bytes back to the old ones (self-test T1, 18:37: x came out 1, not 2). Runs are never joined across bytes that are not
 // proven equal. One staging allocation and one copy command per 4 KB page with all of its runs
 static int pc_stage_regions(vkpool_t *p, const VkBufferCopy *rg, uint32_t nr, uint64_t total);
-static uint64_t g_pc_exact_runs, g_pc_exact_bytes, g_pc_exact_calls, g_pc_whole_calls;
+static uint64_t g_pc_exact_runs, g_pc_exact_bytes, g_pc_exact_calls, g_pc_whole_calls, g_pc_exact_joins;
+typedef struct { uint64_t lo, hi; } pc_guard;
+enum { PC_GUARD_MAX = 1024 };
+static int pc_guards_of(const vkpool_t *p, uint64_t off, uint64_t n, pc_guard *out);
+static int pc_gap_guarded(const pc_guard *g, int ng, uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < ng; i++) if (g[i].lo < hi && lo < g[i].hi) return 1;
+    return 0;
+}
 static void pc_sync_exact(vkpool_t *p, uint64_t off, uint64_t n) {
     if (shadow_range(p, off, n, 1) != VK_SUCCESS) { g_sync_inval_failed++; p->synced = 0; g_pc_drain = g_fence + 1; return; }   // (synced in full after the merges)
     const uint8_t *G = (const uint8_t *)(uintptr_t)p->lo; uint8_t *B = p->shadow; int touched = 0;
     enum { MAXR = 256 }; VkBufferCopy rg[MAXR];
+    // joinrun: two runs join across their equal bytes when no unmerged GPU write range covers those bytes (there the copy equals the shadow)
+    static _Thread_local pc_guard guards[PC_GUARD_MAX], page_guards[PC_GUARD_MAX];   // (one per thread: 32 KB is too much stack for a worker)
+    const int nguards = pc_guards_of(p, off, n, guards);
     for (uint64_t at = off, end = off + n; at < end;) {
         const uint64_t len = end - at < 4096 ? end - at : 4096;
         g_sync_cmp += len;
         if (!memcmp(B + at, G + at, (size_t)len)) { g_sync_same += len; at += len; continue; }
         uint32_t nr = 0; uint64_t total = 0;
+        int npg = 0;
+        if (nguards > 0) for (int i = 0; i < nguards; i++) if (guards[i].lo < at + len && at < guards[i].hi) page_guards[npg++] = guards[i];
         for (uint64_t x = at, e = at + len; x < e;) {
             // stage2c3: 8 bytes at a time to the next word holding a difference, then bytes only at the run's edges
             while (x + 8 <= e) { uint64_t g, b; memcpy(&g, G + x, 8); memcpy(&b, B + x, 8); if (g != b) break; x += 8; }
@@ -2443,6 +2507,10 @@ static void pc_sync_exact(vkpool_t *p, uint64_t off, uint64_t n) {
                 nr = 0; total = 0;
             }
             memcpy(B + x, G + x, (size_t)(y - x));
+            const uint64_t prev_end = nr ? rg[nr - 1].dstOffset + rg[nr - 1].size : 0;
+            if (nr && nguards >= 0 && !pc_gap_guarded(page_guards, npg, prev_end, x)) {
+                rg[nr - 1].size = y - rg[nr - 1].dstOffset; total += y - prev_end; g_pc_exact_bytes += y - prev_end; g_pc_exact_joins++; x = y; continue;
+            }
             rg[nr++] = (VkBufferCopy){0, x, y - x}; total += y - x; g_pc_exact_runs++; g_pc_exact_bytes += y - x; x = y;
         }
         if (nr && !pc_stage_regions(p, rg, nr, total)) { p->synced = 0; g_pc_drain = g_fence + 1; g_pc_lost++; return; }
@@ -2784,10 +2852,10 @@ void vk_pools_sync(VkCommandBuffer cb) {
                     (unsigned long long)(g_pc_pre_n - a0), (g_pc_pre_bytes - a1) / 1048576.0, (g_pc_post_bytes - a2) / 1048576.0, (unsigned long long)(g_pc_as_mg - a3), (unsigned long long)(g_pc_as_cpu - a4),
                     (unsigned long long)(g_pc_as_rec - a5), (unsigned long long)(g_pc_as_drop - a6), (unsigned long long)(g_pc_drains - a7));
                 a0 = g_pc_pre_n; a1 = g_pc_pre_bytes; a2 = g_pc_post_bytes; a3 = g_pc_as_mg; a4 = g_pc_as_cpu; a5 = g_pc_as_rec; a6 = g_pc_as_drop; a7 = g_pc_drains;
-                static uint64_t x0, x1, x2, x3;   // stage2c3
-                VKLOG("stage2c3, last 120 submissions: dirty runs captured as exact byte runs (a GPU write on the chunk not merged yet) %llu (%llu runs, %.2f MB), as whole 4 KB pages %llu",
-                    (unsigned long long)(g_pc_exact_calls - x0), (unsigned long long)(g_pc_exact_runs - x1), (g_pc_exact_bytes - x2) / 1048576.0, (unsigned long long)(g_pc_whole_calls - x3));
-                x0 = g_pc_exact_calls; x1 = g_pc_exact_runs; x2 = g_pc_exact_bytes; x3 = g_pc_whole_calls;
+                static uint64_t x0, x1, x2, x3, x4;   // stage2c3
+                VKLOG("stage2c3, last 120 submissions: dirty runs captured as exact byte runs (a GPU write on the chunk not merged yet) %llu (%llu runs, %.2f MB), as whole 4 KB pages %llu; joinrun: equal-byte gaps joined (no unmerged GPU write in them) %llu",
+                    (unsigned long long)(g_pc_exact_calls - x0), (unsigned long long)(g_pc_exact_runs - x1), (g_pc_exact_bytes - x2) / 1048576.0, (unsigned long long)(g_pc_whole_calls - x3), (unsigned long long)(g_pc_exact_joins - x4));
+                x0 = g_pc_exact_calls; x1 = g_pc_exact_runs; x2 = g_pc_exact_bytes; x3 = g_pc_whole_calls; x4 = g_pc_exact_joins;
                 { void nvn_dirty_mp_stats(uint64_t *, uint64_t *, uint64_t *); void nvn_dirty_stats(uint64_t *, uint64_t *);   // stage2b
                   static uint64_t t0, c0, ns0, f0, v0, v1, v2, v3, v4, v5, v6; uint64_t calls, pages, ns, faults, preps, t = now_ns();
                   nvn_dirty_mp_stats(&calls, &pages, &ns); nvn_dirty_stats(&faults, &preps); const double sec = t0 ? (double)(t - t0) / 1e9 : 0;
@@ -3090,6 +3158,26 @@ static int pc_stage_regions(vkpool_t *p, const VkBufferCopy *rg, uint32_t nr, ui
     vk_up_unlock();
     g_pc_up_bytes += total; g_pc_up_n++;
     return 1;
+}
+// joinrun: the write ranges (pce) of the open submission and of every submission not merged yet that reach [off, off + n) of p, in p's offsets. A chunk sharing p's
+// device-local copy counts through its shadow offset. -1 when they do not fit: then no run joins
+static int pc_guards_of(const vkpool_t *p, uint64_t off, uint64_t n, pc_guard *out) {
+    const uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); int ng = 0;
+    for (int si = 0; si < NSLOT; si++) {
+        const vksub_t *s = &g_slot[si];
+        if (si != g_cur && (!s->fence || s->fence <= done)) continue;
+        for (int i = 0; i < s->npce; i++) {
+            const struct pce *e = &s->pce[i];
+            if (e->pi >= g_npool) continue;
+            const vkpool_t *w = &g_pool[e->pi];
+            if (w->serial != e->serial || (w != p && (!p->pcr || w->pcr != p->pcr))) continue;
+            const int64_t lo = (int64_t)(w->soff + e->off) - (int64_t)p->soff, hi = lo + (int64_t)e->n;
+            if (hi <= (int64_t)off || lo >= (int64_t)(off + n)) continue;
+            if (ng == PC_GUARD_MAX) return -1;
+            out[ng++] = (pc_guard){lo < (int64_t)off ? off : (uint64_t)lo, hi > (int64_t)(off + n) ? off + n : (uint64_t)hi};
+        }
+    }
+    return ng;
 }
 // A pre copy of [off, off + n) of chunk g_pool[pi] for the open submission, in the upload buffer of the part being recorded (it runs after that part's uploads and
 // before its GPU work). Skipped when an entry of this submission already holds the range (its pre was taken before any of this submission's work on it)
@@ -4914,7 +5002,8 @@ uint64_t vk_image_release_completed(VkImage image, VkDeviceMemory memory, void *
     pthread_mutex_unlock(&g_imgblk_mu); free(s);
     return freed;
 }
-void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m); }
+void vk_tbuf_forget(VkBuffer);   // gfx_vk_tex.c
+void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { vk_tbuf_forget(b); df_add(0, (void *)b, (void *)m); }   // its texel views first
 void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub); }
 void img_sub_free_(void *s) { img_sub_free((imgsub *)s); }
 void vk_defer_free_image(VkImage i, VkDeviceMemory m) { df_add(1, (void *)i, (void *)m); }
@@ -4995,6 +5084,43 @@ static void drain_request(void) {
     g_drq = 1; pthread_cond_signal(&g_drq_cv); pthread_mutex_unlock(&g_drq_mu);
 }
 #endif
+// gpuprobe (NXN1X_GPU_PROBE=1, log only): a fixed 16 MB copy between two device-local buffers at the start of every submission, timed on the GPU. When its time
+// rises with the frame's GPU time, the whole GPU is slower (clocks or memory contention); when it stays flat, the frame's own work is slower
+enum { GP_BYTES = 16 << 20, GP_LOG = 240 };
+static int g_gp_on = -1, g_gp_ok, g_gp_rec[16]; static VkQueryPool g_gp_q; static VkBuffer g_gp_b; static VkDeviceMemory g_gp_m; static double g_gp_ms[GP_LOG]; static int g_gp_n;
+static int gp_on(void) {
+    if (g_gp_on >= 0) return g_gp_ok;
+    const char *e = getenv("NXN1X_GPU_PROBE"); g_gp_on = e && *e && *e != '0'; if (!g_gp_on) return 0;
+    VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 32};
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 2ull * GP_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vkCreateQueryPool(V.dev, &qi, NULL, &g_gp_q) != VK_SUCCESS || vkCreateBuffer(V.dev, &bi, NULL, &g_gp_b) != VK_SUCCESS) { VKLOG("gpuprobe: off (no query pool or buffer)"); return 0; }
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, g_gp_b, &req);
+    const uint32_t type = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, type};
+    if (type == UINT32_MAX || vkAllocateMemory(V.dev, &ai, NULL, &g_gp_m) != VK_SUCCESS || vkBindBufferMemory(V.dev, g_gp_b, g_gp_m, 0) != VK_SUCCESS) { VKLOG("gpuprobe: off (no device-local memory)"); return 0; }
+    g_gp_ok = 1; VKLOG("gpuprobe: a 16 MB device-local copy timed at the start of every submission (NXN1X_GPU_PROBE)");
+    return 1;
+}
+static int gp_cmp(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static void gp_read(int slot) {   // after slot_recycle: that slot's last probe has run
+    if (!gp_on() || slot >= 16 || !g_gp_rec[slot]) return;
+    g_gp_rec[slot] = 0; uint64_t t[2];
+    if (vkGetQueryPoolResults(V.dev, g_gp_q, 2 * (uint32_t)slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    g_gp_ms[g_gp_n++] = (double)(t[1] - t[0]) * V.props.limits.timestampPeriod / 1e6;
+    if (g_gp_n < GP_LOG) return;
+    qsort(g_gp_ms, GP_LOG, sizeof *g_gp_ms, gp_cmp);
+    VKLOG("gpuprobe: 16 MB copy over the last %d submissions: min %.3f, 10%% %.3f, median %.3f, 90%% %.3f, max %.3f ms", GP_LOG, g_gp_ms[0], g_gp_ms[GP_LOG / 10], g_gp_ms[GP_LOG / 2], g_gp_ms[GP_LOG * 9 / 10], g_gp_ms[GP_LOG - 1]);
+    g_gp_n = 0;
+}
+static void gp_record(VkCommandBuffer cb, int slot) {
+    if (!gp_on() || slot >= 16) return;
+    const VkBufferCopy r = {0, GP_BYTES, GP_BYTES};
+    vkCmdResetQueryPool(cb, g_gp_q, 2 * (uint32_t)slot, 2);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_gp_q, 2 * (uint32_t)slot);
+    vkCmdCopyBuffer(cb, g_gp_b, g_gp_b, 1, &r);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_gp_q, 2 * (uint32_t)slot + 1);
+    g_gp_rec[slot] = 1;
+}
 void mtl_sub_begin(void) {
     ss_begin();   // s15
     vk_init();
@@ -5041,6 +5167,7 @@ void mtl_sub_begin(void) {
     nvn_pwait_enter(6, "replay: a submission slot (slot_recycle, the GPU)");   // pwait
     slot_recycle(s);
     nvn_pwait_leave(6);   // pwait
+    gp_read(g_cur);   // gpuprobe
     vk_f0_end(&slot_wait, 0);
     s->f0 = diag; g_f0_sub = &s->f0;
     if (rd) vk_rd_mark(2);   // replaydiag: submission lock, slot_recycle
@@ -5100,8 +5227,11 @@ void mtl_sub_begin(void) {
     if (rd) vk_rd_mark(6);   // replaydiag: copied-pool wait and sync
     g_nsubs++; pool_budget();   // r78
     if (g_nsubs % 120 == 0) hy_report();   // hybrid1 (diagnostic lines, every mode)
+    if (g_nsubs % 120 == 0) { void vk_stgimp_report(void); vk_stgimp_report(); }   // stgimp (log only)
+    { void vk_drawtime_poll(void); vk_drawtime_poll(); }   // drawtime (log only)
     if (rd) vk_rd_mark(7);   // replaydiag: pool_budget, hy_report
     if (g_tsq) { vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2); vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur); }
+    gp_record(s->main, g_cur);   // gpuprobe
     g_ptn[g_cur] = 0;
     g_pt_open[g_cur] = 0;
     gpupart_begin(s);   // gpupart

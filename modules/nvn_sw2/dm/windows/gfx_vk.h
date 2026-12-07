@@ -326,6 +326,8 @@ struct vkimg {
     uint64_t pkg_stamp; const void *pkg_span; uint64_t pkg_seen; uint64_t pkg_sgen;   // pkg_sgen: NVN2, the page-table generation at the upload of a texture in a vmode-2 pool
     uint64_t pkg_vhash, pkg_vframe;   // s24 (gfx_vk_tex.c pkg_verify): sampled words of its storage at the upload, and the present it was last checked at
     uint64_t pkg_tser;   // s27 (gfx_vk_tex.c): the texture object (serial) its storage was last uploaded or checked for
+    uint64_t pkg_lvhash[16];   // pkg_level_upload (gfx_vk_tex.c): sampled words of each mip level's storage at the last upload
+    uint64_t s24_fhash;   // diagnostic (gfx_vk_tex.c DM_VK_S24_FULL): every word of its storage at the upload
     nvn_texdesc pkg_d;              // r44: the description it was uploaded with (DM_VK_TEXDUMP raw blocks)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released; uint64_t cc_ser;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep); cc_ser: r73, the last serial cpu_first_use looked at
     uint64_t no_pkg_ser, no_pkg_cwgen;   // lock-free fast path in vk_tex: non-packaged serial verified at g_cw_gen
@@ -356,6 +358,7 @@ vkimg_t *vk_tex_peek(const tex_t *t);                            // NVN2 diagnos
 void vk_tex_gpu_mark(const tex_t *t);
 void vk_tex_content_changed(vkimg_t *im); // conservative write invalidation, including uploads/copies/attachments
 VkImageView vk_tbuf_rows_view(const tex_t *t);
+VkBufferView vk_tbuf_view_in(const tex_t *t, VkBuffer b, VkDeviceSize off);   // vsmir: the texel range viewed in a device-local mirror (gfx_vk_tex.c)
 VkBufferView vk_tbuf_copy_view(const tex_t *t);   // r75: a texture buffer below the texel-buffer alignment, through an aligned copy
 void vk_defer_free_bview(VkBufferView v);   // r75   // r74: a texture buffer as 2D rows of NVN_TBUF_ROW texels (gfx_vk_tex.c)   // r72: the GPU wrote this texture (an attachment, a storage image, a copy or clear destination): mtl_tex_gpu_owned
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)

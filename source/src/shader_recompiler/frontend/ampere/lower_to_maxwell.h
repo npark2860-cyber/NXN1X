@@ -43,6 +43,8 @@ struct LoweredProgram {
     // UR28 and up seen without a mirror: lowering again with this many registers below R216
     // reserved for them (even, so pairs stay adjacent) maps them.
     u32 high_uniform_registers{};
+    // LDG with a load predicate (zero where it is false), counted for the lowering's log line
+    u32 predicated_global_loads{};
     u32 error_offset{};
     std::string_view error;
 
@@ -52,6 +54,16 @@ struct LoweredProgram {
 // Lower only operations whose semantics are representable by the existing
 // Maxwell frontend. These are new instructions, not reinterpretations of the
 // native bytes. Scheduling/control words are added by the environment adapter.
+// NXN1X_LDG_PRED=0 restores the lowering from before the uniform form's load predicate was
+// honoured (register form staged in R248, uniform form loading unconditionally), for A/B runs.
+inline bool GlobalLoadPredicateEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("NXN1X_LDG_PRED");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+}
+
 inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 high_uniforms,
                                         LoweringOptions options = {}) {
     const bool geometry_stage = options.geometry, compact_matrix = options.tensor;
@@ -2362,10 +2374,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     address = 250;
                 }
             }
-            if (opcode == 0x381 && insn.Bits(64, 4)) {
-                // Load predicate (from Orchid): a false one returns zero without reading memory.
-                // Its index is reverse encoded (7-P), independently of the execution predicate.
-                // Staged in R248+ so the zero fill cannot clobber an aliased address register.
+            if (!GlobalLoadPredicateEnabled() && opcode == 0x381 && insn.Bits(64, 4)) {
                 if (native_predicate != 7) {
                     relocations.push_back({static_cast<u32>(result.instructions.size()), index + 1});
                     emit(0xe24000000000000fULL | (u64{native_predicate ^ 8U} << 16));
@@ -2382,6 +2391,34 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                         emit(0x5c98000000000000ULL | predicate | (dest + i) |
                              (u64{248 + i} << 20) | (u64{15} << 39));
                 }
+                break;
+            }
+            if (GlobalLoadPredicateEnabled() && insn.Bits(64, 4)) {
+                // Load predicate (from Orchid), in both forms: a false one returns zero without
+                // reading memory. Its index is reverse encoded (7-P), independently of the
+                // execution predicate. Unreal Engine 5.4 bounds-checks its scene reads with the
+                // uniform form (LDG.P R5, [R5 + UR4]); without the predicate those read past
+                // the table.
+                if (native_predicate != 7) {
+                    relocations.push_back({static_cast<u32>(result.instructions.size()), index + 1});
+                    emit(0xe24000000000000fULL | (u64{native_predicate ^ 8U} << 16));
+                    predicate = u64{7} << 16;
+                }
+                ++result.predicated_global_loads;
+                const u32 components = size < 4 ? 1U : 1U << (size - 4);
+                const u32 load_predicate = (7 - insn.Bits(64, 3)) | (insn.Bits(67, 1) << 3);
+                // The zeros and the load take opposite predicates, so the zeros never clobber an
+                // address register the destination aliases (R250 for a uniform base, R0 in
+                // LDG.128 R0, [R0.64]) before the load reads it.
+                if (dest != 255) {
+                    for (u32 i = 0; i < components; ++i) {
+                        emit(0x0100000000000000ULL | (u64{load_predicate ^ 8U} << 16) | (dest + i) |
+                             (u64{15} << 12));
+                    }
+                }
+                emit(0xeed0000000000000ULL | (u64{load_predicate} << 16) | dest |
+                     (u64{address} << 8) | (u64{insn.Bits(40, 24)} << 20) |
+                     (u64{1} << 45) | (u64{scoped_descriptor} << 46) | (u64{size} << 48));
                 break;
             }
             emit(base(0xeed0000000000000ULL) | (u64{address} << 8) |

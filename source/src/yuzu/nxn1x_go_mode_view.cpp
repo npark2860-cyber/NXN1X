@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "yuzu/snap_go_mode_view.h"
+#include "yuzu/nxn1x_go_mode_view.h"
 
 #include <QFrame>
 #include <QHBoxLayout>
@@ -7,21 +7,21 @@
 #include <QPixmap>
 #include <QVBoxLayout>
 
-SnapGoModeView::SnapGoModeView(Style style, QWidget* parent) : QWidget(parent) {
+Nxn1xGoModeView::Nxn1xGoModeView(Style style, QWidget* parent) : QWidget(parent) {
     const bool pairing = style == Style::PairingIdle;
-    setObjectName(pairing ? QStringLiteral("snapGoPairingIdle") : QStringLiteral("snapGoPlayingScreen"));
+    setObjectName(pairing ? QStringLiteral("nxn1xGoPairingIdle") : QStringLiteral("nxn1xGoPlayingScreen"));
     setAttribute(Qt::WA_StyledBackground, true);
     setFocusPolicy(Qt::NoFocus);
     setStyleSheet(QStringLiteral(
-        "#snapGoPlayingScreen { background: #20252B; }"
-        "#snapGoPairingIdle { background: #292F36; border-radius: 12px; }"
+        "#nxn1xGoPlayingScreen { background: #20252B; }"
+        "#nxn1xGoPairingIdle { background: #292F36; border-radius: 12px; }"
         "QLabel { color: #F3F6FA; background: transparent; border: none; }"
-        "QLabel#snapGoTitle { font-size: %1px; font-weight: 600; }"
-        "QLabel#snapGoStatus { color: #00A8FF; font-size: %2px; }"
-        "QLabel#snapGoSubtitle { color: #ADB7C2; font-size: %3px; }"
-        "QLabel#snapGoQuality { color: #ADB7C2; font-size: 12px; }"
-        "QFrame#snapGoRedAccent { background: #F7192A; border: none; }"
-        "QFrame#snapGoBlueAccent { background: #00A8FF; border: none; }")
+        "QLabel#nxn1xGoTitle { font-size: %1px; font-weight: 600; }"
+        "QLabel#nxn1xGoStatus { color: #00A8FF; font-size: %2px; }"
+        "QLabel#nxn1xGoSubtitle { color: #ADB7C2; font-size: %3px; }"
+        "QLabel#nxn1xGoQuality { color: #ADB7C2; font-size: 12px; }"
+        "QFrame#nxn1xGoRedAccent { background: #F7192A; border: none; }"
+        "QFrame#nxn1xGoBlueAccent { background: #00A8FF; border: none; }")
                       .arg(pairing ? 24 : 30).arg(18).arg(15));
 
     auto* root = new QVBoxLayout(this);
@@ -36,7 +36,7 @@ SnapGoModeView::SnapGoModeView(Style style, QWidget* parent) : QWidget(parent) {
     column->setSpacing(pairing ? 10 : 14);
 
     auto* logo = new QLabel(this);
-    logo->setObjectName(QStringLiteral("snapGoLogo"));
+    logo->setObjectName(QStringLiteral("nxn1xGoLogo"));
     const int logo_size = pairing ? 112 : 160;
     logo->setFixedSize(logo_size, logo_size);
     logo->setAlignment(Qt::AlignCenter);
@@ -45,31 +45,31 @@ SnapGoModeView::SnapGoModeView(Style style, QWidget* parent) : QWidget(parent) {
     column->addWidget(logo, 0, Qt::AlignHCenter);
 
     auto* title = new QLabel(this);
-    title->setObjectName(QStringLiteral("snapGoTitle"));
+    title->setObjectName(QStringLiteral("nxn1xGoTitle"));
     title->setAccessibleName(QStringLiteral("NXN1X Go mode"));
     title->setText(QStringLiteral("NXN1X Go"));
     column->addWidget(title, 0, Qt::AlignHCenter);
     auto* mode = new QLabel(QStringLiteral("mode"), this);
-    mode->setObjectName(QStringLiteral("snapGoQuality"));
+    mode->setObjectName(QStringLiteral("nxn1xGoQuality"));
     column->addWidget(mode, 0, Qt::AlignHCenter);
     status = new QLabel(pairing ? tr("휴대폰 연결 대기 중") : tr("휴대폰으로 플레이 중"), this);
-    status->setObjectName(QStringLiteral("snapGoStatus"));
+    status->setObjectName(QStringLiteral("nxn1xGoStatus"));
     column->addWidget(status, 0, Qt::AlignHCenter);
     auto* subtitle = new QLabel(pairing ? tr("휴대폰과 PC를 연결합니다") : tr("게임은 PC에서 실행되고 있습니다"), this);
-    subtitle->setObjectName(QStringLiteral("snapGoSubtitle"));
+    subtitle->setObjectName(QStringLiteral("nxn1xGoSubtitle"));
     subtitle->setWordWrap(true);
     subtitle->setAlignment(Qt::AlignCenter);
     column->addWidget(subtitle);
 
     auto* quality = new QLabel(QStringLiteral("720p · 1280 × 720"), this);
-    quality->setObjectName(QStringLiteral("snapGoQuality"));
+    quality->setObjectName(QStringLiteral("nxn1xGoQuality"));
     {
         column->addSpacing(5);
         column->addWidget(quality, 0, Qt::AlignHCenter);
         auto* accents = new QHBoxLayout;
         accents->setSpacing(4);
         accents->addStretch();
-        for (const auto* name : {"snapGoRedAccent", "snapGoBlueAccent"}) {
+        for (const auto* name : {"nxn1xGoRedAccent", "nxn1xGoBlueAccent"}) {
             auto* accent = new QFrame(this);
             accent->setObjectName(QString::fromLatin1(name));
             accent->setFixedSize(26, 3);
@@ -85,7 +85,7 @@ SnapGoModeView::SnapGoModeView(Style style, QWidget* parent) : QWidget(parent) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
-void SnapGoModeView::SetWaitingConnected(bool connected) {
+void Nxn1xGoModeView::SetWaitingConnected(bool connected) {
     const auto text = connected ? tr("휴대폰이 연결되었습니다") : tr("휴대폰 연결 대기 중");
     if (status->text() != text) status->setText(text);
 }

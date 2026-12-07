@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.6.1
+# NXN1X 2.7
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -29,6 +29,7 @@ NXN1X는 이 기기를 기준으로 NCE(게임 ARM64 코드를 직접 실행)와
 | CPU | Windows NCE: 게임 ARM64 코드를 직접 실행. x18·FPCR 처리, 패처, 크래시 링 |
 | GPU | NVN 호스트 레이어 → Vulkan 리플레이, Eden 파이프라인. Switch 2(NVN2)의 Ampere 셰이더를 Maxwell IR로 낮춰 변환 |
 | 업스케일 | NVIDIA DLSS SR (Streamline), 게임의 NVN2 DLSS 호출을 실제 DLSS로 처리 |
+| 뉴럴 렌더링 | NVIDIA DLSS 5 (3D-Guided Neural Rendering, NGX Feature 18; `Shift+F7` 실행 중 토글, 3D Depth/MV + Synthetic Feeder 폴백) |
 | 프레임 생성 | DLSS-G, 광학 보간(F10으로 실행 중 토글) |
 | 게임 파일 | NUP(SPEC v1), NSP/XCI/NCA, 덤프 폴더(`exefs/` + `romfs/`), 폴더 → NUP 변환기 `host/scripts/make_nup.py` |
 | 기본 해상도 | Switch 2 게임은 1x (게임별 설정이 우선) |
@@ -63,6 +64,7 @@ ninja -C build/release
 - [2.5.1 핫픽스 (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 마우스 모드(레드 데드 리뎀션 조준), 마리오 테니스 피버 벽, 대재앙의 시대 2X 가로줄
 - [2.6 변경 사항 (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): Switch 1/2 NVN 백엔드 DLL 분리, 파이어 엠블렘 만자천홍 60 FPS, 마리오 원더 S2 지연 acquire, Switch 1 호환성 및 정상 종료 개선
 - [2.6.1 변경 사항 (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): 메트로이드 프라임 4 텍스처·타이틀 무비·폴더 실행, 오카리나 S2 DLSS 카메라 컷과 링크 칼집·팔다리 모션
+- [2.7 변경 사항 (2026-12-07)](docs/RELEASE_2026-12-07_2.7.md): NVIDIA DLSS 5 뉴럴 렌더링, 요시와 신비한 책·커비 에어 라이더스·커비 디스커버리 S2 수정, Ampere LDG predicate 보존, NXN1X Go SDR 전환 및 명칭 정리
 - 설계 문서: [`design/`](design/)
 
 ## 라이선스
@@ -73,7 +75,7 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.6.1 (English)
+# NXN1X 2.7 (English)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
@@ -100,6 +102,7 @@ NXN1X is built around this device: NCE (game ARM64 code runs directly), an NVN h
 | CPU | Windows NCE: game ARM64 code runs natively; x18 / FPCR handling, patcher, crash ring |
 | GPU | NVN host layer → Vulkan replay with Eden pipelines; Switch 2 (NVN2) Ampere shaders lowered to Maxwell IR |
 | Upscaling | NVIDIA DLSS SR through Streamline; the game's NVN2 DLSS calls run real DLSS |
+| Neural rendering | NVIDIA DLSS 5 (3D-Guided Neural Rendering, NGX Feature 18; `Shift+F7` live toggle, 3D Depth/MV + Synthetic Feeder fallback) |
 | Frame generation | DLSS-G and optical interpolation (F10 toggles it while running) |
 | Game files | NUP (SPEC v1), NSP/XCI/NCA, dump folders (`exefs/` + `romfs/`), folder → NUP packer `host/scripts/make_nup.py` |
 | Default resolution | Switch 2 games at 1x (a per-game setting wins) |
@@ -134,6 +137,7 @@ Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (lo
 - [2.5.1 hotfix (2026-11-29)](docs/RELEASE_2026-11-29_2.5.1.md): Switch 2 mouse mode (Red Dead Redemption aiming), Mario Tennis Fever walls, Age of Calamity 2X lines
 - [2.6 changes (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): modular Switch 1/2 NVN backend DLLs, Fire Emblem Fortune's Weave 60 FPS patch, Mario Wonder S2 deferred acquire, Switch 1 fixes and clean shutdown
 - [2.6.1 changes (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): Metroid Prime 4 textures, title movie and folder boot, Ocarina S2 DLSS camera cuts and Link's sheath/limb motion
+- [2.7 changes (2026-12-07)](docs/RELEASE_2026-12-07_2.7.md): NVIDIA DLSS 5 Neural Rendering, Yoshi and the Mysterious Book / Kirby Air Riders / Kirby Forgotten Land S2 fixes, Ampere LDG load predicates, NXN1X Go SDR fallback and naming cleanup
 - Design documents: [`design/`](design/)
 
 ## License

@@ -21,7 +21,7 @@ IDisplayController::IDisplayController(Core::System& system_, std::shared_ptr<Ap
         {3, &IDisplayController::StubReplyZeroed, "GetCallerAppletCaptureImage"},
         {4, &IDisplayController::StubReplyZeroed, "UpdateCallerAppletCaptureImage"},
         {5, D<&IDisplayController::GetLastForegroundCaptureImageEx>, "GetLastForegroundCaptureImageEx"},
-        {6, &IDisplayController::StubReplyZeroed, "GetLastApplicationCaptureImageEx"},
+        {6, D<&IDisplayController::GetLastApplicationCaptureImageEx>, "GetLastApplicationCaptureImageEx"},
         {7, D<&IDisplayController::GetCallerAppletCaptureImageEx>, "GetCallerAppletCaptureImageEx"},
         {8, D<&IDisplayController::TakeScreenShotOfOwnLayer>, "TakeScreenShotOfOwnLayer"},
         {9, &IDisplayController::StubReplyZeroed, "CopyBetweenCaptureBuffers"},
@@ -53,6 +53,13 @@ IDisplayController::IDisplayController(Core::System& system_, std::shared_ptr<Ap
 IDisplayController::~IDisplayController() = default;
 
 Result IDisplayController::GetLastForegroundCaptureImageEx(
+    Out<bool> out_was_written, OutBuffer<BufferAttr_HipcMapAlias> out_image_data) {
+    LOG_WARNING(Service_AM, "(STUBBED) called");
+    *out_was_written = true;
+    R_SUCCEED();
+}
+
+Result IDisplayController::GetLastApplicationCaptureImageEx(
     Out<bool> out_was_written, OutBuffer<BufferAttr_HipcMapAlias> out_image_data) {
     LOG_WARNING(Service_AM, "(STUBBED) called");
     *out_was_written = true;

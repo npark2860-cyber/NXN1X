@@ -67,6 +67,8 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_cache.h"
+#include "video_core/frame_draw_diag.h"
+#include "video_core/last_work_diag.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -808,12 +810,106 @@ void RasterizerVulkan::EmuCbDump(const GraphicsPipeline* pipeline, u32 num_verti
     }
 }
 
+// frmdiag values (NXN1X_FRAME_DRAW_DIAG_VALUES=1 with NXN1X_FRAME_DRAW_DIAG, log only): for each
+// draw of a dumped frame, what the game's memory holds for it: the first indices, the first
+// vertices of every enabled stream and the first words of the vertex and fragment constant buffers.
+void RasterizerVulkan::LogFrameDrawValues(u32 num_vertices, u32 num_instances, bool is_indexed) {
+    namespace Diag = VideoCommon::FrameDrawDiag;
+    constexpr u32 MaxDrawsPerFrame = 400;
+    constexpr size_t MaxVertexBytes = 48;
+    constexpr size_t ShownVertices = 4;
+    constexpr size_t ShownWords = 16;
+    constexpr size_t HashedBytes = 4096;
+    const u64 frame = Diag::shown_frames.load(std::memory_order_relaxed);
+    const u32 draw = Diag::draws_in_frame.load(std::memory_order_relaxed) - 1;
+    if (draw >= MaxDrawsPerFrame) {
+        return;
+    }
+    const auto& regs = maxwell3d->regs;
+    const auto& draw_state = maxwell3d->draw_manager.draw_state;
+    std::array<u32, ShownVertices> indices{0, 1, 2, 3};
+    std::string index_text = "not indexed";
+    if (is_indexed) {
+        const auto& index_buffer = draw_state.index_buffer;
+        const size_t index_size = index_buffer.FormatSizeInBytes();
+        const GPUVAddr index_address = index_buffer.StartAddress() + u64{index_buffer.first} * index_size;
+        std::array<u8, ShownVertices * sizeof(u32)> raw{};
+        gpu_memory->ReadBlockUnsafe(index_address, raw.data(), index_size * ShownVertices);
+        for (size_t i = 0; i < ShownVertices; ++i) {
+            u32 value = 0;
+            std::memcpy(&value, raw.data() + i * index_size, index_size);
+            indices[i] = value + draw_state.base_index;
+        }
+        index_text = fmt::format("indices at {:#x} ({} bytes each, base {}): {} {} {} {}", index_address, index_size,
+                                 draw_state.base_index, indices[0], indices[1], indices[2], indices[3]);
+    } else {
+        for (u32& index : indices) {
+            index += draw_state.vertex_buffer.first;
+        }
+    }
+    LOG_INFO(Render_Vulkan, "frmval: f{} d{} {} vertices x {} instances, topology {}, {}", frame, draw, num_vertices, num_instances,
+             static_cast<u32>(draw_state.topology), index_text);
+    for (size_t stream_index = 0; stream_index < regs.vertex_streams.size(); ++stream_index) {
+        const auto& stream = regs.vertex_streams[stream_index];
+        if (stream.enable == 0 || stream.Address() == 0) {
+            continue;
+        }
+        const size_t stride = stream.stride.Value();
+        const size_t shown = std::min<size_t>(stride, MaxVertexBytes);
+        std::string attributes;
+        for (size_t i = 0; i < regs.vertex_attrib_format.size(); ++i) {
+            const auto& attribute = regs.vertex_attrib_format[i];
+            if (attribute.constant == 0 && attribute.buffer == stream_index) {
+                attributes += fmt::format(" a{}+{}:{:#x}/{}", i, attribute.offset.Value(), static_cast<u32>(attribute.size.Value()),
+                                          static_cast<u32>(attribute.type.Value()));
+            }
+        }
+        LOG_INFO(Render_Vulkan, "frmval:   stream {} at {:#x} stride {}, attributes (index+offset:size/type){}", stream_index, stream.Address(), stride,
+                 attributes);
+        for (size_t i = 0; i < ShownVertices && shown != 0; ++i) {
+            std::array<u32, MaxVertexBytes / sizeof(u32)> words{};
+            gpu_memory->ReadBlockUnsafe(stream.Address() + u64{indices[i]} * stride, words.data(), shown);
+            std::string text;
+            for (size_t word = 0; word < (shown + 3) / 4; ++word) {
+                text += fmt::format(" {:08x}", words[word]);
+            }
+            LOG_INFO(Render_Vulkan, "frmval:     vertex {}:{}", indices[i], text);
+        }
+    }
+    for (const size_t stage : {size_t{0}, size_t{1}, size_t{4}}) {
+        const auto& buffers = maxwell3d->state.shader_stages[stage].const_buffers;
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            if (!buffers[i].enabled || buffers[i].address == 0) {
+                continue;
+            }
+            std::array<u8, HashedBytes> bytes{};
+            const size_t read = std::min<size_t>(bytes.size(), buffers[i].size);
+            gpu_memory->ReadBlockUnsafe(buffers[i].address, bytes.data(), read);
+            u64 hash = 1469598103934665603ULL;
+            for (size_t byte = 0; byte < read; ++byte) {
+                hash = (hash ^ bytes[byte]) * 1099511628211ULL;
+            }
+            std::string text;
+            for (size_t word = 0; word < ShownWords && word * 4 < read; ++word) {
+                u32 value = 0;
+                std::memcpy(&value, bytes.data() + word * 4, sizeof(value));
+                text += fmt::format(" {:08x}", value);
+            }
+            LOG_INFO(Render_Vulkan, "frmval:   {} c{} at {:#x} size {} hash {:016x}:{}", stage == 4 ? "fragment" : "vertex", i, buffers[i].address,
+                     buffers[i].size, hash, text);
+        }
+    }
+}
+
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     PrepareDraw(is_indexed, instance_count, [this, is_indexed, instance_count](GraphicsPipeline* pipeline) {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
         EmuCbDump(pipeline, draw_params.num_vertices);
+        if (VideoCommon::FrameDrawDiag::ValuesActive()) [[unlikely]] {
+            LogFrameDrawValues(draw_params.num_vertices, draw_params.num_instances, is_indexed);
+        }
 
         if (pipeline->IsMeshPipeline()) {
             // Task/mesh pipelines: the draw's vertex count is the number of task workgroups.
@@ -829,6 +925,8 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             if (!pipeline->IsBound()) {
                 return;
             }
+            VideoCommon::LastWorkDiag::Draw(pipeline->ShaderHashes(), draw_params.num_vertices,
+                                            draw_params.num_instances, false);
 #if NXN1X_DIAGNOSTICS
             SubmitWorkTrace::Graphics(pipeline->ShaderHashes(), draw_params.num_vertices,
                                       draw_params.num_instances);
@@ -881,6 +979,7 @@ void RasterizerVulkan::DrawIndirect() {
                 if (!pipeline->IsBound()) {
                     return;
                 }
+                VideoCommon::LastWorkDiag::Draw(pipeline->ShaderHashes(), 0, 0, true);
 #if NXN1X_DIAGNOSTICS
                 SubmitWorkTrace::Graphics(pipeline->ShaderHashes(), 0, 0, true, 1);
 #endif
@@ -899,6 +998,7 @@ void RasterizerVulkan::DrawIndirect() {
                 if (!pipeline->IsBound()) {
                     return;
                 }
+                VideoCommon::LastWorkDiag::Draw(pipeline->ShaderHashes(), 0, 0, true);
 #if NXN1X_DIAGNOSTICS
                 SubmitWorkTrace::Graphics(pipeline->ShaderHashes(), 0, 0, true,
                                           static_cast<u32>(params.max_draw_counts));
@@ -919,6 +1019,7 @@ void RasterizerVulkan::DrawIndirect() {
             if (!pipeline->IsBound()) {
                 return;
             }
+            VideoCommon::LastWorkDiag::Draw(pipeline->ShaderHashes(), 0, 0, true);
 #if NXN1X_DIAGNOSTICS
             SubmitWorkTrace::Graphics(pipeline->ShaderHashes(), 0, 0, true,
                                       static_cast<u32>(params.max_draw_counts));
@@ -1307,6 +1408,7 @@ void RasterizerVulkan::DispatchCompute() {
 #endif
                 return;
             }
+            VideoCommon::LastWorkDiag::Dispatch(pipeline->ShaderHash(), 0, true);
 #if NXN1X_DIAGNOSTICS
             SubmitWorkTrace::Compute(pipeline->ShaderHash(), 0, 0, 0, true);
 #endif
@@ -1343,6 +1445,8 @@ void RasterizerVulkan::DispatchCompute() {
 #endif
             return;
         }
+        VideoCommon::LastWorkDiag::Dispatch(pipeline->ShaderHash(),
+                                            u64{dim[0]} * dim[1] * dim[2], false);
 #if NXN1X_DIAGNOSTICS
         SubmitWorkTrace::Compute(pipeline->ShaderHash(), dim[0], dim[1], dim[2]);
 #endif
@@ -1775,6 +1879,24 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     std::scoped_lock lock{texture_cache.mutex};
     const auto [image_view, scaled] =
         texture_cache.TryFindFramebufferImageView(config, framebuffer_addr);
+    if (VideoCommon::FrameDrawDiag::ShowingActive()) [[unlikely]] {
+        // frmdiag: which cached image the shown frame comes from (frame_draw_diag.h)
+        const u64 frame =
+            VideoCommon::FrameDrawDiag::shown_frames.load(std::memory_order_relaxed) - 1;
+        if (image_view) {
+            LOG_INFO(Render_Vulkan,
+                     "frmdiag: frame {} display at device address {:#x}: cached image {} at GPU "
+                     "address {:#x}, {}x{}, format {}, scaled {}",
+                     frame, framebuffer_addr, image_view->image_id.index, image_view->gpu_addr,
+                     image_view->size.width, image_view->size.height,
+                     static_cast<u32>(image_view->format), scaled);
+        } else {
+            LOG_INFO(Render_Vulkan,
+                     "frmdiag: frame {} display at device address {:#x}: no cached image, the "
+                     "picture is read from memory",
+                     frame, framebuffer_addr);
+        }
+    }
     if (!image_view) {
         return {};
     }

@@ -15,6 +15,7 @@
 
 #include <fmt/format.h>
 
+#include "video_core/last_work_diag.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
 #include "common/logging.h"
@@ -146,12 +147,17 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     SubmitWorkTrace::Reset(master_semaphore.get());
     gpu_time.Initialize(device);
 #endif
+    VideoCommon::LastWorkDiag::SetGpuTickSource(master_semaphore.get(), [](const void* context) {
+        return static_cast<const MasterSemaphore*>(context)->KnownGpuTick();
+    });
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
 }
 
-Scheduler::~Scheduler() = default;
+Scheduler::~Scheduler() {
+    VideoCommon::LastWorkDiag::SetGpuTickSource(nullptr, nullptr);
+}
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
     // When flushing, we only send data to the worker thread; no waiting is necessary.
@@ -780,6 +786,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
 #endif
         VkResult submit_result = master_semaphore->SubmitQueue(
             cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value);
+        VideoCommon::LastWorkDiag::Submit(signal_value, submit_result);
 #if NXN1X_DIAGNOSTICS
         const s64 work_end = work_trace ? SubmitWorkTrace::NowUs() : 0;
         if (gpu_time.Enabled()) {

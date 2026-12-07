@@ -42,7 +42,7 @@ class GPU;
 namespace Vulkan {
 
 class Arm64Lsfg;
-class SnapGoCapture;
+class Nxn1xGoCapture;
 
 Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld,
                     VkSurfaceKHR surface);
@@ -138,7 +138,7 @@ private:
     BlitScreen blit_capture;
     BlitScreen blit_applet;
     RasterizerVulkan rasterizer;
-    std::unique_ptr<SnapGoCapture> go_capture;
+    std::unique_ptr<Nxn1xGoCapture> go_capture;
     bool go_compact{};
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
     std::unique_ptr<Fsr3FrameGen> optical_flow;

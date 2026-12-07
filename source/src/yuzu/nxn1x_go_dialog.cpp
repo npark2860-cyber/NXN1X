@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "yuzu/snap_go_dialog.h"
-#include "yuzu/snap_go_mode_view.h"
+#include "yuzu/nxn1x_go_dialog.h"
+#include "yuzu/nxn1x_go_mode_view.h"
 #include <algorithm>
 #include <filesystem>
 #include <optional>
@@ -29,8 +29,8 @@ bool pause_gate{}, ui_gate_owned{}, previous_gate{};
 qsizetype modal_count{};
 void UpdateInputGate() {
     const bool needed=pause_gate||modal_count>0;
-    if(needed&&!ui_gate_owned){previous_gate=SnapGo::IsInputBlocked();ui_gate_owned=true;SnapGo::SetInputBlocked(true);}
-    else if(!needed&&ui_gate_owned){ui_gate_owned=false;SnapGo::SetInputBlocked(previous_gate);}
+    if(needed&&!ui_gate_owned){previous_gate=Nxn1xGo::IsInputBlocked();ui_gate_owned=true;Nxn1xGo::SetInputBlocked(true);}
+    else if(!needed&&ui_gate_owned){ui_gate_owned=false;Nxn1xGo::SetInputBlocked(previous_gate);}
 }
 bool PrepareProfileDirectory(){return QDir().mkpath(profile_path);}
 bool IsPhoneAddress(const QString& address) {
@@ -39,7 +39,7 @@ bool IsPhoneAddress(const QString& address) {
 }
 QStringList PhoneAddresses() {
     QStringList result;
-    for (const auto& value : SnapGo::ListAddresses()) {
+    for (const auto& value : Nxn1xGo::ListAddresses()) {
         const auto address = QString::fromStdString(value);
         if (IsPhoneAddress(address) && !result.contains(address)) result.push_back(address);
     }
@@ -69,16 +69,16 @@ private:
 };
 }
 
-class SnapGoQrWidget final : public QWidget {
+class Nxn1xGoQrWidget final : public QWidget {
 public:
-    explicit SnapGoQrWidget(QWidget* parent):QWidget(parent){
+    explicit Nxn1xGoQrWidget(QWidget* parent):QWidget(parent){
         setMinimumSize(260,260);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         auto* layout = new QVBoxLayout(this);
         layout->setContentsMargins(0,0,0,0);
-        idle = new SnapGoModeView(SnapGoModeView::Style::PairingIdle, this);
+        idle = new Nxn1xGoModeView(Nxn1xGoModeView::Style::PairingIdle, this);
         layout->addWidget(idle);
     }
-    void Set(SnapGo::PairingGrid next){grid=std::move(next);idle->hide();update();}
+    void Set(Nxn1xGo::PairingGrid next){grid=std::move(next);idle->hide();update();}
     void Clear(){grid.reset();idle->show();update();}
     void SetConnected(bool connected){idle->SetWaitingConnected(connected);}
     QSize sizeHint() const override{return {380,380};}
@@ -97,15 +97,15 @@ protected:
                 painter.fillRect(left+(x+4)*scale,top+(y+4)*scale,scale,scale,Qt::black);
     }
 private:
-    std::optional<SnapGo::PairingGrid> grid;
-    SnapGoModeView* idle{};
+    std::optional<Nxn1xGo::PairingGrid> grid;
+    Nxn1xGoModeView* idle{};
 };
 
-namespace SnapGoUi {
+namespace Nxn1xGoUi {
 QString SettingsPath(){return QDir(profile_path).filePath(QStringLiteral("nxn1xgo-ui.ini"));}
 void SetGamePaused(bool paused){
     pause_gate=paused;UpdateInputGate();
-    if(paused){SnapGo::SetRumble(0,0,0);SnapGo::SetRumble(1,0,0);}
+    if(paused){Nxn1xGo::SetRumble(0,0,0);Nxn1xGo::SetRumble(1,0,0);}
 }
 void Initialize() {
 #ifdef _WIN32
@@ -115,17 +115,17 @@ void Initialize() {
     if(profile_path.isEmpty())profile_path=QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::EdenDir));
     profile_path=QDir(profile_path).absolutePath();
     const auto dll=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("nxn1x_go_host.dll"));
-    SnapGo::Initialize(std::filesystem::path(profile_path.toStdWString()),std::filesystem::path(dll.toStdWString()));
+    Nxn1xGo::Initialize(std::filesystem::path(profile_path.toStdWString()),std::filesystem::path(dll.toStdWString()));
     auto* modal_gate=new ModalInputGate(qApp);qApp->installEventFilter(modal_gate);
     QSettings settings(SettingsPath(),QSettings::IniFormat);
-    SnapGo::SetCompactRequested(settings.value(QStringLiteral("compact"),false).toBool());
+    Nxn1xGo::SetCompactRequested(settings.value(QStringLiteral("compact"),false).toBool());
     if(settings.value(QStringLiteral("enabled"),false).toBool()) {
         auto bind=settings.value(QStringLiteral("bind"),QString{}).toString();
         const auto available = PhoneAddresses();
         if (!available.contains(bind)) bind = available.size() == 1 ? available.front() : QString{};
-        if(IsPhoneAddress(bind)&&PrepareProfileDirectory()&&SnapGo::InitializeIdentity()&&
-           SnapGo::SetBindAddress(bind.toStdString())&&SnapGo::SetEnabled(true)) {
-            const auto current = SnapGo::GetStatus();
+        if(IsPhoneAddress(bind)&&PrepareProfileDirectory()&&Nxn1xGo::InitializeIdentity()&&
+           Nxn1xGo::SetBindAddress(bind.toStdString())&&Nxn1xGo::SetEnabled(true)) {
+            const auto current = Nxn1xGo::GetStatus();
             settings.setValue(QStringLiteral("bind"), QString::fromUtf8(current.bind_address));
             settings.sync();
         }
@@ -133,11 +133,11 @@ void Initialize() {
 }
 }
 
-SnapGoDialog::SnapGoDialog(QWidget* parent):QDialog(parent) {
+Nxn1xGoDialog::Nxn1xGoDialog(QWidget* parent):QDialog(parent) {
     setWindowTitle(QStringLiteral("NXN1X Go mode"));setWindowModality(Qt::WindowModal);resize(620,780);
-    setObjectName(QStringLiteral("snapGoDialog"));
+    setObjectName(QStringLiteral("nxn1xGoDialog"));
     setStyleSheet(QStringLiteral(
-        "QDialog#snapGoDialog { background: #20252B; }"
+        "QDialog#nxn1xGoDialog { background: #20252B; }"
         "QLabel, QCheckBox { color: #F3F6FA; }"
         "QComboBox, QPushButton { background: #292F36; color: #F3F6FA; border: 1px solid #48535F; border-radius: 5px; padding: 6px; }"
         "QPushButton:hover { border-color: #00A8FF; }"
@@ -159,45 +159,45 @@ SnapGoDialog::SnapGoDialog(QWidget* parent):QDialog(parent) {
     pair=new QPushButton(tr("페어링 QR 표시"),this);
     auto* reset=new QPushButton(tr("페어링 초기화"),this);
     actions->addWidget(identity);actions->addWidget(pair);actions->addWidget(reset);layout->addLayout(actions);
-    qr=new SnapGoQrWidget(this);layout->addWidget(qr,1);
+    qr=new Nxn1xGoQrWidget(this);layout->addWidget(qr,1);
     qr_hint=new QLabel(tr("연결을 켠 뒤 QR을 표시하고 휴대폰에서 스캔하세요."),this);qr_hint->setWordWrap(true);layout->addWidget(qr_hint);
     status=new QLabel(this);status->setTextFormat(Qt::PlainText);status->setWordWrap(true);layout->addWidget(status);
     auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close,this);connect(buttons,&QDialogButtonBox::rejected,this,&QDialog::reject);layout->addWidget(buttons);
-    compact->setChecked(SnapGo::IsCompactRequested());RefreshAddresses();RefreshStatus();
+    compact->setChecked(Nxn1xGo::IsCompactRequested());RefreshAddresses();RefreshStatus();
     connect(refresh,&QPushButton::clicked,this,[this]{RefreshAddresses();RefreshStatus();});
     connect(enabled,&QCheckBox::toggled,this,[this](bool value){ApplyEnabled(value);});
-    connect(compact,&QCheckBox::toggled,this,[this](bool value){SnapGo::SetCompactRequested(value);SavePreferences();});
+    connect(compact,&QCheckBox::toggled,this,[this](bool value){Nxn1xGo::SetCompactRequested(value);SavePreferences();});
     connect(address,&QComboBox::currentTextChanged,this,[this](const QString& value){
-        if(IsPhoneAddress(value)&&!SnapGo::GetStatus().enabled&&SnapGo::SetBindAddress(value.toStdString()))SavePreferences();
+        if(IsPhoneAddress(value)&&!Nxn1xGo::GetStatus().enabled&&Nxn1xGo::SetBindAddress(value.toStdString()))SavePreferences();
         RefreshStatus();
     });
-    connect(identity,&QPushButton::clicked,this,[this]{if(!PrepareProfileDirectory()||!SnapGo::InitializeIdentity())ShowFailure(tr("인증서를 준비하지 못했습니다."));RefreshStatus();});
+    connect(identity,&QPushButton::clicked,this,[this]{if(!PrepareProfileDirectory()||!Nxn1xGo::InitializeIdentity())ShowFailure(tr("인증서를 준비하지 못했습니다."));RefreshStatus();});
     connect(pair,&QPushButton::clicked,this,[this]{
         ClearQr();
-        if(!SnapGo::GetStatus().enabled&&!ApplyEnabled(true))return;
-        if(auto grid=SnapGo::OpenPairing()){
+        if(!Nxn1xGo::GetStatus().enabled&&!ApplyEnabled(true))return;
+        if(auto grid=Nxn1xGo::OpenPairing()){
             qr->Set(std::move(*grid));qr_hint->setText(tr("휴대폰에서 QR을 스캔하세요. 이 창을 닫으면 QR이 취소됩니다."));qr_timer.start(120000);
         }else ShowFailure(tr("페어링 QR을 만들지 못했습니다."));
     });
     connect(reset,&QPushButton::clicked,this,[this]{
         if(QMessageBox::question(this,QStringLiteral("NXN1X Go!"),tr("등록된 휴대폰 페어링을 초기화할까요? 휴대폰에서 다시 페어링해야 합니다."))!=QMessageBox::Yes)return;
-        ClearQr();if(!SnapGo::ResetPairing())ShowFailure(tr("페어링을 초기화하지 못했습니다."));RefreshStatus();
+        ClearQr();if(!Nxn1xGo::ResetPairing())ShowFailure(tr("페어링을 초기화하지 못했습니다."));RefreshStatus();
     });
-    qr_timer.setParent(this);qr_timer.setObjectName(QStringLiteral("snapGoPairingExpiry"));
+    qr_timer.setParent(this);qr_timer.setObjectName(QStringLiteral("nxn1xGoPairingExpiry"));
     qr_timer.setSingleShot(true);connect(&qr_timer,&QTimer::timeout,this,[this]{ClearQr();qr_hint->setText(tr("QR 표시 시간이 끝났습니다. 새 QR을 표시해 주세요."));});
     connect(&status_timer,&QTimer::timeout,this,[this]{RefreshStatus();});status_timer.start(500);
 }
-SnapGoDialog::~SnapGoDialog(){ClearQr();}
-void SnapGoDialog::ClearQr(){qr_timer.stop();SnapGo::CancelPairing();if(qr)qr->Clear();}
-void SnapGoDialog::ShowFailure(const QString& fallback){
-    const auto current=SnapGo::GetStatus();QString message=fallback;
+Nxn1xGoDialog::~Nxn1xGoDialog(){ClearQr();}
+void Nxn1xGoDialog::ClearQr(){qr_timer.stop();Nxn1xGo::CancelPairing();if(qr)qr->Clear();}
+void Nxn1xGoDialog::ShowFailure(const QString& fallback){
+    const auto current=Nxn1xGo::GetStatus();QString message=fallback;
     if(current.message[0])message+=QStringLiteral("\n\n")+QString::fromUtf8(current.message);
     QMessageBox::warning(this,QStringLiteral("NXN1X Go!"),message);
 }
-void SnapGoDialog::RefreshAddresses(){
+void Nxn1xGoDialog::RefreshAddresses(){
     const QSignalBlocker blocked(address);
-    QSettings settings(SnapGoUi::SettingsPath(),QSettings::IniFormat);
-    const auto current=SnapGo::GetStatus();
+    QSettings settings(Nxn1xGoUi::SettingsPath(),QSettings::IniFormat);
+    const auto current=Nxn1xGo::GetStatus();
     const auto active = QString::fromUtf8(current.bind_address);
     const auto selected=current.enabled&&IsPhoneAddress(active)?active
         :address->currentText().isEmpty()?settings.value(QStringLiteral("bind"),QString{}).toString():address->currentText();
@@ -207,27 +207,27 @@ void SnapGoDialog::RefreshAddresses(){
     if(selected.isEmpty()&&address->count()==1)index=0;
     address->setCurrentIndex(index);
 }
-void SnapGoDialog::SavePreferences(){
-    QSettings settings(SnapGoUi::SettingsPath(),QSettings::IniFormat);
-    const auto current=SnapGo::GetStatus();
+void Nxn1xGoDialog::SavePreferences(){
+    QSettings settings(Nxn1xGoUi::SettingsPath(),QSettings::IniFormat);
+    const auto current=Nxn1xGo::GetStatus();
     settings.setValue(QStringLiteral("enabled"),current.enabled!=0);
     settings.setValue(QStringLiteral("bind"),current.enabled&&current.bind_address[0]?QString::fromUtf8(current.bind_address):address->currentText());
-    settings.setValue(QStringLiteral("compact"),SnapGo::IsCompactRequested());settings.sync();
+    settings.setValue(QStringLiteral("compact"),Nxn1xGo::IsCompactRequested());settings.sync();
 }
-bool SnapGoDialog::ApplyEnabled(bool value){
+bool Nxn1xGoDialog::ApplyEnabled(bool value){
     bool ok=true;
     if(value){
         if(!IsPhoneAddress(address->currentText())){
             QMessageBox::warning(this,QStringLiteral("NXN1X Go!"),tr("PC를 휴대폰과 같은 Wi-Fi 또는 유선 네트워크에 연결한 뒤 주소 새로고침을 누르고 PC 주소를 선택하세요."));
             RefreshStatus();return false;
         }
-        else ok=PrepareProfileDirectory()&&SnapGo::InitializeIdentity()&&SnapGo::SetBindAddress(address->currentText().toStdString())&&SnapGo::SetEnabled(true);
-    }else{ClearQr();ok=SnapGo::SetEnabled(false);}
+        else ok=PrepareProfileDirectory()&&Nxn1xGo::InitializeIdentity()&&Nxn1xGo::SetBindAddress(address->currentText().toStdString())&&Nxn1xGo::SetEnabled(true);
+    }else{ClearQr();ok=Nxn1xGo::SetEnabled(false);}
     if(!ok)ShowFailure(tr("휴대폰 연결 설정을 적용하지 못했습니다."));
     RefreshStatus();if(ok)SavePreferences();return ok;
 }
-void SnapGoDialog::RefreshStatus(){
-    const auto current=SnapGo::GetStatus();
+void Nxn1xGoDialog::RefreshStatus(){
+    const auto current=Nxn1xGo::GetStatus();
     qr->SetConnected(current.connected);
     {const QSignalBlocker blocked(enabled);enabled->setChecked(current.enabled!=0);}
     const bool selected = IsPhoneAddress(address->currentText());

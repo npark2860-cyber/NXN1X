@@ -1049,6 +1049,21 @@ void Module::Interface::CompleteUserRegistration(HLERequestContext& ctx) {
     rb.Push(ResultSuccess);
 }
 
+// The user BeginUserRegistration made is dropped (the player-select applet cancels after a failed completion).
+void Module::Interface::CancelUserRegistration(HLERequestContext& ctx) {
+    IPC::RequestParser rp{ctx};
+    Common::UUID user_id = rp.PopRaw<Common::UUID>();
+
+    LOG_INFO(Service_ACC, "called, uuid={}", user_id.FormattedString());
+
+    if (profile_manager->RemoveUser(user_id)) {
+        profile_manager->WriteUserSaveFile();
+    }
+
+    IPC::ResponseBuilder rb{ctx, 2};
+    rb.Push(ResultSuccess);
+}
+
 void Module::Interface::DeleteUser(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     Common::UUID user_id = rp.PopRaw<Common::UUID>();
@@ -1297,11 +1312,11 @@ public:
             {191, nullptr, "ActivateOpenContextHolder"},
             {200, &ACC_SU::BeginUserRegistration, "BeginUserRegistration"},
             {201, &ACC_SU::CompleteUserRegistration, "CompleteUserRegistration"},
-            {202, nullptr, "CancelUserRegistration"},
+            {202, &ACC_SU::CancelUserRegistration, "CancelUserRegistration"},
             {203, &ACC_SU::DeleteUser, "DeleteUser"},
             {204, &ACC_SU::SetUserPosition, "SetUserPosition"},
             {205, &ACC_SU::GetProfileEditor, "GetProfileEditor"},
-            {206, nullptr, "CompleteUserRegistrationForcibly"},
+            {206, &ACC_SU::CompleteUserRegistration, "CompleteUserRegistrationForcibly"},
             {210, nullptr, "CreateFloatingRegistrationRequest"},
             {211, nullptr, "CreateProcedureToRegisterUserWithNintendoAccount"},
             {212, nullptr, "ResumeProcedureToRegisterUserWithNintendoAccount"},

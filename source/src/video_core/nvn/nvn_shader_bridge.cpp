@@ -1251,7 +1251,7 @@ void nvn_eden_cmd_state(void* cmdbuf, nvn_eden_pipeline* p, const nvn_eden_draw_
             (std::min<size_t>)(Maxwell::NumVertexArrays, device->GetMaxVertexInputBindings()));
         const u32 max_attributes = static_cast<u32>(
             (std::min<size_t>)(Maxwell::NumVertexAttributes, device->GetMaxVertexInputAttributes()));
-        for (u32 a = 0; a < d->num_attribs && a < 16; ++a) {
+        for (u32 a = 0; a < d->num_attribs && a < std::size(d->attrib); ++a) {
             const auto& in = d->attrib[a];
             Maxwell::VertexAttribute::Size size;
             Maxwell::VertexAttribute::Type type;

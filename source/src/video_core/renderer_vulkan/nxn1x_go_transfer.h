@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 
-namespace Vulkan::SnapGoTransfer {
+namespace Vulkan::Nxn1xGoTransfer {
 constexpr uint32_t Width=1280,Height=720;
 constexpr VkDeviceSize Bytes=VkDeviceSize{Width}*Height*4;
 constexpr VkImageSubresourceLayers Layers{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};

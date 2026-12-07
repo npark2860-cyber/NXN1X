@@ -8,7 +8,7 @@
 #include <vector>
 #include "common/nxn1x_go_api.h"
 
-namespace SnapGo {
+namespace Nxn1xGo {
 struct PairingGrid {
     std::uint32_t side{};
     std::vector<std::uint8_t> modules;
@@ -28,11 +28,11 @@ bool SetGameRunning(bool running);
 void PrepareGameRenderProfile();
 bool UsesCompactRenderProfile();
 void SetSuspended(bool suspended);
-SnapGoStatus GetStatus();
+Nxn1xGoStatus GetStatus();
 std::vector<std::string> ListAddresses();
 
 // Call once at the HID producer tick; all HID consumers use its cached result.
-SnapGoInput ReadInput();
+Nxn1xGoInput ReadInput();
 void SetRumble(std::uint32_t side, float low_amplitude, float high_amplitude);
 void SetInputBlocked(bool blocked);
 bool IsInputBlocked();
@@ -41,8 +41,8 @@ bool IsRemotePlayActive();
 void SetCompactRequested(bool requested);
 bool IsCompactRequested();
 bool IsCompactActive();
-SnapGoVideoDemand VideoDemand();
-bool PushVideoFrame(const SnapGoVideoFrame& frame);
+Nxn1xGoVideoDemand VideoDemand();
+bool PushVideoFrame(const Nxn1xGoVideoFrame& frame);
 bool PushAudioPcm16(std::uint64_t stream_id, std::uint64_t timestamp_us,
                     std::uint32_t channels, std::uint32_t frames, const std::int16_t* samples);
 void CloseAudioStream(std::uint64_t stream_id);
@@ -52,4 +52,4 @@ bool RemoteAudioPlaying();
 bool ProcessAudioCallback(std::uint64_t stream_id, std::uint64_t timestamp_us,
                           std::uint32_t channels, std::uint32_t frames,
                           const std::int16_t* samples);
-} // namespace SnapGo
+} // namespace Nxn1xGo

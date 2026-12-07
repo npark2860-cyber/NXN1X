@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// fgtoggle (11-21, NPARK: F10 turns frame generation on and off live, as SnapRyu does; the overlay shows its state): what the presenter's frame generation
+// fgtoggle (11-21, NPARK: F10 turns frame generation on and off live; the overlay shows its state): what the presenter's frame generation
 // did over its last two-second window (nvn_streamline.cpp AfterPresent), read by the performance overlay without a lock
 #pragma once
 #include <atomic>

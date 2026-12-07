@@ -12,8 +12,8 @@
 #include "common/settings.h"
 #include "common/dlss_fg_setting.h"   // fgtoggle
 #include "common/nxn1x_go.h"
-#include "yuzu/snap_go_dialog.h"
-#include "yuzu/snap_go_mode_view.h"
+#include "yuzu/nxn1x_go_dialog.h"
+#include "yuzu/nxn1x_go_mode_view.h"
 #include "common/npu_fg_settings.h"
 #include "common/npu_resolution_setting.h"
 #include "common/settings_enums.h"
@@ -438,16 +438,16 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     ConnectMenuEvents();
     ConnectWidgetEvents();
 
-    // gohide (NPARK 11-22, 2.0 release): Go mode is hidden for now: no Tools menu entry and no state polling (its playing-screen view never shows).
-    // NXN1X_GO_MODE=1 brings it back
-    if (const char* go_env = std::getenv("NXN1X_GO_MODE"); go_env && *go_env == '1') {
-        SnapGoUi::Initialize();
+    // Go mode (NPARK 12-03: shown again, after gohide 11-22 for 2.0): the Tools menu's "Go 모드" entry and its state polling.
+    // NXN1X_GO_MODE=0 hides it as 2.0 did
+    if (const char* go_env = std::getenv("NXN1X_GO_MODE"); !(go_env && *go_env == '0')) {
+        Nxn1xGoUi::Initialize();
         auto* go_action = ui->menu_Tools->addAction(tr("Go 모드"));
         connect(go_action, &QAction::triggered, this, [this] {
-            SnapGoDialog dialog(this);
+            Nxn1xGoDialog dialog(this);
             dialog.exec();
         });
-        connect(&go_state_timer, &QTimer::timeout, this, [this] { PollSnapGoState(); });
+        connect(&go_state_timer, &QTimer::timeout, this, [this] { PollNxn1xGoState(); });
         go_state_timer.start(200);
     }
 
@@ -662,7 +662,7 @@ MainWindow::~MainWindow() {
     go_state_timer.stop();
     if (QtCommon::emu_thread) ShutdownGame();
     // The emulation thread has released video/audio owners before host unload.
-    SnapGo::Shutdown();
+    Nxn1xGo::Shutdown();
     // will get automatically deleted otherwise
     if (render_window->parent() == nullptr) {
         delete render_window;
@@ -1047,15 +1047,15 @@ void MainWindow::InitializeWidgets() {
     connect(loading_screen, &LoadingScreen::Hidden, this, [&] {
         loading_screen->Clear();
         if (emulation_running) {
-            if (SnapGo::IsCompactActive()) {
-                PollSnapGoState();
+            if (Nxn1xGo::IsCompactActive()) {
+                PollNxn1xGoState();
             } else {
                 render_window->show();
                 render_window->setFocus();
             }
         }
     });
-    go_playing_view = new SnapGoModeView(SnapGoModeView::Style::PlayingScreen, ui->centralwidget);
+    go_playing_view = new Nxn1xGoModeView(Nxn1xGoModeView::Style::PlayingScreen, ui->centralwidget);
     go_playing_view->hide();
     ui->horizontalLayout->addWidget(go_playing_view);
 
@@ -1418,7 +1418,7 @@ void MainWindow::InitializeHotkeys() {
         SetFPSSuffix();
     });
 
-    // fgtoggle (11-21, NPARK: as SnapRyu's F10): frame generation on and off while the game runs. The presenter reads the setting at every present
+    // fgtoggle (11-21, NPARK: F10): frame generation on and off while the game runs. The presenter reads the setting at every present
     // (nvn_streamline.cpp OpticalTarget, BeforePresent, nvn_fg_collecting). DLSS-G is loaded at the start whenever the source allows it (nvn_streamline.cpp
     // Open), so F10 turns it on in a run started with it off. The overlay's FG row shows the state; the setting is not saved by this key
     connect_shortcut(QStringLiteral("Toggle Frame Generation"), [] {
@@ -1432,6 +1432,12 @@ void MainWindow::InitializeHotkeys() {
         const bool on = !Settings::dlss_upscale.GetValue();
         Settings::dlss_upscale.SetValue(on);
         LOG_INFO(Frontend, "dlsstoggle: DLSS Super Resolution {} (hotkey)", on ? "on" : "off");
+    });
+
+    connect_shortcut(QStringLiteral("Toggle DLSS 5"), [] {
+        const bool on = !Settings::dlss_nr.GetValue();
+        Settings::dlss_nr.SetValue(on);
+        LOG_INFO(Frontend, "dlss5toggle: DLSS 5 Neural Rendering {} (Shift+F7)", on ? "on" : "off");
     });
 
     // stripediag (NPARK 11-22): textures that turn into stripes in play: F3 dumps the textures drawn in the last presents and uploads them again from their
@@ -1519,7 +1525,7 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
     }
-    if (SnapGo::IsRemotePlayActive()) {
+    if (Nxn1xGo::IsRemotePlayActive()) {
         if (auto_muted) {
             Settings::values.audio_muted = false;
             auto_muted = false;
@@ -1551,12 +1557,12 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     }
 }
 
-void MainWindow::PollSnapGoState() {
-    const auto status = SnapGo::GetStatus();
+void MainWindow::PollNxn1xGoState() {
+    const auto status = Nxn1xGo::GetStatus();
     const bool running =
         emulation_running && !stopping_async && !shutting_down_sync && QtCommon::emu_thread;
-    const bool compact = running && render_window->IsLoadingComplete() && SnapGo::IsCompactActive();
-    const auto presentation = SelectSnapGoModePresentation(
+    const bool compact = running && render_window->IsLoadingComplete() && Nxn1xGo::IsCompactActive();
+    const auto presentation = SelectNxn1xGoModePresentation(
         status.enabled, running || go_game_loading, compact,
         go_os_suspended || status.suspended, status.fault);
     if (go_os_suspended || !running) {
@@ -1576,7 +1582,7 @@ void MainWindow::PollSnapGoState() {
             UpdateVolumeUI();
         }
     }
-    if (presentation == SnapGoModePresentation::Playing) {
+    if (presentation == Nxn1xGoModePresentation::Playing) {
         if (render_window->isVisible()) render_window->hide();
         game_list->hide();
         game_list_placeholder->hide();
@@ -1845,7 +1851,7 @@ void MainWindow::SetupPrepareForSleep() {
 
 void MainWindow::OnPrepareForSleep(bool prepare_sleep) {
     go_os_suspended = prepare_sleep;
-    SnapGo::SetSuspended(prepare_sleep);
+    Nxn1xGo::SetSuspended(prepare_sleep);
     if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync)
         return;
 
@@ -2079,10 +2085,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         render_window->ReleaseRenderTarget();
         Settings::NpuSession::Drained();
         Settings::RestoreGlobalState(false);
-        SnapGo::SetGameRunning(false);
-        SnapGo::SetSuspended(false);
+        Nxn1xGo::SetGameRunning(false);
+        Nxn1xGo::SetSuspended(false);
     };
-    SnapGo::PrepareGameRenderProfile();
+    Nxn1xGo::PrepareGameRenderProfile();
     LOG_INFO(Frontend, "NXN1X starting...");
 
     if (params.program_id == 0 ||
@@ -2243,7 +2249,7 @@ bool MainWindow::OnShutdownBegin() {
     if (!emulation_running) {
         return false;
     }
-    SnapGoUi::SetGamePaused(true);
+    Nxn1xGoUi::SetGamePaused(true);
 
     if (ui->action_Fullscreen->isChecked()) {
         HideFullscreen();
@@ -2347,9 +2353,9 @@ void MainWindow::OnEmulationStopped() {
         shutting_down_sync = false;
         QtCommon::emu_thread.reset();
     }
-    SnapGo::SetGameRunning(false);
-    SnapGo::SetSuspended(false);
-    SnapGoUi::SetGamePaused(false);
+    Nxn1xGo::SetGameRunning(false);
+    Nxn1xGo::SetSuspended(false);
+    Nxn1xGoUi::SetGamePaused(false);
     go_render_hidden = false;
     go_playing_view->hide();
 
@@ -3230,8 +3236,8 @@ void MainWindow::OnMenuRecentFile() {
 }
 
 void MainWindow::OnStartGame() {
-    SnapGo::SetGameRunning(true);
-    SnapGoUi::SetGamePaused(false);
+    Nxn1xGo::SetGameRunning(true);
+    Nxn1xGoUi::SetGamePaused(false);
     PreventOSSleep();
 
     QtCommon::emu_thread->SetRunning(true);
@@ -3261,7 +3267,7 @@ void MainWindow::OnRestartGame() {
 }
 
 void MainWindow::OnPauseGame() {
-    SnapGoUi::SetGamePaused(true);
+    Nxn1xGoUi::SetGamePaused(true);
     QtCommon::emu_thread->SetRunning(false);
     play_time_manager->Stop();
     UpdateMenuState();
@@ -3546,7 +3552,7 @@ void MainWindow::ToggleWindowMode() {
             game_list->show();
         }
     }
-    PollSnapGoState();
+    PollNxn1xGoState();
 }
 
 void MainWindow::ResetWindowSize(u32 width, u32 height) {
@@ -3825,7 +3831,7 @@ void MainWindow::OnTasReset() {
 void MainWindow::OnToggleDockedMode() {
     // This session's Compact profile is immutable; do not mutate saved mode
     // through the status button or its keyboard shortcut while it is active.
-    if (SnapGo::UsesCompactRenderProfile()) return;
+    if (Nxn1xGo::UsesCompactRenderProfile()) return;
     const bool is_docked = Settings::IsDockedMode();
     auto* player_1 =
         QtCommon::system->HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
@@ -4424,9 +4430,9 @@ void MainWindow::UpdateGPUAccuracyButton() {
 }
 
 void MainWindow::UpdateDockedButton() {
-    const auto console_mode = SnapGo::UsesCompactRenderProfile() ? Settings::ConsoleMode::Docked
+    const auto console_mode = Nxn1xGo::UsesCompactRenderProfile() ? Settings::ConsoleMode::Docked
                                                                : Settings::values.use_docked_mode.GetValue();
-    dock_status_button->setEnabled(!SnapGo::UsesCompactRenderProfile());
+    dock_status_button->setEnabled(!Nxn1xGo::UsesCompactRenderProfile());
     dock_status_button->setChecked(Settings::IsDockedMode());
     dock_status_button->setText(
         ConfigurationShared::use_docked_mode_texts_map.find(console_mode)->second.toUpper());

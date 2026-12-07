@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "video_core/renderer_vulkan/vk_snap_go_capture.h"
+#include "video_core/renderer_vulkan/vk_nxn1x_go_capture.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,8 +12,8 @@
 #include "common/thread.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/renderer_vulkan/present/util.h"
-#include "video_core/renderer_vulkan/snap_go_pacing.h"
-#include "video_core/renderer_vulkan/snap_go_transfer.h"
+#include "video_core/renderer_vulkan/nxn1x_go_pacing.h"
+#include "video_core/renderer_vulkan/nxn1x_go_transfer.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -21,7 +21,7 @@
 namespace Vulkan {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr u32 Width = SNAP_GO_WIDTH, Height = SNAP_GO_HEIGHT;
+constexpr u32 Width = NXN1X_GO_WIDTH, Height = NXN1X_GO_HEIGHT;
 constexpr u64 Bytes = u64{Width} * Height * 4;
 u64 NowUs() { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(); }
 VkFormat EncodedFormat(VkFormat f) {
@@ -38,7 +38,7 @@ vk::Image Image(MemoryAllocator& allocator,u32 width,u32 height,VkFormat format)
 }
 }
 
-struct SnapGoCapture::Impl {
+struct Nxn1xGoCapture::Impl {
     struct Slot {
         vk::Buffer download;
         vk::Image encoded, scaled;
@@ -65,6 +65,15 @@ struct SnapGoCapture::Impl {
     std::atomic<bool> stop{},failed{};
     std::atomic<u64> epoch{1};
     u64 next_capture{},producer_generation{};
+    // Go diagnostics (12-04): why Record sent nothing, logged when the reason changes
+    enum class Skip { None, Stopped, Demand, FrameSize, PairMismatch, Format, Crop, NoBlit, NoSlot, Exception };
+    Skip last_skip{Skip::None};
+    u64 recorded_generation{};
+    bool SkipChanged(Skip reason) {
+        if(reason==last_skip)return false;
+        last_skip=reason;
+        return true;
+    }
 
     Impl(const Device& d,MemoryAllocator& a,Scheduler& s):device(d),allocator(a),scheduler(s) {}
     ~Impl(){Stop();}
@@ -76,7 +85,7 @@ struct SnapGoCapture::Impl {
         if(worker.joinable())worker.join();
     }
     bool Current(const Task& task) const {
-        const auto d=SnapGo::VideoDemand();
+        const auto d=Nxn1xGo::VideoDemand();
         return !stop.load(std::memory_order_acquire)&&task.epoch==epoch.load(std::memory_order_acquire)
             &&d.enabled&&d.generation==task.generation;
     }
@@ -94,12 +103,23 @@ struct SnapGoCapture::Impl {
         if(!WaitUntil(due,task))return false;
         auto& slot=slots[task.slots[index]];
         slot.download.Invalidate();
-        const SnapGoVideoFrame frame{sizeof(SnapGoVideoFrame),SNAP_GO_ABI,Width,Height,Width*4,
+        const Nxn1xGoVideoFrame frame{sizeof(Nxn1xGoVideoFrame),NXN1X_GO_ABI,Width,Height,Width*4,
                                      task.format,task.generation,source_pts,slot.download.Mapped().data(),Bytes};
-        return SnapGo::PushVideoFrame(frame);
+        const bool pushed=Nxn1xGo::PushVideoFrame(frame);
+        if(pushed&&pushed_generation!=task.generation){
+            pushed_generation=task.generation;
+            LOG_INFO(Render_Vulkan,"Go capture: first frame pushed to the host (generation {}, format {})",task.generation,task.format);
+        }
+        if(!pushed&&push_failed_generation!=task.generation){
+            push_failed_generation=task.generation;
+            LOG_WARNING(Render_Vulkan,"Go capture: host refused a frame (generation {}, push returned {})",task.generation,pushed);
+        }
+        return pushed;
     }
+    // Worker-thread only: first push result per generation
+    u64 pushed_generation{},push_failed_generation{};
     void Run() noexcept {
-        Common::SetCurrentThreadName("SnapGoCapture");
+        Common::SetCurrentThreadName("Nxn1xGoCapture");
         u64 last_due{},last_source_pts{},generation{},output_epoch{};
         try {
             for(;;) {
@@ -122,19 +142,19 @@ struct SnapGoCapture::Impl {
                     if(generation!=task.generation||output_epoch!=task.epoch){
                         generation=task.generation;output_epoch=task.epoch;last_due=last_source_pts=0;
                     }
-                    const auto due=SnapGoPacing::NextDue(NowUs(),last_due,task.fps);
+                    const auto due=Nxn1xGoPacing::NextDue(NowUs(),last_due,task.fps);
                     const auto first_pts=task.count==2
-                        ? SnapGoPacing::GeneratedSourcePts(task.captured_us,task.half_ns,task.fps)
+                        ? Nxn1xGoPacing::GeneratedSourcePts(task.captured_us,task.half_ns,task.fps)
                         : task.captured_us;
                     bool generated_sent=false;
-                    if(SnapGoPacing::IsNewSourcePts(first_pts,last_source_pts)&&Publish(task,0,due,first_pts)){
+                    if(Nxn1xGoPacing::IsNewSourcePts(first_pts,last_source_pts)&&Publish(task,0,due,first_pts)){
                         last_due=due;last_source_pts=first_pts;generated_sent=true;
                     }
                     if(task.count==2) {
                         const auto original_due=generated_sent
-                            ? SnapGoPacing::OriginalDue(due,task.half_ns,task.fps)
-                            : SnapGoPacing::NextDue(NowUs(),last_due,task.fps);
-                        if(SnapGoPacing::IsNewSourcePts(task.captured_us,last_source_pts)&&
+                            ? Nxn1xGoPacing::OriginalDue(due,task.half_ns,task.fps)
+                            : Nxn1xGoPacing::NextDue(NowUs(),last_due,task.fps);
+                        if(Nxn1xGoPacing::IsNewSourcePts(task.captured_us,last_source_pts)&&
                            Publish(task,1,original_due,task.captured_us)){
                             last_due=original_due;last_source_pts=task.captured_us;
                         }
@@ -158,24 +178,58 @@ struct SnapGoCapture::Impl {
     }
     void Record(Frame* first,Frame* second,VkFormat source_format,
                 const Layout::FramebufferLayout& layout,s64 half_ns) noexcept {
-        if(stop.load()||failed.load())return;
-        const auto demand=SnapGo::VideoDemand();
-        if(!demand.enabled||!demand.generation||demand.width!=Width||demand.height!=Height)return;
+        if(stop.load()||failed.load()){
+            if(SkipChanged(Skip::Stopped))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: stopped/failed (stop {}, failed {})",stop.load(),failed.load());
+            return;
+        }
+        const auto demand=Nxn1xGo::VideoDemand();
+        if(!demand.enabled||!demand.generation||demand.width!=Width||demand.height!=Height){
+            if(SkipChanged(Skip::Demand))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: demand (enabled {}, generation {}, {}x{}, want {}x{})",
+                         demand.enabled,demand.generation,demand.width,demand.height,Width,Height);
+            return;
+        }
         const auto now=NowUs();
         if(producer_generation!=demand.generation){producer_generation=demand.generation;next_capture=0;}
         if(now+1000<next_capture)return;
-        if(!first||first->width<2||first->height<2||first->width>4096||first->height>2160)return;
-        if(second&&(second->width!=first->width||second->height!=first->height))return;
+        if(!first||first->width<2||first->height<2||first->width>4096||first->height>2160){
+            if(SkipChanged(Skip::FrameSize))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: bad frame size (frame {}, {}x{})",first!=nullptr,
+                         first?first->width:0u,first?first->height:0u);
+            return;
+        }
+        if(second&&(second->width!=first->width||second->height!=first->height)){
+            if(SkipChanged(Skip::PairMismatch))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: second frame mismatch ({}x{} vs {}x{})",
+                         first->width,first->height,second->width,second->height);
+            return;
+        }
         const auto format=EncodedFormat(source_format);
-        if(format!=VK_FORMAT_R8G8B8A8_UNORM&&format!=VK_FORMAT_B8G8R8A8_UNORM)return;
+        if(format!=VK_FORMAT_R8G8B8A8_UNORM&&format!=VK_FORMAT_B8G8R8A8_UNORM){
+            if(SkipChanged(Skip::Format))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: unsupported format (source {}, mapped {})",
+                         static_cast<int>(source_format),static_cast<int>(format));
+            return;
+        }
         const VkOffset3D crop0{static_cast<s32>(layout.screen.left),static_cast<s32>(layout.screen.top),0};
         const VkOffset3D crop1{static_cast<s32>(layout.screen.right),static_cast<s32>(layout.screen.bottom),1};
-        if(crop0.x<0||crop0.y<0||crop1.x>static_cast<s32>(first->width)||crop1.y>static_cast<s32>(first->height)||crop1.x<=crop0.x||crop1.y<=crop0.y)return;
+        if(crop0.x<0||crop0.y<0||crop1.x>static_cast<s32>(first->width)||crop1.y>static_cast<s32>(first->height)||crop1.x<=crop0.x||crop1.y<=crop0.y){
+            if(SkipChanged(Skip::Crop))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: bad crop ({},{})-({},{}) frame {}x{}",
+                         crop0.x,crop0.y,crop1.x,crop1.y,first->width,first->height);
+            return;
+        }
         const bool scale=first->width!=Width||first->height!=Height||crop0.x||crop0.y||crop1.x!=Width||crop1.y!=Height;
         if(scale){
             const auto features=device.GetPhysical().GetFormatProperties(format).optimalTilingFeatures;
             constexpr auto need=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-            if((features&need)!=need)return;
+            if((features&need)!=need){
+                if(SkipChanged(Skip::NoBlit))
+                    LOG_INFO(Render_Vulkan,"Go capture skipped: no blit support (format {}, features 0x{:x})",
+                             static_cast<int>(format),static_cast<u32>(features));
+                return;
+            }
         }
         Task task{};task.count=second?2:1;task.generation=demand.generation;task.fps=demand.fps==30?30:60;
         task.captured_us=now;
@@ -183,7 +237,12 @@ struct SnapGoCapture::Impl {
         task.format=format==VK_FORMAT_B8G8R8A8_UNORM?1:0;task.half_ns=half_ns;
         u32 reserved=0;
         for(size_t i=0;i<slots.size()&&reserved<task.count;++i){bool available=false;if(slots[i].occupied.compare_exchange_strong(available,true,std::memory_order_acq_rel))task.slots[reserved++]=i;}
-        if(reserved!=task.count){for(u32 i=0;i<reserved;++i)slots[task.slots[i]].occupied.store(false,std::memory_order_release);return;}
+        if(reserved!=task.count){
+            for(u32 i=0;i<reserved;++i)slots[task.slots[i]].occupied.store(false,std::memory_order_release);
+            if(SkipChanged(Skip::NoSlot))
+                LOG_INFO(Render_Vulkan,"Go capture skipped: no free slot (needed {}, got {})",task.count,reserved);
+            return;
+        }
         bool recorded=false;
         try {
             if(!worker.joinable())worker=std::thread([this]{Run();});
@@ -199,18 +258,26 @@ struct SnapGoCapture::Impl {
                 const u32 source_width=frames[i]->width,source_height=frames[i]->height;
                 const bool initialized=slot.initialized;
                 const auto& dispatch=device.GetDispatchLoader();
-                const SnapGoTransfer::Commands commands{dispatch.vkCmdPipelineBarrier,
+                const Nxn1xGoTransfer::Commands commands{dispatch.vkCmdPipelineBarrier,
                     dispatch.vkCmdCopyImage,dispatch.vkCmdBlitImage,dispatch.vkCmdCopyImageToBuffer};
-                const SnapGoTransfer::Transfer transfer{src,encoded,scaled,dst,source_width,source_height,
+                const Nxn1xGoTransfer::Transfer transfer{src,encoded,scaled,dst,source_width,source_height,
                                                         crop0,crop1,scale,initialized};
                 scheduler.Record([commands,transfer](vk::CommandBuffer cmd){
-                    SnapGoTransfer::Record(commands,*cmd,transfer);
+                    Nxn1xGoTransfer::Record(commands,*cmd,transfer);
                 });
                 recorded=true;if(scale)slot.initialized=true;
             }
             {std::lock_guard lock{mutex};tasks[(head+count)%tasks.size()]=task;++count;}
-            next_capture=now+SnapGoPacing::AdmissionPeriod(task.fps,second!=nullptr);wake.notify_one();
+            next_capture=now+Nxn1xGoPacing::AdmissionPeriod(task.fps,second!=nullptr);wake.notify_one();
+            last_skip=Skip::None;
+            if(recorded_generation!=task.generation){
+                recorded_generation=task.generation;
+                LOG_INFO(Render_Vulkan,"Go capture: first frame recorded (generation {}, {}x{}, format {}, scale {})",
+                         task.generation,first->width,first->height,static_cast<int>(format),scale);
+            }
         }catch(...){
+            if(SkipChanged(Skip::Exception))
+                LOG_WARNING(Render_Vulkan,"Go capture skipped: exception while recording (recorded {})",recorded);
             // If any command was recorded, retain those slots through their tick.
             if(recorded){task.generation=0;std::lock_guard lock{mutex};tasks[(head+count)%tasks.size()]=task;++count;wake.notify_one();}
             else for(u32 i=0;i<task.count;++i)slots[task.slots[i]].occupied.store(false,std::memory_order_release);
@@ -218,10 +285,10 @@ struct SnapGoCapture::Impl {
     }
 };
 
-SnapGoCapture::SnapGoCapture(const Device& d,MemoryAllocator& a,Scheduler& s):impl{std::make_unique<Impl>(d,a,s)}{}
-SnapGoCapture::~SnapGoCapture()=default;
-void SnapGoCapture::Stop() noexcept{impl->Stop();}
-void SnapGoCapture::Reset() noexcept{impl->Reset();}
-void SnapGoCapture::Single(Frame* f,VkFormat format,const Layout::FramebufferLayout& layout) noexcept{impl->Record(f,nullptr,format,layout,0);}
-void SnapGoCapture::Pair(Frame* generated,Frame* original,VkFormat format,const Layout::FramebufferLayout& layout,s64 half_ns) noexcept{impl->Record(generated,original,format,layout,half_ns);}
+Nxn1xGoCapture::Nxn1xGoCapture(const Device& d,MemoryAllocator& a,Scheduler& s):impl{std::make_unique<Impl>(d,a,s)}{}
+Nxn1xGoCapture::~Nxn1xGoCapture()=default;
+void Nxn1xGoCapture::Stop() noexcept{impl->Stop();}
+void Nxn1xGoCapture::Reset() noexcept{impl->Reset();}
+void Nxn1xGoCapture::Single(Frame* f,VkFormat format,const Layout::FramebufferLayout& layout) noexcept{impl->Record(f,nullptr,format,layout,0);}
+void Nxn1xGoCapture::Pair(Frame* generated,Frame* original,VkFormat format,const Layout::FramebufferLayout& layout,s64 half_ns) noexcept{impl->Record(generated,original,format,layout,half_ns);}
 }

@@ -19,6 +19,11 @@
 #include "core/nvn/nvn_layer.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/nvn_display.h"
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+#include "common/dlss_fg_setting.h"
+#include "video_core/renderer_vulkan/dlss_nr_status.h"
+#include "video_core/renderer_vulkan/nvn_dlss_nr.h"
+#endif
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -38,8 +43,12 @@ struct State {
     Scheduler* scheduler{};
     vk::Image image;
     vk::ImageView view;
+    VkImage active_image{};
+    VkImageView active_view{};
     u32 width{};
     u32 height{};
+    u32 active_width{};
+    u32 active_height{};
     VkFormat format{VK_FORMAT_UNDEFINED};
     bool fresh{}; // the image was just made: its first copy starts from UNDEFINED
     u64 copied_ticket{};
@@ -160,73 +169,100 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
         }
         scheduler.RequestOutsideRenderPassOperationContext();
         const VkImage src = reinterpret_cast<VkImage>(static_cast<uintptr_t>(config.nvn_image));
-        scheduler.Record([src, dst = *g.image, width = g.width, height = g.height,
-                          fresh = g.fresh](vk::CommandBuffer cmdbuf) {
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            const std::array<VkImageMemoryBarrier, 2> before{{
-                {
+        VkImage shown_image = *g.image;
+        VkImageView shown_view = *g.view;
+        u32 shown_width = g.width;
+        u32 shown_height = g.height;
+        bool handled_by_dlss_nr = false;
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+        handled_by_dlss_nr = NvnDlssNr::ProcessDisplayFrame(
+            device, scheduler, src, *g.image, *g.view, g.width, g.height, g.format, g.fresh,
+            config.nvn_ticket, shown_image, shown_view, shown_width, shown_height);
+#endif
+        if (!handled_by_dlss_nr) {
+            scheduler.Record([src, dst = *g.image, width = g.width, height = g.height,
+                              fresh = g.fresh](vk::CommandBuffer cmdbuf) {
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                const std::array<VkImageMemoryBarrier, 2> before{{
+                    {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = src,
+                        .subresourceRange = range,
+                    },
+                    {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = fresh ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT},
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .oldLayout = fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+                        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = dst,
+                        .subresourceRange = range,
+                    },
+                }};
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, before);
+                const VkImageCopy region{
+                    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .srcOffset = {0, 0, 0},
+                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                    .dstOffset = {0, 0, 0},
+                    .extent = {width, height, 1},
+                };
+                cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, region);
+                const VkImageMemoryBarrier after{
                     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                     .pNext = nullptr,
-                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                     .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .image = src,
-                    .subresourceRange = range,
-                },
-                {
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    .pNext = nullptr,
-                    .srcAccessMask = fresh ? VkAccessFlags{0} : VkAccessFlags{VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT},
-                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                    .oldLayout = fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
                     .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .image = dst,
                     .subresourceRange = range,
-                },
-            }};
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {}, before);
-            const VkImageCopy region{
-                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                .srcOffset = {0, 0, 0},
-                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                .dstOffset = {0, 0, 0},
-                .extent = {width, height, 1},
-            };
-            cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, region);
-            const VkImageMemoryBarrier after{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = dst,
-                .subresourceRange = range,
-            };
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   0, after);
-        });
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, after);
+            });
+        }
         g.fresh = false;
+        g.active_image = shown_image;
+        g.active_view = shown_view;
+        g.active_width = shown_width;
+        g.active_height = shown_height;
         g.copied_ticket = config.nvn_ticket;
         g.copied_now.push_back({scheduler.CurrentTick(), config.nvn_ticket});
         ++g.copies;
+    } else if (g.image) {
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+        if (!Settings::dlss_nr.GetValue() && g.active_image != *g.image) {
+            g.active_image = *g.image;
+            g.active_view = *g.view;
+            g.active_width = g.width;
+            g.active_height = g.height;
+            VideoCommon::DlssNrStatus::mode.store(VideoCommon::DlssNrStatus::Off,
+                                                  std::memory_order_relaxed);
+        }
+#endif
     }
     g.last_use_tick = scheduler.CurrentTick();
     return FramebufferTextureInfo{
-        .image = *g.image,
-        .image_view = *g.view,
+        .image = g.active_image ? g.active_image : *g.image,
+        .image_view = g.active_view ? g.active_view : *g.view,
         .width = config.width,
         .height = config.height,
-        .scaled_width = g.width,
-        .scaled_height = g.height,
+        .scaled_width = g.active_width ? g.active_width : g.width,
+        .scaled_height = g.active_height ? g.active_height : g.height,
     };
 }
 
@@ -283,6 +319,10 @@ void Shutdown() {
         Core::NvnLayer::OutputDone(r.ticket);
     }
     g.copied_now.clear();
+    g.active_view = {};
+    g.active_image = {};
+    g.active_width = 0;
+    g.active_height = 0;
     g.view = {};
     g.image = {};
     g.copied_ticket = 0;

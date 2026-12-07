@@ -70,6 +70,7 @@ SWITCHABLE(int, true);
 SWITCHABLE(s64, false);
 SWITCHABLE(u16, true);
 SWITCHABLE(u32, false);
+SWITCHABLE(u32, true);
 SWITCHABLE(u8, false);
 SWITCHABLE(u8, true);
 
@@ -90,6 +91,27 @@ SwitchableSetting<bool> dlss_upscale{
     values.linkage, true, "dlss_upscale", Category::Renderer, Specialization::Default, true, false};
 SwitchableSetting<u32, true> dlss_fg_source{
     values.linkage, 0, 0, 2, "frame_gen_source", Category::Renderer, Specialization::Default, true, false};
+
+SwitchableSetting<bool> dlss_nr{
+    values.linkage, false, "dlss_neural_rendering", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_input_mode{
+    values.linkage, 0, 0, 2, "dlss_nr_input_mode", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_model{
+    values.linkage, 0, 0, 2, "dlss_nr_model", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_preset{
+    values.linkage, 2, 0, 7, "dlss_nr_preset", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_working_scale{
+    values.linkage, 100, 50, 100, "dlss_nr_working_scale", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_intensity{
+    values.linkage, 100, 0, 100, "dlss_nr_intensity", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_structure_strength{
+    values.linkage, 70, 0, 100, "dlss_nr_structure_strength", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_tone_strength{
+    values.linkage, 30, 0, 100, "dlss_nr_tone_strength", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<bool> dlss_nr_auto_mask{
+    values.linkage, true, "dlss_nr_auto_mask", Category::Renderer, Specialization::Paired, true, true};
+SwitchableSetting<u32, true> dlss_nr_skin_strength{
+    values.linkage, 50, 0, 100, "dlss_nr_skin_strength", Category::Renderer, Specialization::Paired, true, true};
 
 SwitchableSetting<NpuFgMode> npu_fg_mode{
     values.linkage,         NpuFgMode::Off, "npu_fg_mode", Category::RendererAdvanced,
@@ -270,7 +292,7 @@ void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression
 }
 
 bool IsDockedMode() {
-    return SnapGo::UsesCompactRenderProfile() ||
+    return Nxn1xGo::UsesCompactRenderProfile() ||
            values.use_docked_mode.GetValue() == Settings::ConsoleMode::Docked;
 }
 
@@ -433,7 +455,7 @@ static bool EnvForcesRes1x(u64 program_id) {
 void UpdateRescalingInfo() {
     const bool ns2 = Switch2Res1x();
     const bool env_1x = EnvForcesRes1x(GetCurrentProgramID());
-    const auto setup = SnapGo::UsesCompactRenderProfile() || ns2 || env_1x
+    const auto setup = Nxn1xGo::UsesCompactRenderProfile() || ns2 || env_1x
                            ? ResolutionSetup::Res1X
                            : values.resolution_setup.GetValue();
     if (ns2 && values.resolution_setup.GetValue() != ResolutionSetup::Res1X) {

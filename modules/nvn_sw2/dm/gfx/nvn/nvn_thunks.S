@@ -7443,6 +7443,26 @@ _nvnth_743:
     stadd x17, [x16]
     ldr x17, [x16, #8]
     br x17
+    .globl _nvnth_744
+_nvnth_744:
+    adrp x16, _nvn_slot@PAGE
+    add x16, x16, _nvn_slot@PAGEOFF
+    mov x17, #11904
+    add x16, x16, x17
+    mov x17, #1
+    stadd x17, [x16]
+    ldr x17, [x16, #8]
+    br x17
+    .globl _nvnth_745
+_nvnth_745:
+    adrp x16, _nvn_slot@PAGE
+    add x16, x16, _nvn_slot@PAGEOFF
+    mov x17, #11920
+    add x16, x16, x17
+    mov x17, #1
+    stadd x17, [x16]
+    ldr x17, [x16, #8]
+    br x17
     .globl _nvnthf_0
 _nvnthf_0:
     adrp x16, _nvn_slot@PAGE
@@ -13395,6 +13415,22 @@ _nvnthf_743:
     add x16, x16, x17
     ldr x17, [x16, #8]
     br x17
+    .globl _nvnthf_744
+_nvnthf_744:
+    adrp x16, _nvn_slot@PAGE
+    add x16, x16, _nvn_slot@PAGEOFF
+    mov x17, #11904
+    add x16, x16, x17
+    ldr x17, [x16, #8]
+    br x17
+    .globl _nvnthf_745
+_nvnthf_745:
+    adrp x16, _nvn_slot@PAGE
+    add x16, x16, _nvn_slot@PAGEOFF
+    mov x17, #11920
+    add x16, x16, x17
+    ldr x17, [x16, #8]
+    br x17
     .data
     .p2align 3
     .globl _nvn_thunk
@@ -14143,6 +14179,8 @@ _nvn_thunk:
     .quad _nvnth_741
     .quad _nvnth_742
     .quad _nvnth_743
+    .quad _nvnth_744
+    .quad _nvnth_745
     .globl _nvn_thunk_fast
 _nvn_thunk_fast:
     .quad _nvnthf_0
@@ -14889,6 +14927,8 @@ _nvn_thunk_fast:
     .quad _nvnthf_741
     .quad _nvnthf_742
     .quad _nvnthf_743
+    .quad _nvnthf_744
+    .quad _nvnthf_745
     .globl _nvn_names
 _nvn_names:
     .quad Ln0
@@ -15635,6 +15675,8 @@ _nvn_names:
     .quad Ln741
     .quad Ln742
     .quad Ln743
+    .quad Ln744
+    .quad Ln745
     .cstring
 Ln0: .asciz "nvnDeviceBuilderSetDefaults"
 Ln1: .asciz "nvnDeviceBuilderSetFlags"
@@ -16380,3 +16422,5 @@ Ln740: .asciz "nvnWindowBuilderGetAcquireTimeout"
 Ln741: .asciz "nvnWindowSetAcquireTimeout"
 Ln742: .asciz "nvnWindowGetAcquireTimeout"
 Ln743: .asciz "nvnTextureGetNvRmSurfaceNVX"
+Ln744: .asciz "nvnSyncInitializeFromNvRmSyncNVX"
+Ln745: .asciz "nvnSyncGetNvRmSyncNVX"

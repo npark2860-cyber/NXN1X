@@ -769,11 +769,30 @@ NVN(nvnTextureViewSetTarget, void, NVNtextureView *v, NVNtextureTarget t) { VW(v
 NVN(nvnTextureViewGetLayers, NVNboolean, const NVNtextureView *v, int *min, int *n) {
     const view_t *o = (const view_t *)v; *min = o->min_layer; *n = o->nlayers; return o->set_layers;
 }
-NVN(nvnTextureGetViewOffset, ptrdiff_t, const NVNtexture *t, const NVNtextureView *v) {
-    const tex_t *o = CTX(t); const view_t *w = (const view_t *)v;
+// Byte offset of a view's first level and layer in the storage of a texture with this description and layer size
+static uint64_t view_offset(const nvn_texdesc *d, uint64_t layer_size, const view_t *w) {
     if (!w) return 0;
-    uint64_t off = w->set_levels ? nvn_tex_level_offset(&o->d, (unsigned)w->base_level) : 0;
-    if (w->set_layers) off += (uint64_t)w->min_layer * o->L.layer_size;
+    uint64_t off = w->set_levels ? nvn_tex_level_offset(d, (unsigned)w->base_level) : 0;
+    if (w->set_layers) off += (uint64_t)w->min_layer * layer_size;
+    return off;
+}
+NVN(nvnTextureGetViewOffset, ptrdiff_t, const NVNtexture *t, const NVNtextureView *v) {
+    const tex_t *o = CTX(t);
+    return (ptrdiff_t)view_offset(&o->d, o->L.layer_size, (const view_t *)v);
+}
+// The same offset for a texture not initialized yet (Kirby Air Riders asks the builder; Longshot nvn_native.c answers it the same way)
+NVN_NOPROTO(nvnTextureBuilderGetViewOffset, ptrdiff_t, const NVNtextureBuilder *b, const NVNtextureView *v) {
+    const tex_builder_t *tb = (const tex_builder_t *)b;
+    nvn_texlayout L;
+    nvn_tex_layout(&tb->d, &L);
+    const uint64_t off = view_offset(&tb->d, L.layer_size, (const view_t *)v);
+    static _Atomic uint32_t logged;
+    if (atomic_fetch_add(&logged, 1) < 16) {
+        const view_t *w = (const view_t *)v;
+        LOG("[nvn] TextureBuilderGetViewOffset: %ux%ux%u levels %u format %#x target %d, view level %d layer %d -> %#llx",
+            tb->d.width, tb->d.height, tb->d.depth, tb->d.levels, (unsigned)tb->d.format, (int)tb->d.target,
+            w && w->set_levels ? (int)w->base_level : -1, w && w->set_layers ? (int)w->min_layer : -1, (unsigned long long)off);
+    }
     return (ptrdiff_t)off;
 }
 // texdiag (11-21, NPARK: OoT terrain shows the sky like water in Kokiri; NX2navi docs/maxwell.md 2.2: OoT copies BC4 material textures read back with
@@ -5063,6 +5082,80 @@ NVN_NOPROTO(nvnTextureGetNvRmSurfaceNVX, uint64_t, const NVNtexture *texture, ui
     return t->L.size;
 }
 #endif
+// NvRm sync interop. A NULL proc made Yoshi and the Mysterious Book jump to address 0 when its first movie started.
+// The caller's NvRmSync object (SDK NvRmSyncCreateFromSyncpointsWithAttr / NvRmSyncExtractSyncpoint): +0x08 kind (1 empty), +0x0c syncpoint count,
+// +0x10 inline capacity, +0x18 the entries past it, +0x24 the inline entries, 0x18 bytes each, starting with (syncpoint id, threshold)
+enum { NVRM_SYNC_COUNT = 0x0c, NVRM_SYNC_INLINE_CAP = 0x10, NVRM_SYNC_MORE = 0x18, NVRM_SYNC_ENTRY0 = 0x24, NVRM_SYNC_ENTRY_BYTES = 0x18 };
+// Entry i of an NvRmSync object: the inline ones first, then the separate array (NvRmSyncExtractSyncpoint's order). NULL when the object has no such entry
+static const uint8_t *nvrm_sync_entry(const uint8_t *o, uint32_t i) {
+    uint32_t cap;
+    memcpy(&cap, o + NVRM_SYNC_INLINE_CAP, sizeof cap);
+    if (i < cap) return o + NVRM_SYNC_ENTRY0 + (size_t)i * NVRM_SYNC_ENTRY_BYTES;
+    const uint8_t *more;
+    memcpy(&more, o + NVRM_SYNC_MORE, sizeof more);
+    return more ? more + (size_t)(i - cap) * NVRM_SYNC_ENTRY_BYTES : NULL;
+}
+// Imports a fence that is already reached (an empty object, or syncpoints with threshold 0) as a signaled sync: a queue fence whose ticket 0 is done, so
+// nvnSyncWait answers ALREADY_SIGNALED and nvnQueueWaitSync does not wait. Yoshi's movie library imports the object nvnSyncGetNvRmSyncNVX just made, then
+// queues the copy of the decoded frame behind it; on failure it skips the copy and the movie stays black.
+// A syncpoint not known to be reached cannot be waited for here (no host1x syncpoint values in the NVN layer), so it stays a failure
+NVN_NOPROTO(nvnSyncInitializeFromNvRmSyncNVX, uint32_t, NVNsync *sync, NVNdevice *device, const void *nvrm_sync) {
+    static int said;
+    (void)device;
+    if (!sync || !nvrm_sync) return 0;
+    const uint8_t *o = nvrm_sync;
+    uint32_t count;
+    memcpy(&count, o + NVRM_SYNC_COUNT, sizeof count);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = nvrm_sync_entry(o, i);
+        uint32_t fence[2] = {0, 0};
+        if (e) memcpy(fence, e, sizeof fence);
+        if (!e || fence[1]) {
+            if (said++ < 8) LOG("[RED] nvnSyncInitializeFromNvRmSyncNVX(sync %p): syncpoint %u of %u (id %u, threshold %u) may not be reached, returns failure",
+                                (void *)sync, i, count, fence[0], fence[1]);
+            return 0;
+        }
+    }
+    sync_t *s = (sync_t *)sync;
+    s->magic = MAGIC('S', 'Y', 'N', 'C');
+    atomic_store_explicit(&s->fence, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->fenced, 1, memory_order_release);
+    if (said++ < 8) LOG("nvnSyncInitializeFromNvRmSyncNVX(sync %p): %u syncpoint(s), all reached, imported as signaled", (void *)sync, count);
+    return 1;
+}
+// The SDK exports a sync with no fence as an empty object. A fenced sync is waited for here, then exported as syncpoint 0 with threshold 0, a fence that is
+// already reached (host1x syncpoint values only grow). The kind word stays as the caller set it: kind 3 needs the SDK's guest dispatch table, which
+// NvRmSyncClose calls through, and NvRmSyncExtractSyncpoint reads only the count and the entries.
+// Yoshi's movie library takes syncpoint 0 out of the object right after this call and panics when there is none
+NVN_NOPROTO(nvnSyncGetNvRmSyncNVX, uint32_t, const NVNsync *sync, void *nvrm_sync) {
+    static int said;
+    if (!sync || !nvrm_sync) return 0;
+    uint8_t *o = nvrm_sync;
+    const sync_t *s = (const sync_t *)sync;
+    const uint32_t zero = 0;
+    if (!atomic_load_explicit(&s->fenced, memory_order_acquire)) {
+        memcpy(o + NVRM_SYNC_COUNT, &zero, sizeof zero);
+        if (said++ < 8) LOG("nvnSyncGetNvRmSyncNVX(sync %p): no fence, exported empty", (const void *)sync);
+        return 1;
+    }
+    uint32_t cap;
+    memcpy(&cap, o + NVRM_SYNC_INLINE_CAP, sizeof cap);
+    if (!cap) {
+        if (said++ < 8) LOG("[RED] nvnSyncGetNvRmSyncNVX(sync %p): the NvRmSync object has no inline entry, returns failure", (const void *)sync);
+        return 0;
+    }
+    const NVNsyncWaitResult r = s49i_nvnSyncWait(sync, UINT64_MAX);
+    if (r == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED || r == NVN_SYNC_WAIT_RESULT_FAILED) {
+        if (said++ < 8) LOG("[RED] nvnSyncGetNvRmSyncNVX(sync %p): the fence wait failed (%d), returns failure", (const void *)sync, (int)r);
+        return 0;
+    }
+    const uint32_t one = 1;
+    const uint32_t reached[2] = {0, 0};
+    memcpy(o + NVRM_SYNC_ENTRY0, reached, sizeof reached);
+    memcpy(o + NVRM_SYNC_COUNT, &one, sizeof one);
+    if (said++ < 8) LOG("nvnSyncGetNvRmSyncNVX(sync %p): fence done (wait result %d), exported as syncpoint 0 threshold 0", (const void *)sync, (int)r);
+    return 1;
+}
 // Transform feedback (vertex outputs captured into buffers): Pokémon Legends: Z-A skins its characters this way. A vertex-only program writes skinned positions and packed normals / tangents
 // under rasterizer discard, and the character draws read those buffers as vertex streams. Recorded here and run at replay by the shader's main0_tf entry point, a vertex function that stores the
 // captured outputs into the bound buffers (dmsh_build.py vs_tf, the layout from the program's control section; nvn_mtl.m tf_* for the replay)

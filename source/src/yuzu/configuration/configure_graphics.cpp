@@ -399,7 +399,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 
     for (const auto setting : Settings::values.linkage.by_category[Settings::Category::Renderer]) {
         const auto& key = setting->GetLabel();
-        if (key == "nx2_frame_rate_limit" || key == "fps_limit" || key.starts_with("hdr_")) continue;
+        if (key == "nx2_frame_rate_limit" || key == "fps_limit" || key.starts_with("hdr_") ||
+            key == "dlss_upscale" || key == "dlss_neural_rendering" ||
+            key.starts_with("dlss_nr_")) continue;
 #ifdef _WIN32
         if (setting->Id() == Settings::values.vulkan_driver.Id() && !Vulkan::SupportsBundledTurnip()) {
             continue;

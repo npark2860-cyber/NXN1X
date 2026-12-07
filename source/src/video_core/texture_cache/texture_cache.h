@@ -18,6 +18,7 @@
 #include "common/alignment.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
+#include "common/unmapped_read_diag.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/kepler_compute.h"
@@ -1965,6 +1966,20 @@ template <typename StagingBuffer>
 void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) {
     const std::span<u8> mapped_span = staging.mapped_span;
     const GPUVAddr gpu_addr = image.gpu_addr;
+    // unmapdiag: the image this upload reads (common/unmapped_read_diag.h)
+    const Common::UnmappedReadDiag::Reader unmapped_read_reader{
+        .what = "texture upload",
+        .address = image.gpu_addr,
+        .size = image.guest_size_bytes,
+        .width = image.info.size.width,
+        .height = image.info.size.height,
+        .depth = image.info.size.depth,
+        .levels = static_cast<u32>(image.info.resources.levels),
+        .layers = static_cast<u32>(image.info.resources.layers),
+        .format = static_cast<u32>(image.info.format),
+        .type = static_cast<u32>(image.info.type),
+    };
+    const Common::UnmappedReadDiag::Scope unmapped_read_scope{unmapped_read_reader};
 
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
         gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
@@ -2252,6 +2267,20 @@ void TextureCache<P>::TickAsyncUnswizzle() {
 
     PendingUnswizzle& task = unswizzle_queue.front();
     Image& image = slot_images[task.image_id];
+    // unmapdiag: the image this upload reads (common/unmapped_read_diag.h)
+    const Common::UnmappedReadDiag::Reader unmapped_read_reader{
+        .what = "texture upload in parts",
+        .address = image.gpu_addr,
+        .size = image.guest_size_bytes,
+        .width = image.info.size.width,
+        .height = image.info.size.height,
+        .depth = image.info.size.depth,
+        .levels = static_cast<u32>(image.info.resources.levels),
+        .layers = static_cast<u32>(image.info.resources.layers),
+        .format = static_cast<u32>(image.info.format),
+        .type = static_cast<u32>(image.info.type),
+    };
+    const Common::UnmappedReadDiag::Scope unmapped_read_scope{unmapped_read_reader};
 
     if (!task.initialized) {
         task.total_size = MapSizeBytes(image);

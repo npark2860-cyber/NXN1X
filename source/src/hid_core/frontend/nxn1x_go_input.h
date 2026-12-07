@@ -8,9 +8,9 @@
 
 namespace Core::HID {
 class HIDCore;
-class SnapGoInputBridge {
+class Nxn1xGoInputBridge {
 public:
-    explicit SnapGoInputBridge(HIDCore& core);
+    explicit Nxn1xGoInputBridge(HIDCore& core);
     void Update();
     void Reset();
     void Pad(NpadIdType id, NpadButtonState& buttons, AnalogSticks& sticks);
@@ -20,7 +20,7 @@ public:
 private:
     HIDCore& core;
     mutable std::mutex mutex;
-    SnapGoInput input{};
+    Nxn1xGoInput input{};
     NpadIdType target{NpadIdType::Invalid};
     bool session{}, blocked{}, touch_owned{}, home_owned{}, home_suppressed{};
     std::array<GoMath::RecoveryGate, 10> gates;

@@ -15,5 +15,5 @@ MIT-licensed code is used here under the terms of its MIT license, which permits
 
 ## Not in this repository
 
-- NVIDIA DLSS / DLSS-G and Streamline runtime DLLs (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `sl.*.dll`) are NVIDIA's, under NVIDIA's licenses. They are not part of the source. A binary release that ships them must include NVIDIA's license files (`license.txt`, `nvngx_dlss.license.txt`, `ngx-license.txt`, `reflex.license.txt` from the `streamline` folder).
+- NVIDIA DLSS / DLSS-G / DLSS 5 Neural Rendering and Streamline runtime DLLs (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssnr.dll`, `sl.*.dll`) are NVIDIA's, under NVIDIA's licenses. They are not part of the source. A binary release that ships them must include NVIDIA's license files (`license.txt`, `nvngx_dlss.license.txt`, `ngx-license.txt`, `reflex.license.txt` from the `streamline` folder).
 - No Nintendo keys, firmware, system files, saves or game files are included or distributed. Users supply their own legally obtained dumps.

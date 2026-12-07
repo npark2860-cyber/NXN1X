@@ -165,6 +165,7 @@ IPlatformServiceManager::IPlatformServiceManager(Core::System& system_, const ch
         {2100, &IPlatformServiceManager::RequestLoadNxFont, "RequestLoadNxFont"},
         {2000, &IPlatformServiceManager::GetBuiltInFontSharedMemory, "GetBuiltInFontSharedMemory (Switch 2)"},
         {2010, &IPlatformServiceManager::GetBuiltInFontData, "GetBuiltInFontData (Switch 2)"},
+        {2020, &IPlatformServiceManager::GetBuiltInFontDataList, "GetBuiltInFontDataList (Switch 2)"},
     };
     // clang-format on
     RegisterHandlers(functions);
@@ -349,6 +350,42 @@ void IPlatformServiceManager::GetBuiltInFontData(HLERequestContext& ctx) {
     rb.Push<u32>(0);
     rb.Push<u32>(region.offset);
     rb.Push<u32>(region.size);
+}
+
+// The list form of GetBuiltInFontData: one entry for each requested type, in the order asked. The
+// SDK polls it every 100 ms until it says the fonts are loaded (Kirby and the Forgotten Land's
+// Switch 2 Edition waits on it before its first frame), then maps the GetBuiltInFontSharedMemory
+// memory and adds each entry's offset to it.
+// Request: the language code (u64) and then the flag (bool), a send buffer of u8 types and a
+// receive buffer of entries. Reply: the loaded bool, then the entry count (s32).
+void IPlatformServiceManager::GetBuiltInFontDataList(HLERequestContext& ctx) {
+    // The SDK puts the u64 first; the CMIF serializer wants its arguments in ascending alignment.
+    IPC::RequestParser rp{ctx};
+    const u64 language_code = rp.Pop<u64>();
+    const bool flag = (rp.Pop<u32>() & 1) != 0;
+    const auto font_types = ctx.ReadBuffer(0);
+    const size_t capacity = ctx.GetWriteBufferNumElements<BuiltInFontEntry>(0);
+    const size_t count = (std::min)(font_types.size(), capacity);
+    const auto& regions = impl->builtin_font_regions;
+    std::vector<BuiltInFontEntry> fonts(count);
+    for (size_t i = 0; i < count; ++i) {
+        const u8 type = font_types[i];
+        const FontRegion region = type < regions.size() ? regions[type] : EMPTY_REGION;
+        fonts[i] = BuiltInFontEntry{
+            .type = type,
+            .flags = 0,
+            .reserved = 0,
+            .offset = region.offset,
+            .size = region.size,
+        };
+    }
+    ctx.WriteBuffer(fonts);
+    LOG_INFO(Service_NS, "Switch 2 GetBuiltInFontDataList: {} fonts, language_code={:#x}, flag={}",
+             count, language_code, flag);
+    IPC::ResponseBuilder rb{ctx, 4};
+    rb.Push(ResultSuccess);
+    rb.Push<u32>(1);
+    rb.Push<s32>(static_cast<s32>(count));
 }
 
 IPlatformServiceManager::~IPlatformServiceManager() {

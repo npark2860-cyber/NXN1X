@@ -51,12 +51,12 @@ void SyncGlobalLanguageFromCode(LanguageCode language_code) {
 }
 
 void SyncGlobalRegionFromCode(SystemRegionCode region_code) {
-    const auto region_index = static_cast<std::size_t>(region_code);
-    if (region_index > static_cast<std::size_t>(Settings::Region::Taiwan)) {
+    if (static_cast<u32>(region_code) > static_cast<u32>(SystemRegionCode::China)) {
         return;
     }
 
-    Settings::values.region_index.SetValue(static_cast<Settings::Region>(region_index));
+    Settings::values.region_index.SetValue(
+        ToSettingsRegion(region_code, Settings::values.region_index.GetValue()));
 }
 
 } // Anonymous namespace
@@ -350,8 +350,7 @@ ISystemSettingsServer::ISystemSettingsServer(Core::System& system_)
 
     SetupSettings();
 
-    m_system_settings.region_code =
-        static_cast<SystemRegionCode>(::Settings::values.region_index.GetValue());
+    m_system_settings.region_code = ToSystemRegionCode(::Settings::values.region_index.GetValue());
 
     // TODO: Remove this when starter applet is fully functional
     EulaVersion eula_version{

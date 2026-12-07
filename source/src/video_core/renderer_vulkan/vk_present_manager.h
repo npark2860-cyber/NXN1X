@@ -48,6 +48,8 @@ struct Frame {
     bool generated{};
     bool discard{};
     bool is_native_hdr_pq{};
+    // Image format chosen instead of the swapchain's (Go compact: 8-bit SDR); UNDEFINED = the swapchain's
+    VkFormat override_format{};
     VkDescriptorSet hdr_desc_set{};
     VkImageView hdr_bound_view{};
     u64 nvn_fg_ticket{}, nvn_original_ticket{};
@@ -99,8 +101,9 @@ public:
     }
 
     /// Recreates the present frame to match the provided parameters
+    /// override_image_format: the frame image's format instead of the swapchain's (UNDEFINED = swapchain's)
     void RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
-                       VkRenderPass rd);
+                       VkRenderPass rd, VkFormat override_image_format = VK_FORMAT_UNDEFINED);
 
     /// Waits for the present thread to finish presenting all queued frames.
     void WaitPresent();

@@ -21,6 +21,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/ub_keep.h"
+#include "common/unmapped_read_diag.h"
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
@@ -554,6 +555,7 @@ void DeviceMemoryManager<Traits>::ReadBlock(DAddr address, void* dest_pointer, s
                 HW_Memory,
                 "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
                 current_vaddr, address, size);
+            Common::UnmappedReadDiag::Report(current_vaddr, address, size);
             std::memset(dest_pointer, 0, copy_amount);
         },
         [&](size_t copy_amount, const u8* const src_ptr) {
@@ -618,6 +620,7 @@ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_poin
                 HW_Memory,
                 "Unmapped Device ReadBlock @ {:#016x} (start address = {:#016x}, size = {})",
                 current_vaddr, address, size);
+            Common::UnmappedReadDiag::Report(current_vaddr, address, size);
             std::memset(dest_pointer, 0, copy_amount);
         },
         [&](size_t copy_amount, const u8* const src_ptr) {

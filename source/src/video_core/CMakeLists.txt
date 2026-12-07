@@ -176,10 +176,10 @@ add_library(video_core STATIC
     renderer_vulkan/vk_adreno_profiler.h
     renderer_vulkan/renderer_vulkan.h
     renderer_vulkan/renderer_vulkan.cpp
-    renderer_vulkan/vk_snap_go_capture.cpp
-    renderer_vulkan/vk_snap_go_capture.h
-    renderer_vulkan/snap_go_pacing.h
-    renderer_vulkan/snap_go_transfer.h
+    renderer_vulkan/vk_nxn1x_go_capture.cpp
+    renderer_vulkan/vk_nxn1x_go_capture.h
+    renderer_vulkan/nxn1x_go_pacing.h
+    renderer_vulkan/nxn1x_go_transfer.h
     renderer_vulkan/vk_blit_screen.cpp
     renderer_vulkan/vk_blit_screen.h
     renderer_vulkan/vk_buffer_cache_base.cpp
@@ -413,7 +413,28 @@ target_link_libraries(video_core PUBLIC shader_recompiler stb bc_decoder gpu_log
 if (TARGET nvn_host AND WIN32 AND ARCHITECTURE_arm64)
     set(NXN1X_STREAMLINE_ROOT "${CMAKE_BINARY_DIR}/../sl-sdk" CACHE PATH "ARM64 Streamline SDK")
     set(fg_source renderer_vulkan/nvn_streamline.cpp)
-    target_sources(video_core PRIVATE ${fg_source} renderer_vulkan/present/fsr3_frame_gen.cpp)
+    set(ngx_msvc_source renderer_vulkan/ngx_param_msvc.cpp)
+    target_sources(video_core PRIVATE
+        ${fg_source}
+        ${ngx_msvc_source}
+        renderer_vulkan/dlss_nr_status.h
+        renderer_vulkan/ngx_dlssnr_defs.h
+        renderer_vulkan/ngx_core_loader.cpp
+        renderer_vulkan/ngx_core_loader.h
+        renderer_vulkan/nvn_dlss_nr.cpp
+        renderer_vulkan/nvn_dlss_nr.h
+        renderer_vulkan/present/fsr3_frame_gen.cpp
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_property(SOURCE ${ngx_msvc_source} APPEND PROPERTY COMPILE_OPTIONS
+            --target=aarch64-pc-windows-msvc
+            -fno-stack-protector
+            -fno-exceptions
+            -fno-rtti
+        )
+    elseif(NOT MSVC)
+        message(FATAL_ERROR "ngx_param_msvc.cpp requires Clang (--target=aarch64-pc-windows-msvc) or MSVC for NGX vtable ABI")
+    endif()
     if(EXISTS "${NXN1X_STREAMLINE_ROOT}/include/sl.h")
         set_property(SOURCE ${fg_source} APPEND PROPERTY INCLUDE_DIRECTORIES "${NXN1X_STREAMLINE_ROOT}/include")
         set_property(SOURCE ${fg_source} APPEND PROPERTY COMPILE_DEFINITIONS NXN1X_STREAMLINE_SDK)

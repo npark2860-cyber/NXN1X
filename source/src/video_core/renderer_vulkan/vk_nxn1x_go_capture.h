@@ -13,10 +13,10 @@ struct Frame;
 
 // Renderer-owned GPU slots; a separate owner observes completion and paces CPU frames.
 // Stop the worker before destroying Scheduler, retain slots until the device is idle.
-class SnapGoCapture {
+class Nxn1xGoCapture {
 public:
-    SnapGoCapture(const Device&, MemoryAllocator&, Scheduler&);
-    ~SnapGoCapture();
+    Nxn1xGoCapture(const Device&, MemoryAllocator&, Scheduler&);
+    ~Nxn1xGoCapture();
     void Single(Frame*, VkFormat, const Layout::FramebufferLayout&) noexcept;
     void Pair(Frame* generated, Frame* original, VkFormat,
               const Layout::FramebufferLayout&, s64 half_interval_ns) noexcept;

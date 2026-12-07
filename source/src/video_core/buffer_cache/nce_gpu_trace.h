@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 SnapRYU
+// SPDX-FileCopyrightText: Copyright 2026 NXN1X Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // b76 NCE_GPU (diagnostic builds only).

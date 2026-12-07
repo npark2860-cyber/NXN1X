@@ -1,13 +1,15 @@
 #pragma once
 
-#include <memory>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 
 namespace Common { class DynamicLibrary; }
 namespace Vulkan::NvnStreamline {
 std::shared_ptr<Common::DynamicLibrary> Open();
 void Shutdown();
 bool Active();
+std::mutex& NgxMutex();
 void Configure(void* physical_device, void* window);
 void ResetHistory();
 unsigned OpticalTarget(uint64_t ticket);

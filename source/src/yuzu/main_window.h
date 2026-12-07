@@ -57,7 +57,7 @@ class QSlider;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
-class SnapGoModeView;
+class Nxn1xGoModeView;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
@@ -552,8 +552,8 @@ private:
     bool go_render_hidden{};
     bool go_os_suspended{};
     bool go_game_loading{};
-    SnapGoModeView* go_playing_view{};
-    void PollSnapGoState();
+    Nxn1xGoModeView* go_playing_view{};
+    void PollNxn1xGoState();
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
 

@@ -717,6 +717,30 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(
     }
     std::shared_ptr<const LoweredNativeCode> result =
         MakeLoweredNativeCode(native, sph, native_header_size, verified_traps, lowered);
+    if (static const bool load_predicate_off = !Shader::Ampere::GlobalLoadPredicateEnabled();
+        load_predicate_off) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LOG_INFO(Shader, "ldgpred: off (NXN1X_LDG_PRED=0), the uniform form of LDG loads "
+                             "without its predicate as before");
+        }
+    }
+    if (lowered.predicated_global_loads != 0) {
+        // ldgpred: LDG with a load predicate, zero where it is false (lower_to_maxwell.h)
+        static std::atomic<u32> programs{0};
+        static std::atomic<u64> loads{0};
+        const u32 program_count = programs.fetch_add(1, std::memory_order_relaxed) + 1;
+        const u64 load_count =
+            loads.fetch_add(lowered.predicated_global_loads, std::memory_order_relaxed) +
+            lowered.predicated_global_loads;
+        if (program_count <= 8 || (program_count & (program_count - 1)) == 0) {
+            LOG_INFO(Shader,
+                     "ldgpred: native program {:016x} has {} predicated global loads, zero where "
+                     "the predicate is false ({} programs, {} loads so far)",
+                     result->native_program_key, lowered.predicated_global_loads, program_count,
+                     load_count);
+        }
+    }
     const auto& lowered_code = result->code;
     // EDEN_NX2_REJECT_HASH=<hash>,...: like EDEN_NX2_REJECT, but by native program key (shader
     // dump file names) or shader hash (frame dump "shaders"), which stay the same between runs.

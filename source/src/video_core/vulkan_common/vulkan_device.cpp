@@ -22,6 +22,7 @@
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "video_core/last_work_diag.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -869,6 +870,31 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         loaded_extensions.insert(VK_KHR_PRESENT_ID_EXTENSION_NAME);
         present_id.pNext = const_cast<void*>(first_next);
         first_next = &private_data;
+
+        // NGX DLSS 5 Neural Rendering (NVSDK_NGX_Feature_DLSSNR) device extension requirements;
+        // added after CaptureCapabilities(true) so Maxwell shader cache digests stay unchanged.
+        for (const char* ext : {VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
+                                VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME,
+                                VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME}) {
+            if (supported_extensions.contains(ext)) {
+                loaded_extensions.insert(ext);
+            }
+        }
+        if (!extensions.buffer_device_address &&
+            supported_extensions.contains(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+            VkPhysicalDeviceBufferDeviceAddressFeatures bda_query{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+            VkPhysicalDeviceFeatures2 bda_support{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                                  &bda_query};
+            physical.GetFeatures2(bda_support);
+            if (bda_query.bufferDeviceAddress != VK_FALSE) {
+                // Enable in-place on features.buffer_device_address (already linked in features2.pNext)
+                // to avoid duplicate sType in pNext and keep NvnBridge::HandOver's d.bda accurate.
+                features.buffer_device_address.bufferDeviceAddress = VK_TRUE;
+                loaded_extensions.insert(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+                extensions.buffer_device_address = true;
+            }
+        }
     }
 #endif
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
@@ -1057,6 +1083,7 @@ VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags
 
 void Device::ReportLoss() const {
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred!");
+    VideoCommon::LastWorkDiag::Dump("device lost");
 
     // Wait for the log to flush and for Nsight Aftermath to dump the results
     std::this_thread::sleep_for(std::chrono::seconds{15});

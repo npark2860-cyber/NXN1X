@@ -10,6 +10,10 @@
 
 class QCheckBox;
 class QComboBox;
+class QGroupBox;
+class QLabel;
+class QPushButton;
+class QSlider;
 
 namespace Core {
 class System;
@@ -34,12 +38,18 @@ public:
 
     void ApplyConfiguration() override;
     void SetConfiguration() override;
+    QSize sizeHint() const override;
 
     void ExposeComputeOption();
     void SetNvnPath(bool nvn);
 
 private:
     void Setup(const ConfigurationShared::Builder& builder);
+    void LoadDlssNrWidgets(bool use_global);
+    void ResetDlssNrDefaults();
+    void UpdateDlssNrControlsState();
+    void EnsureDialogFitsContent();
+    void showEvent(QShowEvent* event) override;
     void changeEvent(QEvent* event) override;
     void RetranslateUI();
 
@@ -53,6 +63,28 @@ private:
     QComboBox* dlss_fg_source_box{};   // fgsource
     QComboBox* dlss_mode{};
     QCheckBox* dlss_inherit{};
+
+    QGroupBox* dlss_nr_group{};
+    QCheckBox* dlss_nr_inherit{};
+    QCheckBox* dlss_nr_box{};
+    QPushButton* dlss_nr_reset_btn{};
+    QLabel* dlss_nr_runtime_label{};
+    QWidget* dlss_nr_options{};
+    QComboBox* dlss_nr_input_mode_box{};
+    QComboBox* dlss_nr_model_box{};
+    QComboBox* dlss_nr_preset_box{};
+    QComboBox* dlss_nr_scale_box{};
+    QSlider* dlss_nr_intensity_slider{};
+    QLabel* dlss_nr_intensity_val{};
+    QSlider* dlss_nr_structure_slider{};
+    QLabel* dlss_nr_structure_val{};
+    QSlider* dlss_nr_tone_slider{};
+    QLabel* dlss_nr_tone_val{};
+    QCheckBox* dlss_nr_auto_mask_box{};
+    QSlider* dlss_nr_skin_slider{};
+    QLabel* dlss_nr_skin_val{};
+    bool dlss_nr_has_dll{};
+
     bool nvn_path{};
     QWidget* checkbox_enable_compute_pipelines{};
 };

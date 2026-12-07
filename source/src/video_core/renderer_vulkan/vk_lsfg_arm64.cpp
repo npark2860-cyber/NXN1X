@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host adapter for the existing, unmodified LSFG ARM64 C ABI. No Anvil/ORT/QNN.
 #include "video_core/renderer_vulkan/vk_lsfg_arm64.h"
-#include "video_core/renderer_vulkan/vk_snap_go_capture.h"
+#include "video_core/renderer_vulkan/vk_nxn1x_go_capture.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -274,9 +274,9 @@ struct Arm64Lsfg::Impl {
             Fail(e.what());
         }
     }
-    void Ensure(u32 width, u32 height, float next_flow) {
+    void Ensure(u32 width, u32 height, float next_flow, VkFormat frame_format) {
         Load();
-        const auto next_format = EncodedFormat(swapchain.GetImageFormat());
+        const auto next_format = EncodedFormat(frame_format);
         if (allocated && width == extent.width && height == extent.height && next_format == format &&
             next_flow == flow) return;
         // Queued generations and resets use the context and images replaced below.
@@ -322,7 +322,14 @@ struct Arm64Lsfg::Impl {
                  width, height, int(std::lround(flow * 100.0f)));
     }
     bool Process(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit,
-                 VkExtent2D guest, SnapGoCapture* capture, bool remote_only) {
+                 VkExtent2D guest, Nxn1xGoCapture* capture, bool remote_only,
+                 VkFormat requested_format) {
+        // Go compact draws its frames in its own SDR format; otherwise frames are in the swapchain's
+        // (read where used, as before, so the non-compact path sees the swapchain at the same moments)
+        const auto frame_format = [&] {
+            return requested_format != VK_FORMAT_UNDEFINED ? requested_format
+                                                           : swapchain.GetImageFormat();
+        };
         if (failed.load()) {
             // A worker failure can land after the previous frame set active.
             Settings::LsfgRuntime::active.store(false);
@@ -334,7 +341,7 @@ struct Arm64Lsfg::Impl {
         }
         peak_guest.width = (std::max)(peak_guest.width, guest.width);
         peak_guest.height = (std::max)(peak_guest.height, guest.height);
-        Ensure(frame->width, frame->height, FlowScale(peak_guest, frame->width));
+        Ensure(frame->width, frame->height, FlowScale(peak_guest, frame->width), frame_format());
         const s64 now = Now();
         if (last_time && now - last_time > 1'000'000'000) Reset();
         if (last_time) interval = interval ? interval * .8 + double(now - last_time) * .2 : double(now - last_time);
@@ -372,7 +379,7 @@ struct Arm64Lsfg::Impl {
         if (capture) {
             const s64 capture_half = s64(std::clamp(interval > 0 ? interval * .5 : 16'666'667.,
                                                    4'166'667., 50'000'000.));
-            capture->Pair(generated, frame, swapchain.GetImageFormat(), layout, capture_half);
+            capture->Pair(generated, frame, frame_format(), layout, capture_half);
         }
         scheduler.Flush(*generated->render_ready);
         const s64 display_time = Now();
@@ -505,8 +512,9 @@ Arm64Lsfg::~Arm64Lsfg() {
     (void)impl.release();
 }
 bool Arm64Lsfg::Process(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit,
-                        VkExtent2D guest, SnapGoCapture* capture, bool remote_only) {
-    try { return impl->Process(frame, layout, blit, guest, capture, remote_only); }
+                        VkExtent2D guest, Nxn1xGoCapture* capture, bool remote_only,
+                        VkFormat frame_format) {
+    try { return impl->Process(frame, layout, blit, guest, capture, remote_only, frame_format); }
     catch (const vk::Exception& e) {
 #ifdef NXN1X_NVN_HOST
         if (nvnh_guard_enabled() && (e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY ||

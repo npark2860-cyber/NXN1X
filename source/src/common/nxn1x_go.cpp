@@ -19,11 +19,11 @@
 #include <windows.h>
 #endif
 
-namespace SnapGo {
+namespace Nxn1xGo {
 namespace {
 struct Host {
-    SnapGoApi api{};
-    SnapGoMediaStateFn media_state{};
+    Nxn1xGoApi api{};
+    Nxn1xGoMediaStateFn media_state{};
     void* instance{};
 #ifdef _WIN32
     HMODULE module{};
@@ -46,7 +46,7 @@ std::atomic_bool compact_render_profile{};
 template <typename T> T Empty() {
     T value{};
     value.size = sizeof(T);
-    value.version = SNAP_GO_ABI;
+    value.version = NXN1X_GO_ABI;
     return value;
 }
 
@@ -66,9 +66,9 @@ std::shared_ptr<Host> GetHost(bool prepare = false) {
                      std::to_string(GetLastError()) + ").";
         return {};
     }
-    const auto get_api = reinterpret_cast<SnapGoGetApiFn>(GetProcAddress(next->module, "SnapGo_GetApi"));
-    if (!get_api || !get_api(SNAP_GO_ABI, sizeof(SnapGoApi), &next->api) ||
-        next->api.version != SNAP_GO_ABI || next->api.size < sizeof(SnapGoApi) ||
+    const auto get_api = reinterpret_cast<Nxn1xGoGetApiFn>(GetProcAddress(next->module, "Nxn1xGo_GetApi"));
+    if (!get_api || !get_api(NXN1X_GO_ABI, sizeof(Nxn1xGoApi), &next->api) ||
+        next->api.version != NXN1X_GO_ABI || next->api.size < sizeof(Nxn1xGoApi) ||
         !next->api.create || !next->api.destroy || !next->api.set_enabled ||
         !next->api.set_bind_address || !next->api.initialize_identity ||
         !next->api.reset_pairing || !next->api.open_pairing || !next->api.cancel_pairing ||
@@ -79,8 +79,8 @@ std::shared_ptr<Host> GetHost(bool prepare = false) {
         last_error = "NXN1X Go! host API version does not match this application.";
         return {};
     }
-    next->media_state = reinterpret_cast<SnapGoMediaStateFn>(
-        GetProcAddress(next->module, "SnapGo_GetMediaState"));
+    next->media_state = reinterpret_cast<Nxn1xGoMediaStateFn>(
+        GetProcAddress(next->module, "Nxn1xGo_GetMediaState"));
     next->instance = next->api.create(profile_path.c_str());
     if (!next->instance) {
         last_error = "NXN1X Go! host could not be created.";
@@ -98,8 +98,8 @@ std::shared_ptr<Host> GetHost(bool prepare = false) {
 #endif
 }
 
-bool Valid(const SnapGoInput& value) {
-    if (value.size < sizeof(value) || value.version != SNAP_GO_ABI ||
+bool Valid(const Nxn1xGoInput& value) {
+    if (value.size < sizeof(value) || value.version != NXN1X_GO_ABI ||
         value.buttons_wire17 >> 17) return false;
     for (float v : value.sticks) if (!std::isfinite(v) || std::abs(v) > 1.001f) return false;
     for (float v : value.gyro_rad_s) if (!std::isfinite(v) || std::abs(v) > 100.0f) return false;
@@ -190,16 +190,16 @@ void SetSuspended(bool suspended) {
     { std::lock_guard lock{state_mutex}; requested_suspend = suspended; }
     if (auto owner = GetHost()) owner->api.set_suspended(owner->instance, suspended);
 }
-SnapGoStatus GetStatus() {
-    auto status = Empty<SnapGoStatus>();
+Nxn1xGoStatus GetStatus() {
+    auto status = Empty<Nxn1xGoStatus>();
     if (auto owner = GetHost()) {
         if (owner->api.get_status(owner->instance, &status) &&
-            status.size >= sizeof(status) && status.version == SNAP_GO_ABI) {
+            status.size >= sizeof(status) && status.version == NXN1X_GO_ABI) {
             status.bind_address[sizeof(status.bind_address) - 1] = 0;
             status.message[sizeof(status.message) - 1] = 0;
             return status;
         }
-        status = Empty<SnapGoStatus>();
+        status = Empty<Nxn1xGoStatus>();
         status.fault = true;
         std::strncpy(status.message, "NXN1X Go! host status is unavailable.", sizeof(status.message)-1);
         return status;
@@ -225,10 +225,10 @@ std::vector<std::string> ListAddresses() {
     }
     return result;
 }
-SnapGoInput ReadInput() {
-    auto input = Empty<SnapGoInput>();
+Nxn1xGoInput ReadInput() {
+    auto input = Empty<Nxn1xGoInput>();
     if (auto owner = GetHost()) {
-        if (!owner->api.read_input(owner->instance, &input) || !Valid(input)) return Empty<SnapGoInput>();
+        if (!owner->api.read_input(owner->instance, &input) || !Valid(input)) return Empty<Nxn1xGoInput>();
     }
     return input;
 }
@@ -252,17 +252,17 @@ bool IsCompactActive() {
     if (!UsesCompactRenderProfile() || !IsCompactRequested() || !IsRemotePlayActive()) return false;
     return VideoDemand().enabled != 0;
 }
-SnapGoVideoDemand VideoDemand() {
-    auto value = Empty<SnapGoVideoDemand>();
+Nxn1xGoVideoDemand VideoDemand() {
+    auto value = Empty<Nxn1xGoVideoDemand>();
     if (auto owner = GetHost()) {
         if (!owner->api.video_demand(owner->instance, &value) || value.size < sizeof(value) ||
-            value.version != SNAP_GO_ABI || (value.enabled &&
-            (value.width != SNAP_GO_WIDTH || value.height != SNAP_GO_HEIGHT ||
-             value.fps == 0 || value.fps > 120))) return Empty<SnapGoVideoDemand>();
+            value.version != NXN1X_GO_ABI || (value.enabled &&
+            (value.width != NXN1X_GO_WIDTH || value.height != NXN1X_GO_HEIGHT ||
+             value.fps == 0 || value.fps > 120))) return Empty<Nxn1xGoVideoDemand>();
     }
     return value;
 }
-bool PushVideoFrame(const SnapGoVideoFrame& frame) {
+bool PushVideoFrame(const Nxn1xGoVideoFrame& frame) {
     auto owner = GetHost();
     return owner && owner->api.push_video(owner->instance, &frame) != 0;
 }
@@ -281,24 +281,24 @@ bool ProcessAudioCallback(std::uint64_t stream, std::uint64_t time, std::uint32_
         flags = owner->media_state(owner->instance);
     } else {
         // Compatibility with pre-optimization ABI-1 hosts: one status query.
-        auto status = Empty<SnapGoStatus>();
+        auto status = Empty<Nxn1xGoStatus>();
         if (!owner->api.get_status(owner->instance, &status) ||
-            status.version != SNAP_GO_ABI || status.size < sizeof(status) ||
+            status.version != NXN1X_GO_ABI || status.size < sizeof(status) ||
             !status.enabled || !status.connected || !status.game_running ||
             status.suspended || status.fault) return false;
-        if (status.audio_active) flags |= SNAP_GO_MEDIA_AUDIO;
-        if (status.audio_playback) flags |= SNAP_GO_MEDIA_PLAYBACK;
+        if (status.audio_active) flags |= NXN1X_GO_MEDIA_AUDIO;
+        if (status.audio_playback) flags |= NXN1X_GO_MEDIA_PLAYBACK;
         if (UsesCompactRenderProfile() && IsCompactRequested()) {
-            auto video = Empty<SnapGoVideoDemand>();
+            auto video = Empty<Nxn1xGoVideoDemand>();
             if (owner->api.video_demand(owner->instance, &video) &&
-                video.version == SNAP_GO_ABI && video.size >= sizeof(video) && video.enabled)
-                flags |= SNAP_GO_MEDIA_VIDEO;
+                video.version == NXN1X_GO_ABI && video.size >= sizeof(video) && video.enabled)
+                flags |= NXN1X_GO_MEDIA_VIDEO;
         }
     }
-    if (flags & SNAP_GO_MEDIA_AUDIO)
+    if (flags & NXN1X_GO_MEDIA_AUDIO)
         owner->api.push_audio(owner->instance, stream, time, channels, frames, samples);
     return UsesCompactRenderProfile() && IsCompactRequested() &&
-        (flags & SNAP_GO_MEDIA_PLAYBACK) && (flags & SNAP_GO_MEDIA_VIDEO);
+        (flags & NXN1X_GO_MEDIA_PLAYBACK) && (flags & NXN1X_GO_MEDIA_VIDEO);
 }
 void CloseAudioStream(std::uint64_t stream) {
     if (auto owner = GetHost()) owner->api.close_audio(owner->instance, stream);
@@ -313,4 +313,4 @@ bool RemoteAudioPlaying() {
     return status.enabled && status.connected && status.game_running && status.audio_playback &&
            !status.suspended && !status.fault;
 }
-} // namespace SnapGo
+} // namespace Nxn1xGo

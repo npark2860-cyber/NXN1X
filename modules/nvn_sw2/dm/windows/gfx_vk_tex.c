@@ -1,3 +1,5 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>   // (diagnostic: GetModuleHandleExA, s24full gpu write)
 #include "nvn_replay_lease.h"
 #include "nvn_image_eligibility.h"
 // Android port, Vulkan backend: formats, textures, views, samplers and the texture / sampler ID tables (see gfx_vk.h).
@@ -1525,6 +1527,45 @@ static uint64_t s24_hash(const void *m, size_t n) {
     for (size_t i = 0; i < w; i += st) { memcpy(&v, b + 8 * i, 8); h = (h ^ v) * 0x100000001b3ull; }
     memcpy(&v, b + n - 8, 8); return (h ^ v) * 0x100000001b3ull;
 }
+// Diagnostic, off by default. DM_VK_S24_FULL=1: the logs below; =2 also: a check hashes every word of a texture's storage, so a CPU write the 257 sampled words miss is found
+// (logged, uploaded again); uploads of 1 MB or more log their storage against their pool (address, offset, pool flags, whether the GPU wrote the pool, zero bytes).
+static int s24_full(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_VK_S24_FULL"); v = e && atoi(e) > 0 ? atoi(e) : 0; if (v) VKLOG("s24full: diagnostic logs on%s (DM_VK_S24_FULL=%d)", v >= 2 ? ", every word of packaged textures compared at their checks" : "", v); }
+    return v;
+}
+static uint64_t s24_full_hash(const void *m, size_t n) {
+    const uint8_t *b = m; uint64_t h = 0x9e3779b97f4a7c15ull ^ n, v;
+    if (!b) return h;
+    for (size_t i = 0; i + 8 <= n; i += 8) { memcpy(&v, b + i, 8); h = (h ^ v) * 0x100000001b3ull; }
+    return h;
+}
+static int storage_gpu_written_at(const tex_t *t, uint64_t *pres, uint64_t *lo, uint64_t *hi);   // (gwrange, below)
+static int mem_any(const uint8_t *p, uint64_t n);   // (r73, below)
+static void s24_full_upload_log(const tex_t *t, const uint8_t *src) {
+    static int n;
+    if (t->L.size < (1u << 20) || n >= 400) return;
+    n++;
+    uint64_t gp = 0, glo = 0, ghi = 0;
+    const int gw = t->mem && storage_gpu_written_at(t, &gp, &glo, &ghi);
+    if (gw) VKLOG("s24full upload: serial %llu uploaded from storage the GPU wrote last (a write at present %llu over %#llx..%#llx; storage %p +%#llx)", (unsigned long long)t->serial,
+        (unsigned long long)gp, (unsigned long long)glo, (unsigned long long)ghi, (const void *)t->mem, (unsigned long long)t->L.size);
+    const pool_t *pl = t->pool;
+    const uint8_t *base = pl ? pl->mem : NULL;
+    const int inside = base && t->mem >= base && t->mem + t->L.size <= base + pl->size;
+    uint64_t zero_bytes = 0, zero_chunks = 0, chunks = 0;
+    for (size_t c = 0; c < t->L.size; c += 65536) {
+        const size_t e = c + 65536 < t->L.size ? c + 65536 : t->L.size;
+        uint64_t z = 0;
+        for (size_t i = c; i < e; i++) z += src[i] == 0;
+        zero_bytes += z; zero_chunks += z == e - c; chunks++;
+    }
+    VKLOG("s24full upload: serial %llu %ux%u nvn format %#x present %llu: storage %p +%#llx, pool %p (magic %#x flags %#x vmode %d gpu_written %d) base %p size %#llx offset %#llx (tex off %#llx)%s; %llu of %llu bytes zero, %llu of %llu 64 KB chunks all zero; whole hash %016llx",
+        (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long long)g_tex_frame, (const void *)t->mem, (unsigned long long)t->L.size,
+        (const void *)pl, pl ? pl->magic : 0, pl ? pl->flags : 0, pl ? pl->vmode : -1, pl ? (int)pl->gpu_written : -1, (const void *)base, (unsigned long long)(pl ? pl->size : 0),
+        (unsigned long long)(base ? (uint64_t)(t->mem - base) : 0), (unsigned long long)t->off, inside ? "" : " [RED] storage outside its pool",
+        (unsigned long long)zero_bytes, (unsigned long long)t->L.size, (unsigned long long)zero_chunks, (unsigned long long)chunks, (unsigned long long)s24_full_hash(src, t->L.size));
+}
 static uint64_t g_s24_checks, g_s24_hits, g_s24_ns, g_s27_checks, g_s27_hits;   // s27: of them, at another texture object's first use
 // NVN2: s24_hash of a vmode-2 texture's storage, the same words sampled, each read through the page table
 static uint64_t s24_hash_vp(const void *pool, uint64_t a, size_t n) {
@@ -1589,6 +1630,41 @@ static int s24_seen(const void *m, const void **ring, unsigned *ri, unsigned cap
     ring[(*ri)++ % cap] = m; return 0;
 }
 #endif
+// pkg_level_upload (policy NVNH_OPT_PKG_LEVEL_UPLOAD, per title): a streamed texture gets its old mip levels by a GPU copy from the texture it replaces and its new
+// levels from the CPU. The copy goes into the image only, so its levels' storage keeps what was there; uploading the whole storage again when the CPU wrote the new
+// levels put that over the copied ones (Yoshi and the Mysterious Book 12-05: the Yoshis right, then black or rainbow). With it, a check uploads only the levels whose
+// sampled storage changed since the last upload; another texture object over the storage (s27) still uploads all of it
+static _Thread_local uint32_t g_pkg_lvmask;   // pkg_upload_s: the levels to upload; 0 = all
+static int linear_tex(const tex_t *t);   // (below)
+static int pkg_level_on(const vkimg_t *im, const tex_t *t) {
+    return nvnh_opt(NVNH_OPT_PKG_LEVEL_UPLOAD) && im->levels > 1 && im->levels <= 16 && im->layers == 1 && t->d.depth <= 1 && !linear_tex(t);
+}
+static void pkg_level_hashes(const tex_t *t, unsigned levels, const uint8_t *src, uint64_t out[16]) {
+    for (unsigned lv = 0; lv < levels; lv++) {
+        const uint64_t a = nvn_tex_level_offset(&t->d, lv);
+        const uint64_t b = lv + 1 < levels ? nvn_tex_level_offset(&t->d, lv + 1) : t->L.layer_size;
+        out[lv] = b > a && b <= t->L.size ? s24_hash(src + a, (size_t)(b - a)) : 0;
+    }
+}
+// the levels whose storage changed since the last upload; 0 when none of them did (the change is elsewhere: all are uploaded, as before)
+static uint32_t pkg_level_changed(const vkimg_t *im, const tex_t *t) {
+    uint64_t h[16]; uint32_t m = 0;
+    pkg_level_hashes(t, im->levels, t->mem, h);
+    for (unsigned lv = 0; lv < im->levels; lv++) if (h[lv] != im->pkg_lvhash[lv]) m |= 1u << lv;
+    return m;
+}
+static void pkg_upload_levels(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int other) {
+    const uint32_t m = !other && pkg_level_on(im, t) ? pkg_level_changed(im, t) : 0;
+    const uint32_t all = im->levels >= 32 ? ~0u : (1u << im->levels) - 1;
+    if (m && m != all) {
+        static uint64_t n; n++;
+        if (n <= 32 || !(n & (n - 1))) VKLOG("pkg_level_upload: texture serial %llu (%ux%u, nvn format %#x, %u levels) changed in levels mask %#x: only those uploaded again (present %llu, %llu so far)",
+            (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, im->levels, m, (unsigned long long)g_tex_frame, (unsigned long long)n);
+    }
+    g_pkg_lvmask = m == all ? 0 : m;
+    pkg_upload(im, t, f);
+    g_pkg_lvmask = 0;
+}
 static void s24_check(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // (the replay thread, as pkg_upload)
     uint64_t q = now_ns(); im->pkg_vframe = g_tex_frame; g_s24_checks++;
 #if defined(DM_NXN1X)
@@ -1612,12 +1688,17 @@ static void s24_check(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // (the
     }
 #endif
     const int other = t->serial != im->pkg_tser; im->pkg_tser = t->serial; g_s27_checks += other;
-    if (s24_hash(t->mem, t->L.size) != im->pkg_vhash) {
+    if (s24_full() >= 2 && s24_hash(t->mem, t->L.size) == im->pkg_vhash && s24_full_hash(t->mem, t->L.size) != im->s24_fhash) {   // diagnostic: a write the samples missed
+        static int n; static uint64_t hits; hits++;
+        if (n++ < 200) VKLOG("s24full: packaged texture serial %llu (%ux%u, nvn format %#x, %llu bytes at %p) changed in words the samples miss: uploaded again (present %llu, %llu so far)",
+            (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long long)t->L.size, (const void *)t->mem, (unsigned long long)g_tex_frame, (unsigned long long)hits);
+        pkg_upload(im, t, f);
+    } else if (s24_hash(t->mem, t->L.size) != im->pkg_vhash) {
         g_s24_hits++; g_s27_hits += other;
         static int n; if (n++ < 48) VKLOG("s24: packaged texture serial %llu (%ux%ux%u, nvn format %#x, %llu bytes at %p, %u levels) changed since its upload with no write seen: uploaded again (present %llu)%s",
             (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)t->L.size, (const void *)t->mem, im->levels, (unsigned long long)g_tex_frame,
             other ? " (s27: another texture object over its storage, at its first use)" : " (the same texture object)");
-        pkg_upload(im, t, f);
+        pkg_upload_levels(im, t, f, other);
     }
     g_s24_ns += now_ns() - q;
     if (!(g_s24_checks & 0x3fff)) VKLOG("s24: %llu checks of packaged textures, %llu found changed and uploaded again, %.1f ms in all (present %llu); s27: %llu of the checks and %llu of the changed at another texture object's first use",
@@ -1674,11 +1755,15 @@ static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const ui
     g_pkg_part[0] += now_ns() - q0;
     im->pkg_mem = src == t->mem ? t->mem : NULL; im->pkg_len = t->L.size; __atomic_store_n(&im->pkg_released, 0, __ATOMIC_RELEASE); im->pkg_d = t->d;   // (no pages of its own to release: img_drop, vk_tex_sweep)
     __atomic_store_n(&im->pkg_tser, t->serial, __ATOMIC_RELAXED);   // s27
-    if (pkg_verify()) { im->pkg_vhash = s24_hash(src, t->L.size); __atomic_store_n(&im->pkg_vframe, g_tex_frame, __ATOMIC_RELAXED); }   // s24: before it is read for the copy (a write during it is seen next time)
+    if (pkg_verify()) { im->pkg_vhash = s24_hash(src, t->L.size); __atomic_store_n(&im->pkg_vframe, g_tex_frame, __ATOMIC_RELAXED); }
+    if (pkg_level_on(im, t)) pkg_level_hashes(t, im->levels, src, im->pkg_lvhash);
+    if (s24_full()) { if (s24_full() >= 2) im->s24_fhash = s24_full_hash(src, t->L.size); s24_full_upload_log(t, src); }   // diagnostic (DM_VK_S24_FULL)   // s24: before it is read for the copy (a write during it is seen next time)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
     if (!bpb) { vk_up_unlock(); VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
+    const uint32_t lvmask = g_pkg_lvmask;
     for (unsigned lv = 0; lv < im->levels; lv++) {
+        if (lvmask && !(lvmask & (1u << lv))) continue;   // pkg_level_upload: a level whose storage did not change keeps the image
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
         for (unsigned ly = 0; ly < im->layers; ly++) {
@@ -2493,6 +2578,13 @@ vkimg_t *vk_tex(const tex_t *t) {
         return im;
     }
 #endif
+    if (s24_full() && t->mem && t->L.size >= (1u << 20) && (f->compressed || f->bw > 1)) {   // diagnostic (DM_VK_S24_FULL): each big compressed texture object's first lookup
+        static uint64_t seen[4096]; static unsigned ns; int known = 0;
+        for (unsigned i = 0; i < ns && i < 4096 && !known; i++) known = seen[i] == t->serial;
+        if (!known) { seen[ns++ % 4096] = t->serial;
+            VKLOG("s24full lookup: serial %llu %ux%u nvn format %#x storage %p +%#llx: image %p %s, packaged %d (uploaded for serial %llu), layout %d, storage %s (present %llu)", (unsigned long long)t->serial,
+                t->d.width, t->d.height, t->d.format, (const void *)t->mem, (unsigned long long)t->L.size, (void *)im, fresh ? "new" : "found by storage and layout", im->packaged,
+                (unsigned long long)im->pkg_tser, t->has_layout, mem_any(t->mem, t->L.size) ? "non-zero" : "all zero", (unsigned long long)g_tex_frame); } }
     const uint64_t cwgen0 = __atomic_load_n(&g_cw_gen, __ATOMIC_ACQUIRE);
     if (t->mem && lin_copy(im, t, f)) {}
     else if (t->mem && (packaged_tex(t) || cpu_first_use(im, t, f))) {   // r73: or written by the CPU before its first use
@@ -2749,7 +2841,11 @@ static int cpu_first_use(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
         || ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !bc)) {
         static int nx; if (bc && nx++ < 4) VKLOG("r73: block-compressed texture %ux%u format %#x flags %#x pool flags %#x left out of the first-use check by its flags", t->d.width, t->d.height, t->d.format, t->d.flags, t->pool->flags);
         return 0; }
-    if (mtl_tex_gpu_owned(t->serial) || !mem_any(t->mem, t->L.size)) return 0;
+    if (mtl_tex_gpu_owned(t->serial) || !mem_any(t->mem, t->L.size)) {
+        if (s24_full() && t->L.size >= (1u << 20)) {   // diagnostic (DM_VK_S24_FULL): a big texture left out here is not looked at again for this serial
+            static int n; if (n++ < 200) VKLOG("s24full first use: serial %llu %ux%u nvn format %#x (%llu bytes at %p) not taken from storage: %s (present %llu)", (unsigned long long)t->serial,
+                t->d.width, t->d.height, t->d.format, (unsigned long long)t->L.size, (const void *)t->mem, mtl_tex_gpu_owned(t->serial) ? "GPU-owned" : "storage all zero", (unsigned long long)g_tex_frame); }
+        return 0; }
     if (unc) { uint64_t sr = t->serial; pthread_mutex_lock(&g_cw_mu); nvn_hm_put(&g_cpu_unc, &sr, (void *)t->pool); pthread_mutex_unlock(&g_cw_mu); im->unc_pool = t->pool; }   // (bak86)
     mtl_tex_cpu_written(t);
     if (unc && atomic_load_explicit(&t->pool->gpu_written, memory_order_relaxed)) {   // gwrange: taken although its pool has GPU writes (the pool rule left it as zeros)
@@ -2871,7 +2967,17 @@ static uint64_t gwr_latest(const void *mem, uint64_t n, uint64_t *pres, uint64_t
     pthread_mutex_unlock(&g_gwr_mu);
     return r;
 }
-void mtl_tex_gpu_range(const tex_t *t) { if (t && t->mem) vk_gwr_add(t->mem, t->L.size); }
+void mtl_tex_gpu_range(const tex_t *t) {
+    if (!t || !t->mem) return;
+    vk_gwr_add(t->mem, t->L.size);
+    const vkfmt_t *gf = s24_full() && t->L.size >= (1u << 20) ? vk_fmt(t->d.format) : NULL;
+    if (gf && (gf->compressed || gf->bw > 1)) {   // diagnostic (DM_VK_S24_FULL): which recorded GPU write (its call site) went into a big block-compressed texture's storage
+        static int n; HMODULE hm = NULL; void *ra = __builtin_return_address(0);
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)ra, &hm);
+        if (n++ < 400) VKLOG("s24full gpu write: serial %llu %ux%u nvn format %#x flags %#x storage %p +%#llx, recorded from module+%#llx (present %llu)", (unsigned long long)t->serial,
+            t->d.width, t->d.height, t->d.format, t->d.flags, (const void *)t->mem, (unsigned long long)t->L.size, (unsigned long long)((uintptr_t)ra - (uintptr_t)hm), (unsigned long long)g_tex_frame);
+    }
+}
 // the GPU wrote this texture's storage (after the CPU's last write to it, gwrange2), or its pool (DM_VK_GPUW_RANGE=0)
 static int storage_gpu_written_at(const tex_t *t, uint64_t *pres, uint64_t *lo, uint64_t *hi) {
     if (!vk_gwr_on()) return atomic_load_explicit(&t->pool->gpu_written, memory_order_relaxed);
@@ -3553,7 +3659,9 @@ VkBufferView vk_dummy_tbuf(int storage) {
 // a buffer texture's texel buffer view over its pool (bounded 8-way LRU cache keyed by VkBuffer + offset + range + VkFormat;
 // evicted views are retired via vk_defer_free_bview after GPU completion so dynamic ring-buffered texel buffers never leak VkBufferView handles)
 enum { TBV_N = 4096, TBV_WAYS = 8 };
-static struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView view; uint64_t used; } g_tbv[TBV_N];
+static struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView view; uint64_t used, ser; } g_tbv[TBV_N];   // ser: DM_VK_CRUMBS only
+static _Thread_local uint64_t g_tbv_made, g_tbv_now;   // DM_VK_CRUMBS: the last vk_tbuf_view's view serial and chunk serial now
+void vk_crumbs_tbuf_last(uint64_t *made, uint64_t *now) { *made = g_tbv_made; *now = g_tbv_now; }
 static uint64_t g_tbv_tick;
 static pthread_mutex_t g_tbv_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -3582,16 +3690,47 @@ int vk_drawdiff_texel_matches(VkBufferView view, VkBuffer buffer, VkDeviceSize o
 }
 #endif
 
+// A freed pool buffer takes its cached views with it: the driver may give a later buffer the same handle, and a lookup keyed by that handle would
+// then return a view over the destroyed buffer (Yoshi and the Mysterious Book: a compute shader read one, an SM MMU fault and a device lost).
+// Called before the buffer's own deferred free, so its views are destroyed with it, once the GPU has passed them.
+void vk_tbuf_forget(VkBuffer buffer) {
+    void vk_defer_free_bview(VkBufferView);
+    if (!buffer) return;
+    pthread_mutex_lock(&g_tbv_mu);
+    for (unsigned i = 0; i < TBV_N; i++) {
+        if (!g_tbv[i].view || g_tbv[i].buf != buffer) continue;
+        vk_defer_free_bview(g_tbv[i].view);
+        memset(&g_tbv[i], 0, sizeof g_tbv[i]);
+    }
+    pthread_mutex_unlock(&g_tbv_mu);
+}
+static VkBufferView tbuf_view_of(const tex_t *t, const vkfmt_t *f, VkBuffer b, VkDeviceSize off, VkDeviceSize range);
 VkBufferView vk_tbuf_view(const tex_t *t) {
     const vkfmt_t *f = t ? vk_fmt(t->d.format) : NULL;
     VkBuffer b = VK_NULL_HANDLE; VkDeviceSize off = 0;
     const VkDeviceSize range = f && t ? (VkDeviceSize)t->d.width * f->bpb : 0;
+    g_tbv_made = g_tbv_now = 0;
     if (!f || !t->mem || !range || !vk_buf_at((uint64_t)(uintptr_t)t->mem, range, &b, &off) ||
         off % (V.props.limits.minTexelBufferOffsetAlignment ? V.props.limits.minTexelBufferOffsetAlignment : 1) != 0) {
         if (!(f && t && t->mem && vk_buf_at((uint64_t)(uintptr_t)t->mem, range, &b, &off) && f->bpb && off % f->bpb == 0))   // r75: else vk_tbuf_copy_view's
             VKRED_ONCE(16, "buffer texture not in a pool or misaligned (format %#x, %u elements)", t ? t->d.format : 0, t ? t->d.width : 0);
         return VK_NULL_HANDLE;
     }
+    return tbuf_view_of(t, f, b, off, range);
+}
+// vsmir (gfx_vk_exec.c): the same texel range viewed in another buffer, a device-local mirror of its pool chunk at offset off
+VkBufferView vk_tbuf_view_in(const tex_t *t, VkBuffer b, VkDeviceSize off) {
+    const vkfmt_t *f = t ? vk_fmt(t->d.format) : NULL;
+    const VkDeviceSize range = f ? (VkDeviceSize)t->d.width * f->bpb : 0;
+    const VkDeviceSize al = V.props.limits.minTexelBufferOffsetAlignment ? V.props.limits.minTexelBufferOffsetAlignment : 1;
+    g_tbv_made = g_tbv_now = 0;
+    if (!f || !range || !b || off % al) return VK_NULL_HANDLE;
+    return tbuf_view_of(t, f, b, off, range);
+}
+static VkBufferView tbuf_view_of(const tex_t *t, const vkfmt_t *f, VkBuffer b, VkDeviceSize off, VkDeviceSize range) {
+    int vk_crumbs_enabled(void); uint64_t vk_crumbs_buf_serial(VkBuffer);
+    const uint64_t ser = vk_crumbs_enabled() ? vk_crumbs_buf_serial(b) : 0;   // (log only, outside g_tbv_mu)
+    g_tbv_now = ser;
     const unsigned base = tbuf_bucket(b, off, range, f->vk);
     pthread_mutex_lock(&g_tbv_mu);
     unsigned old = base;
@@ -3599,7 +3738,16 @@ VkBufferView vk_tbuf_view(const tex_t *t) {
         if (g_tbv[i].view && g_tbv[i].buf == b && g_tbv[i].off == off && g_tbv[i].range == range && g_tbv[i].fmt == f->vk) {
             g_tbv[i].used = ++g_tbv_tick;
             VkBufferView v = g_tbv[i].view;
+            g_tbv_made = g_tbv[i].ser;
+            const uint64_t made = g_tbv[i].ser;
             pthread_mutex_unlock(&g_tbv_mu);
+            if (ser && made && made != ser) {
+                static _Atomic unsigned nstale;
+                const unsigned n = atomic_fetch_add(&nstale, 1);
+                if (n < 64 || !(n & (n - 1)))
+                    VKLOG("[crumbs] stale texel view #%u: view %p made over buffer %p at chunk serial %llu, the buffer's chunk serial is now %llu (game %p, offset %#llx, range %#llx, vk format %d)",
+                          n + 1, (void *)v, (void *)b, (unsigned long long)made, (unsigned long long)ser, (const void *)t->mem, (unsigned long long)off, (unsigned long long)range, f->vk);
+            }
             return v;
         }
         if (!g_tbv[i].view) { old = i; break; }
@@ -3616,7 +3764,7 @@ VkBufferView vk_tbuf_view(const tex_t *t) {
         vk_defer_free_bview(g_tbv[old].view);
     }
     g_tbv[old].buf = b; g_tbv[old].off = off; g_tbv[old].range = range; g_tbv[old].fmt = f->vk;
-    g_tbv[old].view = v; g_tbv[old].used = ++g_tbv_tick;
+    g_tbv[old].view = v; g_tbv[old].used = ++g_tbv_tick; g_tbv[old].ser = ser; g_tbv_made = ser;
     pthread_mutex_unlock(&g_tbv_mu);
     return v;
 }

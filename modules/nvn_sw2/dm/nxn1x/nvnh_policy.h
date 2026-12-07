@@ -68,6 +68,8 @@ typedef enum nvnh_opt {
     NVNH_OPT_OOT_LIGHTING_SAMPLERS,   // Match depth comparison to the shadow and fog shaders' texture reads
     NVNH_OPT_OOT_EAGER_POOLS,         // Make registered buffers visible to indirect shader reads immediately
     NVNH_OPT_OOT_JOIN_REPLAY_PRESENT, // Finish recording the current present before the guest starts the next frame
+    NVNH_OPT_PKG_LEVEL_UPLOAD,    // NXN1X_PKG_LEVEL_UPLOAD: 1 = s24 uploads again only the mip levels whose storage changed (levels a GPU copy filled keep the image)
+    NVNH_OPT_VS_MIRROR,           // NXN1X_VS_MIRROR: 1 = vertex-stage texel buffers and read-only storage buffers in imported pool chunks read from the device-local vertex mirrors (vbmir)
     NVNH_OPT_COUNT
 } nvnh_opt_t;
 

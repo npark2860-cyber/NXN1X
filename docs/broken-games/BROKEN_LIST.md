@@ -18,6 +18,8 @@ One row per game and problem. When a problem is fixed, move its row to "Fixed, w
 | Super Mario Odyssey (0100000000010000) | In-game help (OfflineWeb applet) screen freezes | - | Unknown; the applet presents nothing | common | logs_regress\odyssey_0022.txt |
 | Welcome Tour (Switch 2) | NVN mode aborts at Start | - | NVN2 ray tracing API not implemented | common | memory: welcome-tour |
 | OoT (0400486024DEC000) | Sheath/shield trail when moving sideways | - | Unknown; sent to Astra | Game | docs\actor-port\ASTRA_SHEATH_REQUEST.md |
+| Yoshi (0400245021D2C000) | Force-closed about 52 s in, as a movie starts | build 12-05 09:05 (dev) | Fact: the last lines are the first h264 frame decoded (d3d11va) and imported as NVN image 0x9 (1920x1080 RGBA8 block-linear), then 'Unmapped InvalidateNCE for 4096 bytes @ 0x0' as the last line; no crash dump line. Cause unknown | ? | logs_regress\yoshi_0915_crash.txt |
+| Yoshi (0400245021D2C000) | NVN mode 25-50 fps; the same scene is fast in some runs and slow in others | 12-06 dev (hybrid pool mode, uncommitted) | Fact: in the slow state Yoshi's own draws (shadow e9e56fa1, depth d23f6282, e1279d2d, 9e077214, 1c4f3f3c) take 4-8 ms per 16 draws vs 0.12-0.15 ms for identical work in fast frames; other draws only ~2x slower. Ruled out: skipped draws, imported vertex/index/uniform reads, GPU clocks, memory budget, disk cache, diagnostics. Cause unknown; paused 12-06 | Game (policy) | logs_regress\0400245021D2C000_nvnProbe_005439.txt |
 | Resort | Shadows too dark | from the start | Unknown | ? | logs_resort\ |
 | Mario Kart World | Shadow tremble | - | Unknown | ? | memory: mario-kart-world |
 

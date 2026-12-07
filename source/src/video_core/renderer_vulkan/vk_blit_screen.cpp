@@ -89,20 +89,22 @@ void BlitScreen::SetWindowAdaptPass(const Device& device) {
 
 void BlitScreen::PrepareFrame(const Device& device, Frame* frame,
                               const Layout::FramebufferLayout& layout) {
-    if (!window_adapt || (frame->width == layout.width && frame->height == layout.height)) {
+    if (!window_adapt || (frame->width == layout.width && frame->height == layout.height &&
+                          frame->override_format == override_image_format)) {
         return;
     }
 
     WaitIdle(device);
     present_manager.RecreateFrame(frame, layout.width, layout.height, swapchain_view_format,
-                                  window_adapt->GetRenderPass());
+                                  window_adapt->GetRenderPass(), override_image_format);
 }
 
 void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer, Frame* frame,
                              std::span<const Tegra::FramebufferConfig> framebuffers,
                              const Layout::FramebufferLayout& layout,
                              size_t current_swapchain_image_count,
-                             VkFormat current_swapchain_view_format) {
+                             VkFormat current_swapchain_view_format,
+                             VkFormat current_override_image_format) {
     bool resource_update_required = false;
     bool presentation_recreate_required = false;
 
@@ -115,12 +117,15 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         image_count = current_swapchain_image_count;
     }
 
+    // A frame made in another image format (Go compact SDR on/off) is made again, not reused
     if (swapchain_view_format != current_swapchain_view_format ||
-        layout.width != frame->width || layout.height != frame->height) {
+        layout.width != frame->width || layout.height != frame->height ||
+        frame->override_format != current_override_image_format) {
         resource_update_required = true;
         presentation_recreate_required = true;
         swapchain_view_format = current_swapchain_view_format;
     }
+    override_image_format = current_override_image_format;
 
     if (resource_update_required) {
         WaitIdle(device);
@@ -128,7 +133,7 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
 
         if (presentation_recreate_required) {
             present_manager.RecreateFrame(frame, layout.width, layout.height, swapchain_view_format,
-                                          window_adapt->GetRenderPass());
+                                          window_adapt->GetRenderPass(), override_image_format);
         }
 
         image_index = 0;

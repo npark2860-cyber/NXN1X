@@ -70,7 +70,7 @@ private:
 };
 
 inline std::array<float,4> ConvertQuaternion(const float* q) {
-    // CemuPad physical/recentered quaternion C=(w,x,y,z). The Switch internal
+    // NXN1X Go physical/recentered quaternion C=(w,x,y,z). The Switch internal
     // convention is E=C*(0,0,1,0). Only the representation changes; no new fusion.
     return {-q[2], -q[3], q[0], q[1]};
 }

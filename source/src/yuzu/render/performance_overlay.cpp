@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
-// SPDX-FileCopyrightText: Copyright 2026 SnapRYU contributors
+// SPDX-FileCopyrightText: Copyright 2026 NXN1X Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "performance_overlay.h"
 #include "process_utilization.h"
@@ -26,6 +26,7 @@
 #include "qt_common/config/uisettings.h"
 #include "video_core/shader_notify.h"
 #include "video_core/texture_cache/res_info.h"   // resoverlay
+#include "video_core/renderer_vulkan/dlss_nr_status.h"
 #include "video_core/renderer_vulkan/fg_status.h"   // fgtoggle
 #include "yuzu/util/util.h"
 
@@ -332,6 +333,24 @@ void PerformanceOverlay::updateLines(double native_fps) {
                 const QString v = !d[0] ? QStringLiteral("off") : !d[1] ? QStringLiteral("on (idle)")
                                 : d[4] != d[2] ? QStringLiteral("%1>%2>%3").arg(d[3]).arg(d[4] * d[3] / (d[2] ? d[2] : 1)).arg(d[5]) : QStringLiteral("%1>%2").arg(d[3]).arg(d[5]);
                 m_rows.push_back({QStringLiteral("DLSS"), v, {}});
+            }
+            if (Core::NvnLayer::Wanted()) {
+                namespace N = VideoCommon::DlssNrStatus;
+                const bool on = Settings::dlss_nr.GetValue();
+                const u32 st = N::mode.load(std::memory_order_relaxed);
+                static constexpr const char* nr_models[]{"A", "B", "C"};
+                const u32 m = std::min(N::model.load(std::memory_order_relaxed), 2u);
+                const QString nr_text =
+                    !on ? QStringLiteral("off")
+                        : st == N::MissingDll ? QStringLiteral("no DLL")
+                        : (st == N::Active3D || st == N::ActiveFeeder)
+                              ? QStringLiteral("%1p %2 (%3)")
+                                    .arg(N::height.load(std::memory_order_relaxed))
+                                    .arg(QLatin1String(nr_models[m]))
+                                    .arg(st == N::Active3D ? QStringLiteral("3D")
+                                                           : QStringLiteral("feed"))
+                              : QStringLiteral("on (idle)");
+                m_rows.push_back({QStringLiteral("DLSS5"), nr_text, {}});
             }
             {   // fgtoggle (NPARK 11-21): frame generation's state over the presenter's last two-second window (F10 turns it on and off)
                 namespace F = VideoCommon::FgStatus;

@@ -448,4 +448,38 @@ TEST_CASE("Ampere programs go on past an EXIT that a branch jumps over", "[video
     REQUIRE(static_cast<bool>(lowered));
     REQUIRE(lowered.source_size == sizeof(code));
 }
+
+/// Unreal Engine 5.4's bounds-checked scene read LDG.E.32 R5, [R5 + UR4] with load predicate P0:
+/// the destination is zero where P0 is false and the load runs only where it holds, so the zero
+/// cannot overwrite the address the load reads.
+TEST_CASE("Ampere uniform LDG keeps its load predicate", "[video_core][ampere]") {
+    using Shader::Maxwell::Opcode;
+    // bits 64-66 = 7 (7 - P0), size 32 (4) at 73-75, uniform base UR4 at 32-37
+    const Instruction load{{0x05057981U, 4, 0x081e8100U | (4U << 9) | 7U, 0}};
+    const auto lowered = LowerToMaxwell(std::array{load, EXIT});
+    REQUIRE(static_cast<bool>(lowered));
+    REQUIRE(lowered.predicated_global_loads == 1);
+    bool zeroed = false;
+    bool loaded = false;
+    for (const u64 word : lowered.instructions) {
+        const auto opcode = Shader::Maxwell::Decode(word);
+        if (opcode == Opcode::EXIT) break;
+        const u32 guard = static_cast<u32>((word >> 16) & 15);
+        if (opcode == Opcode::MOV32I && (word & 255) == 5) {
+            REQUIRE(guard == 8); // !P0
+            REQUIRE(((word >> 20) & 0xffffffffULL) == 0);
+            REQUIRE_FALSE(loaded);
+            zeroed = true;
+        } else if (opcode == Opcode::LDG) {
+            REQUIRE(guard == 0); // P0
+            REQUIRE((word & 255) == 5);
+            REQUIRE(((word >> 8) & 255) == 250); // R5 + UR4, formed before the zero
+            loaded = true;
+        } else {
+            REQUIRE(guard == 7); // the address pair, unguarded
+        }
+    }
+    REQUIRE(zeroed);
+    REQUIRE(loaded);
+}
 } // namespace

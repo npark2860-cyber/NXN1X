@@ -12,10 +12,10 @@ add_executable(yuzu
     Info.plist
     about_dialog.cpp
     about_dialog.h
-    snap_go_dialog.cpp
-    snap_go_dialog.h
-    snap_go_mode_view.cpp
-    snap_go_mode_view.h
+    nxn1x_go_dialog.cpp
+    nxn1x_go_dialog.h
+    nxn1x_go_mode_view.cpp
+    nxn1x_go_mode_view.h
     aboutdialog.ui
     applets/qt_amiibo_settings.cpp
     applets/qt_amiibo_settings.h
@@ -492,6 +492,9 @@ if(TARGET nvn_host AND WIN32 AND ARCHITECTURE_arm64 AND EXISTS "${NXN1X_STREAMLI
     foreach(file sl.interposer.dll sl.common.dll sl.pcl.dll sl.reflex.dll sl.dlss.dll nvngx_dlss.dll sl.dlss_g.dll nvngx_dlssg.dll nvngx_dlss.license.txt reflex.license.txt)
         list(APPEND fg_runtime "${NXN1X_STREAMLINE_ROOT}/bin/arm64/${file}")
     endforeach()
+    if(EXISTS "${NXN1X_STREAMLINE_ROOT}/bin/arm64/nvngx_dlssnr.dll")
+        list(APPEND fg_runtime "${NXN1X_STREAMLINE_ROOT}/bin/arm64/nvngx_dlssnr.dll")
+    endif()
     add_custom_command(TARGET yuzu POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:yuzu>/streamline"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${fg_runtime} "${NXN1X_STREAMLINE_ROOT}/license.txt" "$<TARGET_FILE_DIR:yuzu>/streamline"

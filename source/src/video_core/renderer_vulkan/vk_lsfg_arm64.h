@@ -10,7 +10,7 @@ class Scheduler;
 class PresentManager;
 class Swapchain;
 class BlitScreen;
-class SnapGoCapture;
+class Nxn1xGoCapture;
 struct Frame;
 class Arm64Lsfg {
 public:
@@ -18,7 +18,8 @@ public:
               Scheduler& scheduler, PresentManager& present, Swapchain& swapchain);
     ~Arm64Lsfg();
     bool Process(Frame* frame, const Layout::FramebufferLayout& layout, BlitScreen& blit,
-                 VkExtent2D guest, SnapGoCapture* capture = nullptr, bool remote_only = false);
+                 VkExtent2D guest, Nxn1xGoCapture* capture = nullptr, bool remote_only = false,
+                 VkFormat frame_format = VK_FORMAT_UNDEFINED); // UNDEFINED = swapchain's format
     void Reset();
 private:
     struct Impl;

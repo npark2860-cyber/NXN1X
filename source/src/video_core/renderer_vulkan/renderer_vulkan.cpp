@@ -26,7 +26,9 @@
 #include "common/settings.h"
 #include "common/npu_fg_settings.h"
 #include "common/nxn1x_go.h"
-#include "video_core/renderer_vulkan/vk_snap_go_capture.h"
+#include "video_core/frame_draw_diag.h"
+#include "video_core/last_work_diag.h"
+#include "video_core/renderer_vulkan/vk_nxn1x_go_capture.h"
 #include "core/core_timing.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
@@ -54,6 +56,7 @@
 #include "video_core/renderer_vulkan/nvn_display.h"
 #include "nvnh_memory_guard.h"
 #if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+#include "video_core/renderer_vulkan/nvn_dlss_nr.h"
 #include "video_core/renderer_vulkan/nvn_streamline.h"
 #endif
 #endif
@@ -345,6 +348,7 @@ RendererVulkan::~RendererVulkan() {
     (void)idle_result;
 #endif
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    NvnDlssNr::Shutdown();
     if (NvnStreamline::Active()) {
         NvnStreamline::Shutdown();
     }
@@ -388,6 +392,52 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     CompositeImpl(framebuffers);
 }
 
+namespace {
+// Go diagnostics (12-04): which way a composite went while the phone asks for video, logged when it changes
+struct GoCompositeState {
+    bool compact{};
+    bool shown{};
+    int image_format{};
+    int view_format{};
+    bool hdr{};
+    int frame_format{};
+    bool capture{};
+    const char* route{};
+    bool operator==(const GoCompositeState&) const = default;
+};
+
+void LogGoComposite(const GoCompositeState& state) {
+    static GoCompositeState last{};
+    if (state == last) {
+        return;
+    }
+    last = state;
+    LOG_INFO(Render_Vulkan,
+             "Go composite: compact={} shown={} image_format={} view_format={} hdr={} frame_format={} "
+             "capture={} route={}",
+             state.compact, state.shown, state.image_format, state.view_format, state.hdr,
+             state.frame_format, state.capture, state.route);
+}
+
+// Go compact frames are never presented, only captured (8-bit RGBA/BGRA only), so they are drawn in 8-bit
+// SDR whatever the swapchain is: BGRA8 like an SDR swapchain, RGBA8 if BGRA8 lacks a needed feature
+VkFormat GoCompactFormat(const Device& device) {
+    static const VkFormat format = [&device] {
+        constexpr VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        const auto features =
+            device.GetPhysical().GetFormatProperties(VK_FORMAT_B8G8R8A8_UNORM).optimalTilingFeatures;
+        const VkFormat chosen =
+            (features & need) == need ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        LOG_INFO(Render_Vulkan, "Go compact frames drawn in SDR format {}", static_cast<int>(chosen));
+        return chosen;
+    }();
+    return format;
+}
+} // namespace
+
 void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> framebuffers) {
     if (present_manager.HasFailed())
         return;
@@ -397,6 +447,25 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     }
 #endif
     NoteFrameStart();
+    VideoCommon::LastWorkDiag::NotePresent();
+    {
+        // frmdiag: the image this frame shows, after its draws (video_core/frame_draw_diag.h)
+        namespace Diag = VideoCommon::FrameDrawDiag;
+        if (Diag::Active()) [[unlikely]] {
+            const u64 frame = Diag::shown_frames.load(std::memory_order_relaxed);
+            for (const auto& framebuffer : framebuffers) {
+                LOG_INFO(Render_Vulkan,
+                         "frmdiag: ===== frame {} shows image at device address {:#x}, {}x{}, "
+                         "after {} draws",
+                         frame, framebuffer.address, framebuffer.width, framebuffer.height,
+                         Diag::draws_in_frame.load(std::memory_order_relaxed));
+            }
+        }
+        if (Diag::Get().period != 0) {
+            Diag::shown_frames.fetch_add(1, std::memory_order_relaxed);
+            Diag::draws_in_frame.store(0, std::memory_order_relaxed);
+        }
+    }
 #if NXN1X_DIAGNOSTICS
     const auto perf_begin = std::chrono::steady_clock::now();
     double frame_wait_ms = 0.0;
@@ -414,7 +483,7 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
         memory_allocator.LogBudget();
     }
 
-    const bool compact = SnapGo::IsCompactActive();
+    const bool compact = Nxn1xGo::IsCompactActive();
     if (compact != go_compact) {
         go_compact = compact;
         present_manager.ResetRemotePacing();
@@ -425,15 +494,35 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     }
     auto output_layout = render_window.GetFramebufferLayout();
     if (compact) {
-        output_layout.width = SNAP_GO_WIDTH;
-        output_layout.height = SNAP_GO_HEIGHT;
-        output_layout.screen = {0, 0, SNAP_GO_WIDTH, SNAP_GO_HEIGHT};
+        output_layout.width = NXN1X_GO_WIDTH;
+        output_layout.height = NXN1X_GO_HEIGHT;
+        output_layout.screen = {0, 0, NXN1X_GO_WIDTH, NXN1X_GO_HEIGHT};
     }
-    if (!go_capture && SnapGo::VideoDemand().enabled) {
-        try { go_capture = std::make_unique<SnapGoCapture>(device, memory_allocator, scheduler); }
-        catch (...) { /* Remote capture allocation never terminates emulation. */ }
+    if (!go_capture && Nxn1xGo::VideoDemand().enabled) {
+        try { go_capture = std::make_unique<Nxn1xGoCapture>(device, memory_allocator, scheduler); }
+        catch (const std::exception& e) {
+            // Remote capture allocation never terminates emulation.
+            LOG_WARNING(Render_Vulkan, "Go capture could not be created: {}", e.what());
+        }
+        catch (...) {
+            LOG_WARNING(Render_Vulkan, "Go capture could not be created");
+        }
     }
+    // Go compact: the frame's own SDR format (view and image); UNDEFINED = the swapchain's, as before
+    const VkFormat compact_format = compact ? GoCompactFormat(device) : VK_FORMAT_UNDEFINED;
+    const bool go_demand = Nxn1xGo::VideoDemand().enabled != 0;
+    const auto log_go_route = [&](const char* route) {
+        if (!go_demand) {
+            return;
+        }
+        LogGoComposite({compact, render_window.IsShown(),
+                        static_cast<int>(swapchain.GetImageFormat()),
+                        static_cast<int>(swapchain.GetImageViewFormat()), swapchain.IsHdr(),
+                        static_cast<int>(compact ? compact_format : swapchain.GetImageFormat()),
+                        go_capture != nullptr, route});
+    };
     if (!render_window.IsShown() && !compact) {
+        log_go_route("hidden (no capture)");
 #ifdef HAS_NXN1X_LSFG_ARM64
         arm64_lsfg->Reset();
 #endif
@@ -445,8 +534,10 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     const auto frame_wait_begin = std::chrono::steady_clock::now();
 #endif
     Frame* frame = present_manager.GetRenderFrame();
-    if (!frame)
+    if (!frame) {
+        log_go_route("no render frame");
         return;
+    }
 #if NXN1X_DIAGNOSTICS
     frame_wait_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - frame_wait_begin).count();
@@ -462,9 +553,10 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     const bool nvn_pq = framebuffers.size() == 1 && framebuffers.front().nvn_image != 0 &&
                         (framebuffers.front().nvn_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                          framebuffers.front().nvn_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
-    frame->is_native_hdr_pq =
-        swapchain.IsHdr() && Settings::CurrentProgramIsSwitch2() && (nvn_pq || emulated_pq);
-    if (swapchain.IsHdr()) {
+    // A compact frame is SDR and never presented: no HDR10 routing for it
+    frame->is_native_hdr_pq = !compact && swapchain.IsHdr() && Settings::CurrentProgramIsSwitch2() &&
+                              (nvn_pq || emulated_pq);
+    if (!compact && swapchain.IsHdr()) {
         static int last_hdr_route = -1;
         const int route = frame->is_native_hdr_pq ? 1 : 0;
         if (route != last_hdr_route) {
@@ -477,7 +569,8 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     }
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                output_layout, swapchain.GetImageCount(),
-                               swapchain.GetImageViewFormat());
+                               compact ? compact_format : swapchain.GetImageViewFormat(),
+                               compact_format);
 
 
 #ifdef HAS_NXN1X_LSFG_ARM64
@@ -485,7 +578,9 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     if (!EdenFrameGenBisect())
 #endif
     if (!NvnStreamline::Active() && arm64_lsfg->Process(frame, output_layout, blit_swapchain,
-                            GuestExtent(framebuffers), go_capture.get(), compact)) {
+                            GuestExtent(framebuffers), go_capture.get(), compact,
+                            compact_format)) {
+        log_go_route("LSFG handled");
         gpu.RendererFrameEndNotify();
         rasterizer.TickFrame();
         AdrenoProfiler::Get().FrameEnd();
@@ -537,7 +632,10 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
         }
 #endif
 
-    if (go_capture) go_capture->Single(frame, swapchain.GetImageFormat(), output_layout);
+    log_go_route("Single");
+    if (go_capture) {
+        go_capture->Single(frame, compact ? compact_format : swapchain.GetImageFormat(), output_layout);
+    }
 #ifdef NXN1X_NVN_HOST
     // Optional capture catches its own failures; an allocator policy stop is
     // still terminal and must be observed before publishing this composite.

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 SnapRYU contributors
+// SPDX-FileCopyrightText: Copyright 2026 NXN1X Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #if defined(_WIN32) && defined(HAS_NCE)

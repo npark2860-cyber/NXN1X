@@ -21,6 +21,7 @@
 #include "shader_recompiler/exception.h"
 #include "core/core.h"
 #include "video_core/gpu_split.h"
+#include "video_core/last_work_diag.h"
 #include "video_core/nx2.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
@@ -366,6 +367,26 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                              fmt::join(std::span{descriptor}.subspan(24, 4), ","),
                              fmt::join(std::span{descriptor}.subspan(28, 4), ","),
                              fmt::join(std::span{descriptor}.subspan(52, 4), ","));
+                }
+                // lastwork (last_work_diag.h, log only): a QMD whose grid no device can run.
+                constexpr u64 LargestPlausibleGroups = u64{1} << 32;
+                if (static u32 logged{}; VideoCommon::LastWorkDiag::Enabled() && logged < 8 &&
+                                         !Nx2ListGrid::IsMarker(descriptor[12]) &&
+                                         u64{descriptor[12]} * (descriptor[13] & 0xffff) *
+                                                 (descriptor[14] & 0xffff) >
+                                             LargestPlausibleGroups) {
+                    ++logged;
+                    LOG_INFO(HW_GPU,
+                             "lastwork: QMD {:#x} has grid words {:08x} {:08x} {:08x}, its memory "
+                             "{} newer data on the host GPU, the page of its grid {}",
+                             address, descriptor[12], descriptor[13], descriptor[14],
+                             memory_manager.IsMemoryDirty(address, sizeof(descriptor)) ? "has"
+                                                                                       : "has no",
+                             memory_manager.IsMemoryDirty(address + 12 * sizeof(u32),
+                                                          3 * sizeof(u32))
+                                 ? "too"
+                                 : "has none");
+                    LOG_INFO(HW_GPU, "lastwork:   QMD words: {:08x}", fmt::join(descriptor, " "));
                 }
                 return true;
             },

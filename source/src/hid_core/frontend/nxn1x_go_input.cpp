@@ -15,15 +15,15 @@ ControllerMotion NeutralMotion() {
     return value;
 }
 }
-SnapGoInputBridge::SnapGoInputBridge(HIDCore& core_) : core{core_}, motion{NeutralMotion()} {}
+Nxn1xGoInputBridge::Nxn1xGoInputBridge(HIDCore& core_) : core{core_}, motion{NeutralMotion()} {}
 
-void SnapGoInputBridge::Update() {
-    const auto next = SnapGo::ReadInput();
+void Nxn1xGoInputBridge::Update() {
+    const auto next = Nxn1xGo::ReadInput();
     const auto styles = core.GetSupportedStyleTag();
     auto* p1 = core.GetEmulatedController(NpadIdType::Player1);
     auto* handheld = core.GetEmulatedController(NpadIdType::Handheld);
     const bool configuring = p1->IsConfiguring() || handheld->IsConfiguring();
-    const bool next_blocked = configuring || SnapGo::IsInputBlocked();
+    const bool next_blocked = configuring || Nxn1xGo::IsInputBlocked();
     bool next_session = next.remote_session_active && !configuring;
     NpadIdType next_target = NpadIdType::Invalid;
     NpadStyleIndex style = NpadStyleIndex::Fullkey;
@@ -80,7 +80,7 @@ void SnapGoInputBridge::Update() {
                                            NpadStyleIndex::Handheld);
 }
 
-void SnapGoInputBridge::Reset() {
+void Nxn1xGoInputBridge::Reset() {
     {
         std::lock_guard lock{mutex};
         input = {};
@@ -93,7 +93,7 @@ void SnapGoInputBridge::Reset() {
     core.GetEmulatedController(NpadIdType::Handheld)->SetRemoteConnectionOverride(false, false, NpadStyleIndex::Handheld);
 }
 
-void SnapGoInputBridge::Pad(NpadIdType id, NpadButtonState& buttons, AnalogSticks& sticks) {
+void Nxn1xGoInputBridge::Pad(NpadIdType id, NpadButtonState& buttons, AnalogSticks& sticks) {
     const auto index = Service::HID::NpadIdTypeToIndex(id);
     if (index >= gates.size()) return;
     std::lock_guard lock{mutex};
@@ -109,7 +109,7 @@ void SnapGoInputBridge::Pad(NpadIdType id, NpadButtonState& buttons, AnalogStick
     sticks.right = {out.sticks[2],out.sticks[3]};
 }
 
-MotionState SnapGoInputBridge::Motions(NpadIdType id, MotionState local) const {
+MotionState Nxn1xGoInputBridge::Motions(NpadIdType id, MotionState local) const {
     std::lock_guard lock{mutex};
     if (session && id == target) return {motion, motion};
     if (input.motion_neutralize && (id == NpadIdType::Player1 || id == NpadIdType::Handheld))
@@ -117,7 +117,7 @@ MotionState SnapGoInputBridge::Motions(NpadIdType id, MotionState local) const {
     return local;
 }
 
-TouchFingerState SnapGoInputBridge::Touch(TouchFingerState local) {
+TouchFingerState Nxn1xGoInputBridge::Touch(TouchFingerState local) {
     std::lock_guard lock{mutex};
     const bool owned = session;
     if (owned != touch_owned || input.release_required) {
@@ -142,7 +142,7 @@ TouchFingerState SnapGoInputBridge::Touch(TouchFingerState local) {
     return local;
 }
 
-HomeButtonState SnapGoInputBridge::Home(HomeButtonState local) {
+HomeButtonState Nxn1xGoInputBridge::Home(HomeButtonState local) {
     std::lock_guard lock{mutex};
     if (session != home_owned || input.release_required) {
         home_suppressed = local.home;

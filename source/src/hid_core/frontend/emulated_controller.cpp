@@ -1252,9 +1252,9 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
         const auto& player = Settings::values.players.GetValue()[player_index];
         const bool allowed = remote_connected && Settings::values.vibration_enabled.GetValue() &&
-                             player.vibration_enabled && !SnapGo::IsInputBlocked();
+                             player.vibration_enabled && !Nxn1xGo::IsInputBlocked();
         const float strength = allowed ? static_cast<float>(player.vibration_strength)/100.0f : 0.0f;
-        if (remote_connected) SnapGo::SetRumble(static_cast<u32>(index),
+        if (remote_connected) Nxn1xGo::SetRumble(static_cast<u32>(index),
             vibration.low_amplitude*strength, vibration.high_amplitude*strength);
         return allowed;
     }
@@ -1755,8 +1755,8 @@ void EmulatedController::SetRemoteConnectionOverride(bool active, bool connected
         for (std::size_t i = 0; i < 2; ++i)
             if (output_devices[i]) output_devices[i]->SetVibration(off);
     }
-    SnapGo::SetRumble(0, 0, 0);
-    SnapGo::SetRumble(1, 0, 0);
+    Nxn1xGo::SetRumble(0, 0, 0);
+    Nxn1xGo::SetRumble(1, 0, 0);
     last_vibration_value = {DEFAULT_VIBRATION_VALUE, DEFAULT_VIBRATION_VALUE};
     remote_style = style;
     remote_connected = connected;

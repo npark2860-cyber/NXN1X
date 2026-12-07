@@ -29,13 +29,13 @@ HIDCore::HIDCore(Kernel::KernelCore& kernel_)
     , handheld{std::make_unique<EmulatedController>(NpadIdType::Handheld)}
     , console{std::make_unique<EmulatedConsole>()}
     , devices{std::make_unique<EmulatedDevices>()}
-    , go_input{std::make_unique<SnapGoInputBridge>(*this)}
+    , go_input{std::make_unique<Nxn1xGoInputBridge>(*this)}
     , kernel{kernel_}
 {}
 
 HIDCore::~HIDCore() = default;
 
-SnapGoInputBridge& HIDCore::GoInput() { return *go_input; }
+Nxn1xGoInputBridge& HIDCore::GoInput() { return *go_input; }
 
 EmulatedController* HIDCore::GetEmulatedController(NpadIdType npad_id_type) {
     return const_cast<EmulatedController*>(std::as_const(*this).GetEmulatedController(npad_id_type));

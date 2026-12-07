@@ -159,6 +159,7 @@ public:
 private:
     template <typename Spec>
     bool ConfigureImpl(bool is_indexed);
+    void LogFrameDrawDiag(std::span<const VideoCommon::ImageViewInOut> views); // frmdiag, log only
 
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_are,

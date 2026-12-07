@@ -58,7 +58,7 @@ set(CXX_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 
 # This downstream product must never update itself with upstream Eden binaries.
 set(REPO_NAME "NXN1X")
-set(BUILD_VERSION "2.6.1")
+set(BUILD_VERSION "2.7")
 set(BUILD_ID "windows-arm64-go2-ui2")
 set(GIT_DESC "NXN1X-${BUILD_VERSION}")
 set(IS_DEV_BUILD false)

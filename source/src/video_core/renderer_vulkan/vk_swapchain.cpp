@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <chrono>
 #include <limits>
 #include <thread>
@@ -17,6 +18,7 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nxn1x_go.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -75,7 +77,21 @@ bool SwapchainWaitFlushes() {
 }
 #endif
 
+// Go mode (NPARK 12-03): the phone's capture (vk_nxn1x_go_capture.cpp) takes only RGBA8/BGRA8 frames, so an HDR10
+// swapchain (A2B10G10R10, PQ) sent the phone nothing ("waiting for GamePad video", video 0). While the phone asks for
+// video the swapchain is SDR; HDR comes back when it stops (NeedsHdrUpdate recreates it). NXN1X_GO_SDR=0: keep HDR
+bool GoVideoWantsSdr() {
+    static const bool on = [] {
+        const char* const e = std::getenv("NXN1X_GO_SDR");
+        return !(e && *e == '0');
+    }();
+    return on && Nxn1xGo::VideoDemand().enabled != 0;
+}
+
 bool WantsHdrSwapchain() {
+    if (GoVideoWantsSdr()) {
+        return false;
+    }
     const auto mode = Settings::values.hdr_mode.GetValue();
     if (mode == Settings::HdrMode::Off) {
         return false;
@@ -542,14 +558,22 @@ bool Swapchain::NeedsPresentModeUpdate() const {
 
 bool Swapchain::NeedsHdrUpdate() const {
     const bool want = WantsHdrSwapchain();
+    bool needs = false;
     if (want && !is_hdr) {
-        return hdr_available ||
-               Common::DisplayHdrMonitor::Instance().Generation() != hdr_monitor_gen;
+        needs = hdr_available ||
+                Common::DisplayHdrMonitor::Instance().Generation() != hdr_monitor_gen;
+    } else if (!want && is_hdr) {
+        needs = true;
     }
-    if (!want && is_hdr) {
-        return true;
+    // Go diagnostics (12-04): when the phone's SDR request changes, and what it does to the swapchain
+    static int last_go_sdr = -1;
+    const int go_sdr = GoVideoWantsSdr() ? 1 : 0;
+    if (go_sdr != last_go_sdr) {
+        last_go_sdr = go_sdr;
+        LOG_INFO(Render_Vulkan, "Go SDR request: {} (is_hdr={}, needs_hdr_update={})", go_sdr != 0,
+                 is_hdr, needs);
     }
-    return false;
+    return needs;
 }
 
 void Swapchain::UpdateHdrMetadata(bool force) {

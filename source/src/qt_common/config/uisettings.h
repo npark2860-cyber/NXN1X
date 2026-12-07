@@ -252,7 +252,7 @@ void SaveWindowState();
 void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
 
 // sync with uisettings.cpp
-extern const std::array<Shortcut, 36> default_hotkeys;
+extern const std::array<Shortcut, 37> default_hotkeys;
 
 } // namespace UISettings
 

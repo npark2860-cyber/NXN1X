@@ -428,7 +428,7 @@ void FillNvnRegs(Maxwell& regs, const nvn_eden_draw_state& d) {
             f.type.Assign(Maxwell::VertexAttribute::Type::Float);
         }
     }
-    for (u32 a = 0; a < d.num_attribs && a < 16; ++a) {
+    for (u32 a = 0; a < d.num_attribs && a < std::size(d.attrib); ++a) {
         const auto& in = d.attrib[a];
         if (in.location >= Maxwell::NumVertexAttributes) {
             continue;

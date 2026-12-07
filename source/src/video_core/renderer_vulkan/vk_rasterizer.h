@@ -92,6 +92,7 @@ public:
 
     void Draw(bool is_indexed, u32 instance_count) override;
     void EmuCbDump(const GraphicsPipeline* pipeline, u32 num_vertices);   // emucb (NXN1X_EMU_CBDUMP, log only)
+    void LogFrameDrawValues(u32 num_vertices, u32 num_instances, bool is_indexed); // frmval (frame_draw_diag.h, log only)
     void EmuCbDrawLine(u32 num_vertices);                                 // emucb4
     void DrawIndirect() override;
     void DrawTexture() override;

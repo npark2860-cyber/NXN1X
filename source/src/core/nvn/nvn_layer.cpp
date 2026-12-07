@@ -243,7 +243,7 @@ void ReplayThreadPolicy() {
              policy, c.highest, c.hybrid ? "" : "; one core class");
 }
 
-// guestclk (11-21, NPARK; SnapRYU2 host/docs/reference/frame-rate.md: Donkey Kong Bananza held at 20 fps): its frame controller (main+0x204c20) measures
+// guestclk (11-21, NPARK; Donkey Kong Bananza held at 20 fps): its frame controller (main+0x204c20) measures
 // ConvertToTick(nvnDeviceGetTimestampInNanoseconds(report)) minus the frame's start in CPU ticks (main+0x204618), so the GPU's time and the CPU counter must be
 // one clock, as on the device. The CPU counter the game reads is the NCE handler's (patcher.cpp WriteCntpctHandler: CNTVCT_EL0 times the guest CNTFRQ factor,
 // 31.25 MHz for Switch 2 titles); the NVN host's guest_ns was QueryPerformanceCounter (nvnh_rt.c now_ns, no clock set), another base. Here guest_ns becomes

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace Vulkan::SnapGoPacing {
+namespace Vulkan::Nxn1xGoPacing {
 constexpr std::uint64_t PeriodUs(unsigned fps) { return 1'000'000 / (fps == 30 ? 30 : 60); }
 constexpr std::uint64_t NextDue(std::uint64_t ready_us, std::uint64_t previous_us, unsigned fps) {
     return (std::max)(ready_us, previous_us ? previous_us + PeriodUs(fps) : ready_us);

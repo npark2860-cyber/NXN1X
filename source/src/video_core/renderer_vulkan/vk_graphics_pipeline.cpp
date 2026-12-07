@@ -33,6 +33,7 @@
 #if NXN1X_DIAGNOSTICS
 #include "video_core/renderer_vulkan/vk_pass_capture.h"
 #endif
+#include "video_core/frame_draw_diag.h"
 #include "video_core/shader_notify.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -617,6 +618,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     if (IsBuilt() && !pipeline) {
         return false;
     }
+    if (VideoCommon::FrameDrawDiag::Active()) [[unlikely]] {
+        LogFrameDrawDiag({views.data(), views.size()});
+    }
 #if NXN1X_DIAGNOSTICS
     // b59 PASS_CAPTURE: the image views of a focus draw (vk_pass_capture.h).
     if (PassCapture::Capturing()) [[unlikely]] {
@@ -624,6 +628,46 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
     }
 #endif
     return ConfigureDraw(rescaling, render_area, {views.data(), views.size()});
+}
+
+// frmdiag (video_core/frame_draw_diag.h): one line per draw of a dumped frame, then its textures.
+void GraphicsPipeline::LogFrameDrawDiag(std::span<const VideoCommon::ImageViewInOut> views) {
+    namespace Diag = VideoCommon::FrameDrawDiag;
+    const u64 frame = Diag::shown_frames.load(std::memory_order_relaxed);
+    const u32 draw = Diag::draws_in_frame.fetch_add(1, std::memory_order_relaxed);
+    constexpr u32 MaxDrawsPerFrame = 1500;
+    if (draw >= MaxDrawsPerFrame) {
+        return;
+    }
+    const auto& regs = maxwell3d->regs;
+    const auto& hashes = ShaderHashes();
+    const auto& target = regs.rt[0];
+    const auto& viewport = regs.viewport_transform[0];
+    LOG_INFO(Render_Vulkan,
+             "frmdiag: f{} d{} vs {:016x} fs {:016x} | target0 {:#x} {}x{} format {:#x}, {} "
+             "targets | viewport centre {:.1f},{:.1f} half size {:.1f},{:.1f} | blend {} | {} "
+             "views",
+             frame, draw, hashes[1] != 0 ? hashes[1] : hashes[0], hashes[5], target.Address(),
+             target.width, target.height, static_cast<u32>(target.format),
+             regs.rt_control.count.Value(), viewport.translate_x, viewport.translate_y,
+             viewport.scale_x, viewport.scale_y, regs.blend.enable[0], views.size());
+    if (const VideoCommon::ImageViewId target_view = texture_cache.CurrentRenderTargets().color_buffer_ids[0]; target_view) {
+        const ImageView& view = texture_cache.GetImageView(target_view);
+        LOG_INFO(Render_Vulkan, "frmdiag:   target0 is cached image {} at GPU address {:#x}, {}x{}",
+                 view.image_id.index, view.gpu_addr, view.size.width, view.size.height);
+    }
+    constexpr size_t MaxViewsPerDraw = 12;
+    for (size_t i = 0; i < views.size() && i < MaxViewsPerDraw; ++i) {
+        if (!views[i].id) {
+            LOG_INFO(Render_Vulkan, "frmdiag:   view {} handle {:#x}: none", i, views[i].index);
+            continue;
+        }
+        const ImageView& view = texture_cache.GetImageView(views[i].id);
+        LOG_INFO(Render_Vulkan,
+                 "frmdiag:   view {} handle {:#x}: GPU address {:#x}, {}x{}x{}, format {}", i,
+                 views[i].index, view.gpu_addr, view.size.width, view.size.height,
+                 view.size.depth, static_cast<u32>(view.format));
+    }
 }
 
 bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,

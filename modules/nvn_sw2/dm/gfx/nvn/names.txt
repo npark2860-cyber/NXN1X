@@ -742,3 +742,5 @@ nvnWindowBuilderGetAcquireTimeout
 nvnWindowSetAcquireTimeout
 nvnWindowGetAcquireTimeout
 nvnTextureGetNvRmSurfaceNVX
+nvnSyncInitializeFromNvRmSyncNVX
+nvnSyncGetNvRmSyncNVX

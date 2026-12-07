@@ -65,7 +65,8 @@ typedef struct nvn_eden_draw_state {
     float point_size;
     uint32_t early_fragment;     // the fragment shader's early fragment tests (control +0x718)
     uint32_t viewport_swizzle[16];                     // Maxwell swizzle raw per viewport (identity 0x6420)
-    uint32_t num_attribs; struct { uint32_t location, stream, offset; int32_t vk_format; } attrib[16];
+    // 32: NVN2's vertex attributes (Yoshi and the Mysterious Book's Unreal Engine 5.4 binds 17); NVN fills up to 16
+    uint32_t num_attribs; struct { uint32_t location, stream, offset; int32_t vk_format; } attrib[32];
     uint32_t num_streams; struct { uint32_t stride, divisor; } stream[16];   // divisor 0 = per vertex
     // B7: the Maxwell registers keep their last value when the NVN driver does not write them, and
     // FixedPipelineState reads them anyway: the depth format of the last depth target (0 = none yet)

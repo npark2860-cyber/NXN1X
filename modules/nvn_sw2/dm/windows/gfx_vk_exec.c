@@ -30,7 +30,7 @@ typedef struct {   // R1 (parallel recording): S's type (S itself is in struct r
     uint64_t ubo_snap[6][16];   // ubosnap: the snapshot ref of the binding's marker (hle_nvn.c: its bytes at the submit), 0 none
     uint64_t tex[6][256], samp[6][128], img[6][32];
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
-    uint32_t vattr[16]; vs_st vstream[16]; NVNbufferRange vbuf[16];
+    uint32_t vattr[32]; vs_st vstream[16]; NVNbufferRange vbuf[16];   // vattr: NVN2's 32 attributes (16 streams)
     float vp[16][4]; float dnear, dfar; p_scissor sc; int sc_set; uint8_t vp_sw[16][4];   // vp_sw: viewport swizzles XOR the identity (p_vp_swizzle)
     float dnear_m[16], dfar_m[16]; p_scissor sc_m[16]; uint16_t vp_set, sc_m_set, dr_m_set; uint32_t vpm_gen;
     int sref[2], smask[2], swmask[2];
@@ -727,7 +727,8 @@ static void vbm_ht_rebuild(void) {
     }
     vbm_ord_rebuild();
 }
-static void vbm_free(vbm_t *m) { vkDestroyBuffer(V.dev, m->b, NULL); vkFreeMemory(V.dev, m->m, NULL); free(m->stamp); free(m->csub); free(m->valid); free(m->hits); free(m->vol); g_vbm_bytes -= m->hi - m->lo; *m = g_vbm[--g_nvbm]; tl_vbm_last = -1; vbm_ht_rebuild(); }
+static void vbm_free(vbm_t *m) { if (nvnh_opt(NVNH_OPT_VS_MIRROR)) { void vk_tbuf_forget(VkBuffer); vk_tbuf_forget(m->b); }   // vsmir: texel views over the mirror go with it
+    vkDestroyBuffer(V.dev, m->b, NULL); vkFreeMemory(V.dev, m->m, NULL); free(m->stamp); free(m->csub); free(m->valid); free(m->hits); free(m->vol); g_vbm_bytes -= m->hi - m->lo; *m = g_vbm[--g_nvbm]; tl_vbm_last = -1; vbm_ht_rebuild(); }
 uint64_t g_vbm_stale;   // hybrid1 diagnostic: valid mirror blocks made stale by GPU writes (gfx_vk_core.c hy_report attributes them by binding kind)
 static void vk_vbm_gpu_wrote_0(uint64_t a, uint64_t n) {   // (gfx_vk_core.c sub_gpu_wrote, vk_gml_note) the blocks over [a, a+n) are copied again before their next use
     if (!__atomic_load_n(&g_nvbm, __ATOMIC_ACQUIRE) || !n) return;
@@ -814,7 +815,9 @@ static vbm_t *vbm_get(vkpool_t *p) {
     static uint64_t failed_serial; if (failed_serial == p->serial) return NULL;
     const uint64_t size = p->hi - p->lo; const void *span = nvn_dirty_span((const void *)(uintptr_t)p->lo, (size_t)size);
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; const char *why = !span ? "its pool is not write-tracked" : NULL;
-    if (!why) { VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (nvnh_opt(NVNH_OPT_VS_MIRROR)) usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;   // vsmir: vertex-stage storage, texel and uniform buffers read the mirror too
+    if (!why) { VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, usage, VK_SHARING_MODE_EXCLUSIVE};
         if (vkCreateBuffer(V.dev, &bi, NULL, &b)) { b = VK_NULL_HANDLE; why = "vkCreateBuffer"; } }
     if (!why) { VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, b, &rq); uint32_t t = vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, t};
@@ -891,6 +894,114 @@ static int vbm_bind(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
     }
     vbm_wrlock(); const int r = vbm_bind_0(p, a, n, buf, off); vbm_wrunlock();
     return r;
+}
+// vsmir (policy NVNH_OPT_VS_MIRROR, per title): the vertex stage's texel buffers and read-only storage buffers in zero-copy pool chunks read the vbmir mirrors.
+// Cause (Yoshi and the Mysterious Book, 12-05): its skinning vertex shader reads up to 24 bone rows (a texel buffer) and three storage buffers per vertex; read from
+// imported memory a 434,256-index draw takes 0.3-1.5 ms (it is half the frame), from device-local copies (NXN1X_POOL_MODE=1) 0.03-0.09 ms. Same freshness
+// rules as vertex streams: CPU-written pages are copied again before the submission, GPU writes mark the blocks stale, and a range the open submission's
+// GPU work wrote earlier keeps the pool. Bindings over VSMIR_MAX keep the pool (a volatile range is copied at every submission)
+#define VSMIR_MAX (4ull << 20)
+static uint64_t g_vsm_n[7], g_vsm_bytes, g_vsm_p0;   // texel, storage mirrored; left in the pool (too big); left in the pool (GPU-written in the submission: texel, storage); uniform mirrored, uniform GPU-written
+static int vsmir_on(void) { return g_vbm_on && nvnh_opt(NVNH_OPT_VS_MIRROR) != 0; }
+static void vsmir_count(int kind, uint64_t n) {
+    extern uint64_t g_tex_frame;
+    __atomic_add_fetch(&g_vsm_n[kind], 1, __ATOMIC_RELAXED);
+    if (kind < 2 || kind == 5) __atomic_add_fetch(&g_vsm_bytes, n, __ATOMIC_RELAXED);
+    const uint64_t p0 = __atomic_load_n(&g_vsm_p0, __ATOMIC_RELAXED);
+    if (!p0) { __atomic_store_n(&g_vsm_p0, g_tex_frame + 1, __ATOMIC_RELAXED); return; }
+    if (g_tex_frame < p0 + 600 || !__atomic_compare_exchange_n(&g_vsm_p0, &(uint64_t){p0}, g_tex_frame + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    const double f = (double)(g_tex_frame - p0 + 1);
+    uint64_t c[7]; for (int i = 0; i < 7; i++) c[i] = __atomic_exchange_n(&g_vsm_n[i], 0, __ATOMIC_RELAXED);
+    const uint64_t by = __atomic_exchange_n(&g_vsm_bytes, 0, __ATOMIC_RELAXED);
+    VKLOG("vsmir: per present over %.0f presents: vertex-stage bindings from the device-local mirrors: %.1f texel buffers, %.1f storage buffers, %.1f uniform buffers (%.2f MB bound); left in the pool: %.1f over %llu MB, written by the GPU earlier in the submission %.1f texel, %.1f storage and %.1f uniform buffers (copies: vbmir line)",
+          f, c[0] / f, c[1] / f, c[5] / f, by / f / 1048576.0, c[2] / f, (unsigned long long)(VSMIR_MAX >> 20), c[3] / f, c[4] / f, c[6] / f);
+}
+static int vsmir_bind(int kind, uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {   // kind: 0 texel buffer, 1 storage buffer, 2 uniform buffer
+    static const int mirrored[3] = {0, 1, 5}, gpu_written[3] = {3, 4, 6};
+    static const char *const what[3] = {"texel buffer", "storage buffer", "uniform buffer"};
+    vkpool_t *p = n ? vk_pool_of(a, n) : NULL;
+    if (!p || !p->zero_copy || p->bridge) return 0;
+    if (n > VSMIR_MAX) { vsmir_count(2, n); return 0; }
+    if (vk_sub_gw_overlaps(a, n)) {
+        vsmir_count(gpu_written[kind], n);
+        { void vk_hy_request(uint64_t, uint64_t, uint64_t, int); vk_hy_request(p->lo, p->hi, S.sh[0] ? S.sh[0]->key : 0, 3); }   // hybrid mode only (a no-op otherwise): its chunk a device-local copy from the next submission
+        static _Atomic unsigned nlog;   // the first ones: which shader, which range
+        if (atomic_fetch_add(&nlog, 1) < 24) VKLOG("vsmir: vertex shader %016llx %s %#llx +%#llx stays in the pool: the GPU wrote it earlier in this submission", (unsigned long long)(S.sh[0] ? S.sh[0]->key : 0), what[kind], (unsigned long long)a, (unsigned long long)n);
+        return 0;
+    }
+    if (!vbm_bind(a, n, buf, off)) return 0;
+    vsmir_count(mirrored[kind], n);
+    return 1;
+}
+// NXN1X_VSMIR_WHO=<vertex shader key> (log only, startup): which memory each binding of that vertex shader reads, for its first draws
+static uint64_t g_vsw_key = ~0ull;
+static int vsw_on(void) {
+    uint64_t k = __atomic_load_n(&g_vsw_key, __ATOMIC_RELAXED);
+    if (k == ~0ull) {
+        const char *e = getenv("NXN1X_VSMIR_WHO");
+        k = e ? strtoull(e, NULL, 16) : 0;
+        __atomic_store_n(&g_vsw_key, k, __ATOMIC_RELAXED);
+    }
+    return k && S.sh[0] && S.sh[0]->key == k;
+}
+static void crumb_writers_of(uint64_t at, int depth);   // DM_VK_CRUMBS writers (below)
+static void vsw_note(const char *kind, int slot, uint64_t a, uint64_t n, int mirrored, int dbuf) {
+    static _Atomic unsigned nlog;
+    if (atomic_fetch_add(&nlog, 1) >= 96) return;
+    const vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
+    const char *w = mirrored ? "device-local copy (mirror, shadow or scratch)" : !p ? "no pool" : p->zero_copy && !p->bridge ? "IMPORTED pool" : "device-local pool copy";
+    VKLOG("vsmirwho: draw %llu vertex shader %016llx %s %d at %#llx +%#llx reads the %s%s", (unsigned long long)g_vkst.draws, (unsigned long long)S.sh[0]->key, kind, slot,
+          (unsigned long long)a, (unsigned long long)n, w, dbuf ? " (descriptor buffer pipeline)" : "");
+    if (!mirrored && p && p->zero_copy && !p->bridge && strstr(kind, "storage")) {   // with DM_VK_CRUMBS=1: the GPU work that wrote it (newest first)
+        static _Atomic unsigned nw;
+        if (atomic_fetch_add(&nw, 1) < 6) crumb_writers_of(a, 2);
+    }
+}
+// stgimp (NXN1X_STAGE_IMPORT=1, log only): every uniform, storage and texel buffer binding of every shader stage, counted by where the shader reads it: the
+// imported game memory or a device-local copy. Every 120 submissions: the counts per stage and kind, and the shaders binding the most imported bytes
+enum { SI_ST = 6, SI_KIND = 3, SI_TOP = 64 };
+static _Atomic uint64_t g_si_n[SI_ST][SI_KIND][2], g_si_b[SI_ST][SI_KIND][2];
+static struct { _Atomic uint64_t key, bytes, n; _Atomic int st; } g_si_top[SI_TOP];
+static int stgimp_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXN1X_STAGE_IMPORT"); v = e && *e && *e != '0'; } return v; }
+static void dt_bind_note(int st, int kind, uint64_t a, uint64_t n, int imported);   // drawtime: per vertex shader binding sources in the sample frame (below)
+int vk_stgimp_want(int st);   // stgimp or drawtime wants this binding: callers skip the pool lookup otherwise (below)
+void vk_stgimp_note(int st, int kind, uint64_t a, uint64_t n, int imported) {
+    dt_bind_note(st, kind, a, n, imported);
+    if (!stgimp_on() || st < 0 || st >= SI_ST || kind < 0 || kind >= SI_KIND || !a) return;
+    atomic_fetch_add(&g_si_n[st][kind][imported], 1); atomic_fetch_add(&g_si_b[st][kind][imported], n);
+    if (!imported || !S.sh[st]) return;
+    const uint64_t key = S.sh[st]->key;
+    for (int i = 0, h = (int)(key % SI_TOP); i < SI_TOP; i++, h = (h + 1) % SI_TOP) {
+        uint64_t k = atomic_load(&g_si_top[h].key);
+        if (!k && atomic_compare_exchange_strong(&g_si_top[h].key, &k, key)) { atomic_store(&g_si_top[h].st, st); k = key; }
+        if (k != key) continue;
+        atomic_fetch_add(&g_si_top[h].bytes, n); atomic_fetch_add(&g_si_top[h].n, 1); return;
+    }
+}
+int vk_stgimp_imported(uint64_t a, uint64_t n, VkBuffer used) {   // the binding reads the imported game memory
+    const vkpool_t *p = a ? vk_pool_of(a, n ? n : 1) : NULL;
+    return p && p->zero_copy && !p->bridge && used == p->buf;
+}
+void vk_stgimp_report(void) {
+    if (!stgimp_on()) return;
+    static const char *const sn[SI_ST] = {"VS", "TCS", "TES", "GS", "FS", "CS"}, *const kn[SI_KIND] = {"uniform", "storage", "texel"};
+    char line[900]; int o = 0;
+    for (int st = 0; st < SI_ST; st++) for (int k = 0; k < SI_KIND; k++) {
+        const uint64_t ni = atomic_exchange(&g_si_n[st][k][1], 0), nd = atomic_exchange(&g_si_n[st][k][0], 0);
+        const uint64_t bi = atomic_exchange(&g_si_b[st][k][1], 0), bd = atomic_exchange(&g_si_b[st][k][0], 0);
+        if ((ni || nd) && o < (int)sizeof line - 100) o += snprintf(line + o, sizeof line - (size_t)o, " %s %s: imported %llu (%.1f MB), device-local %llu (%.1f MB);", sn[st], kn[k],
+                                                               (unsigned long long)ni, bi / 1048576.0, (unsigned long long)nd, bd / 1048576.0);
+    }
+    VKLOG("stgimp: bindings, last 120 submissions:%s", o ? line : " none");
+    for (int r = 0; r < 6; r++) {
+        int best = -1; uint64_t bb = 0;
+        for (int i = 0; i < SI_TOP; i++) { const uint64_t b = atomic_load(&g_si_top[i].bytes); if (b > bb) { bb = b; best = i; } }
+        if (best < 0) break;
+        VKLOG("stgimp:   %s %016llx: %llu imported bindings, %.1f MB", sn[atomic_load(&g_si_top[best].st)], (unsigned long long)atomic_load(&g_si_top[best].key),
+              (unsigned long long)atomic_load(&g_si_top[best].n), bb / 1048576.0);
+        atomic_store(&g_si_top[best].bytes, 0);
+    }
+    for (int i = 0; i < SI_TOP; i++) { atomic_store(&g_si_top[i].key, 0); atomic_store(&g_si_top[i].bytes, 0); atomic_store(&g_si_top[i].n, 0); }
 }
 static int vbm_bind_0(vkpool_t *p, uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
     extern uint64_t g_nsubs;
@@ -985,10 +1096,29 @@ static void ubo_log(const vkshader_t *s, int st, int reg, uint64_t a, uint64_t n
 // DM_VK_TEXDUMP=<pool hex>+<offset hex> (read when a pass dump starts; the trace prints both): during the dump, the first sampled image there is blitted (level 0, up to 6 layers)
 // into RGBA16F images and dumped with the passes, so a compressed texture (BC6H cube maps...) can be looked at decoded by the GPU
 static long long g_td_off = -1; static unsigned long long g_td_pool; static vkimg_t *g_td_im; static int g_td_done;
-void vk_texdump_note(vkimg_t *im) { if (g_td_off >= 0 && !g_td_done && !g_td_im && im && im->off == g_td_off && im->pool == g_td_pool) g_td_im = im; }
+// DM_VK_TEXDUMP=f<nvn format hex>:<w>x<h> (diagnostic): the first sampled image of that NVN format and size instead (pool addresses change every run)
+static int g_td_nfmt = -1; static uint32_t g_td_w, g_td_h; static const vkimg_t *g_td_seen[8]; static int g_td_nseen;
+static int g_wa_nfmt = -1; static uint32_t g_wa_w, g_wa_h;   // DM_VK_WATCH=f<nvn format hex>:<w>x<h> (vk_watch)
+void vk_texdump_note(vkimg_t *im) {
+    if (g_td_done || g_td_im || !im) return;
+    if (g_td_nfmt >= 0) {   // every distinct image of that format and size, up to 8, one per pass end
+        if (im->nvn_format != g_td_nfmt || im->w != g_td_w || im->h != g_td_h || g_td_nseen >= 8) return;
+        for (int i = 0; i < g_td_nseen; i++) if (g_td_seen[i] == im) return;
+        g_td_im = im;
+        return;
+    }
+    if (g_td_off >= 0 && im->off == g_td_off && im->pool == g_td_pool) g_td_im = im;
+}
 void vk_watch(const vkimg_t *im, const char *what) {
     if (im && im == g_ndsr_im && g_ndsr_wn > 0) { g_ndsr_wn--; VKLOG("NDSR watch: present %llu pass %d (%ux%u): %s", (unsigned long long)g_tex_frame, g_sub_pass - 1, S.pass_w, S.pass_h, what); }
     // xwatch (11-22, XCDE title): any image whose memory covers the watched offset (another description over the same storage reads it too), not only one starting there
+    if (g_wa_nfmt >= 0) {   // DM_VK_WATCH=f<nvn format hex>:<w>x<h>[#n]: images of that format and size, with their guest address
+        if (!im || g_watch_n <= 0 || im->nvn_format != g_wa_nfmt || im->w != g_wa_w || im->h != g_wa_h) return;
+        g_watch_n--;
+        VKLOG("watch: present %llu pass %d (%ux%u%s): %s %ux%ux%u levels %u nvn format %#x guest %#llx (image %p, packaged %d, GPU-written %d)", (unsigned long long)g_tex_frame, g_sub_pass - 1,
+              S.pass_w, S.pass_h, g_in_dispatch ? ", in a dispatch" : "", what, im->w, im->h, im->layers, im->levels, im->nvn_format, (unsigned long long)im->gaddr, (const void *)im, im->packaged, im->gpu_w);
+        return;
+    }
     if (g_watch_off < 0 || !im || g_watch_off < im->off || g_watch_off >= im->off + im->size || g_watch_n <= 0) return;
     g_watch_n--; VKLOG("watch: present %llu pass %d (%ux%u%s): %s %ux%u fmt %d pool %#llx+%#llx (image %p, nvn flags %#x, %d overlapping)", (unsigned long long)g_tex_frame, g_sub_pass - 1, S.pass_w, S.pass_h, g_in_dispatch ? ", in a dispatch" : "", what, im->w, im->h, im->fmt,
                        (unsigned long long)im->pool, (unsigned long long)im->off, (const void *)im, im->flags, im->novl);
@@ -1144,6 +1274,12 @@ static void x_read(void) { ctl_poll(); cut_ab(); int r136_np = g_sub_pass; g_sub
     { const char *e = getenv("DM_VK_OPLOG"); snprintf(g_oplog_sz, sizeof g_oplog_sz, "%s", e && strcmp(e, "0") ? e : ""); g_oplog_n = g_oplog_sz[0] ? 8 : 0; g_oplog_seg = 0; }   // r81 (live)
     { const char *w = getenv("DM_VK_WATCH"); static char last[40]; if (!w || !*w || !strcmp(w, "0")) g_watch_off = -1;
       else if (strcmp(w, last)) { g_watch_off = strtoll(w, NULL, 16); const char *h = strchr(w, '#'); g_watch_n = h ? atoi(h + 1) : 20; }
+      if (!w || !*w || !strcmp(w, "0")) g_wa_nfmt = -1;
+      else if (w[0] == 'f') {   // f<nvn format hex>:<w>x<h>[#n]
+          char *q; const long f = strtol(w + 1, &q, 16); unsigned ww = 0, hh = 0;
+          g_wa_nfmt = -1; g_watch_off = -1;
+          if (*q == ':' && sscanf(q + 1, "%ux%u", &ww, &hh) == 2) { g_wa_nfmt = (int)f; g_wa_w = ww; g_wa_h = hh; }
+      }
       snprintf(last, sizeof last, "%s", w ? w : ""); }
     { const char *w = getenv("DM_VK_UBO_LOG"); static char last[40]; if (!w || !*w || !strcmp(w, "0")) g_ubolog_key = 0;
       else if (strcmp(w, last)) { g_ubolog_key = strtoull(w, NULL, 16); const char *h = strchr(w, '#'); g_ubolog_n = h ? atoi(h + 1) : 40; }
@@ -3048,6 +3184,20 @@ static void texraw(const vkimg_t *im, uint32_t lv, uint32_t ly) {   // r44 DM_VK
 }
 static void texdump_flush(void) {   // DM_VK_TEXDUMP: outside a render pass (pass_dump runs after its end)
     vkimg_t *im = g_td_im; if (!im || g_pd_state != 1) return; g_td_im = NULL; g_td_done = 1;
+    if (g_td_nfmt >= 0 && g_td_nseen < 8) { g_td_seen[g_td_nseen++] = im; g_td_done = 0; }   // the format selector goes on to the next distinct image
+    {   // diagnostic: whether the guest memory under the image holds data (CPU-written texels the image never took would show here, not in the GPU dump)
+        int nvnh_range_readable(const void *mem, uint64_t size);
+        const uint8_t *g = (const uint8_t *)(uintptr_t)im->gaddr;
+        const uint64_t n = im->size > 0 ? (uint64_t)im->size : 0;
+        if (g && n && nvnh_range_readable(g, n)) {
+            uint64_t nz = 0;
+            for (uint64_t i = 0; i < n; i++) nz += g[i] != 0;
+            VKLOG("texdump: guest memory %#llx +%#llx: %llu of %llu bytes non-zero (packaged %d, GPU-written %d)", (unsigned long long)im->gaddr, (unsigned long long)n,
+                  (unsigned long long)nz, (unsigned long long)n, im->packaged, im->gpu_w);
+        } else {
+            VKLOG("texdump: guest memory %#llx +%#llx not readable", (unsigned long long)im->gaddr, (unsigned long long)n);
+        }
+    }
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, im->fmt, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) { VKLOG("texdump: format %d cannot be blitted", im->fmt); return; }
     VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
@@ -3260,7 +3410,12 @@ void vk_pass_dump_poll(uint64_t done_fence) {   // gfx_vk_present.c, every prese
     if (g_pd_state == 0 && e && atoi(e)) { const char *sk = getenv("DM_VK_PASSDUMP_SKIP"); g_pd_skip = sk && !strchr(sk, 'x') ? atoi(sk) : 0;
         snprintf(g_pd_from, sizeof g_pd_from, "%s", sk && strchr(sk, 'x') ? sk : "");
         const char *sz = getenv("DM_VK_PASSDUMP_SIZE"); snprintf(g_pd_size, sizeof g_pd_size, "%s", sz && strcmp(sz, "0") ? sz : "");
-        { const char *td = getenv("DM_VK_TEXDUMP"); const char *pl = td ? strchr(td, '+') : NULL; g_td_pool = pl ? strtoull(td, NULL, 16) : 0; g_td_off = pl ? strtoll(pl + 1, NULL, 16) : -1; g_td_im = NULL; g_td_done = 0; }
+        { const char *td = getenv("DM_VK_TEXDUMP"); const char *pl = td ? strchr(td, '+') : NULL; g_td_pool = pl ? strtoull(td, NULL, 16) : 0; g_td_off = pl ? strtoll(pl + 1, NULL, 16) : -1; g_td_im = NULL; g_td_done = 0;
+          g_td_nfmt = -1; g_td_nseen = 0;
+          if (td && td[0] == 'f') {   // f<nvn format hex>:<w>x<h>
+              char *q; const long f = strtol(td + 1, &q, 16); unsigned w = 0, h = 0;
+              if (*q == ':' && sscanf(q + 1, "%ux%u", &w, &h) == 2) { g_td_nfmt = (int)f; g_td_w = w; g_td_h = h; g_td_off = -1; }
+          } }
         const char *fr = getenv("DM_VK_PASSDUMP_FRAMES"); g_pd_frames = fr && atoi(fr) > 1 ? atoi(fr) : 1;
         { const char *ev = getenv("DM_VK_PASSDUMP_EVERY"), *pf = getenv("DM_VK_PASSDUMP_PERFRAME"); g_pd_every = ev ? atoi(ev) : 0; g_pd_perframe = pf ? atoi(pf) : 0; g_pd_tick = g_pd_inframe = 0;
           g_pd_stream = !strncmp(g_pd_size, "ndsr", 4); g_pd_serial = 0; }
@@ -3337,7 +3492,7 @@ static int crumbs_on(void) {
         if (g_crumbs) { VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
             VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &g_crumb_buf)); VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, g_crumb_buf, &rq);
             VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
-            VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, g_crumb_buf, m, 0)); void *p; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); g_crumb = p; g_crumb[0] = 0; } }
+            VkDeviceMemory m; VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &m)); VKCHK(vkBindBufferMemory(V.dev, g_crumb_buf, m, 0)); void *p; VKCHK(vkMapMemory(V.dev, m, 0, VK_WHOLE_SIZE, 0, &p)); g_crumb = p; g_crumb[0] = 0; g_crumb[1] = 0; } }
     return g_crumbs;
 }
 static crumb_t *crumb_cur(void) { crumb_t *c = &g_cring[(g_cn ? g_cn - 1 : 0) % 512]; uint32_t sub = (uint32_t)mtl_last_fence() + 1;
@@ -3419,10 +3574,99 @@ static void crumb_ops_line(const crumb_t *c) {
 }
 static void crumb_mark(int dispatch) { if (!crumbs_on()) return; VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
     vkCmdFillBuffer(cb, g_crumb_buf, 0, 4, ((uint32_t)(mtl_last_fence() + 1) & 0xffff) << 16 | (dispatch ? 0x8000u : 0) | ((uint32_t)(g_sub_pass - 1) & 0x7fff)); }
+// DM_VK_CRUMBS: each dispatch gets a running number, written to word 1 after it finishes, and the host keeps its key and size, so a device lost names the
+// last dispatch the GPU finished and the dispatches recorded after it (the pass crumb above says only "a dispatch after pass N")
+// its storage buffers as bound (crumb_ssbo, gfx_vk_eden.inc): the game's address and size, the pool chunk it was found in, the Vulkan range given to the shader
+typedef struct { uint64_t a, req, lo, hi, off, range, serial; VkBuffer pbuf, bound; uint32_t flags; } crumb_ssbo_t;   // flags: 1 written, 2 atomic, 4 no chunk (stand-in buffer), 8 cut at the chunk's end;
+// 16 texel buffer (serial = the chunk serial its cached view was made at), 64 that view was made at another serial, 128 descriptor buffer, 256 copy view, 1024 dummy view;
+// 32 texture / image (lo, hi, off = width, height, format; range = texture id), 512 storage image
+int vk_crumbs_enabled(void) { return crumbs_on() > 0; }
+typedef struct { uint32_t ord, sub, x, y, z; int pass; uint64_t key; int nb, reused; uint32_t bound_at; crumb_ssbo_t b[16]; } crumb_disp_t;   // reused: no binding this dispatch, b = the shader's last (made at dispatch bound_at)
+static crumb_disp_t g_cdisp[4096]; static _Atomic uint32_t g_cdn;
+static pthread_mutex_t g_cdmu = PTHREAD_MUTEX_INITIALIZER;   // the per-shader tables below (parallel recording records dispatches on several threads)
+static _Thread_local crumb_ssbo_t g_cpend[16]; static _Thread_local int g_cnpend;   // the next dispatch's bindings, on the thread that records it (eden_dispatch_prep and the dispatch)
+void crumb_ssbo(uint64_t a, uint64_t req, uint64_t lo, uint64_t hi, uint64_t off, uint64_t range, uint64_t serial, VkBuffer pbuf, VkBuffer bound, uint32_t flags) {
+    if (g_crumbs <= 0 || g_cnpend >= 16) return;
+    g_cpend[g_cnpend++] = (crumb_ssbo_t){a, req, lo, hi, off, range, serial, pbuf, bound, flags};
+}
+int vk_crumbs_chunk_state(VkBuffer buf, uint64_t serial, uint64_t a, uint64_t n, uint64_t *now_lo, uint64_t *now_hi, VkBuffer *now_buf, uint64_t *now_serial);   // gfx_vk_core.c
+static void crumb_chunk_check(const crumb_disp_t *d) {   // at a device lost: is each binding's chunk still there, and where the game address lives now
+    for (int i = 0; i < d->nb; i++) { const crumb_ssbo_t *b = &d->b[i];
+        if (b->flags & (4 | 32)) continue;
+        if ((b->flags & 16) && !b->serial) continue;
+        uint64_t lo, hi, ser; VkBuffer nb;
+        const int live = vk_crumbs_chunk_state(b->pbuf, b->serial, b->a, b->req, &lo, &hi, &nb, &ser);
+        VKLOG("[crumbs]     binding %d: its chunk (serial %llu) is %s; the game address is now in %s%#llx..%#llx serial %llu%s%s", i, (unsigned long long)b->serial,
+              live ? "still in the pool table" : "GONE from the pool table (freed or replaced)", nb ? "" : "no chunk ", (unsigned long long)lo, (unsigned long long)hi,
+              (unsigned long long)ser, nb && (nb != b->pbuf || ser != b->serial) ? " (a DIFFERENT chunk than the one bound)" : "",
+              b->bound != b->pbuf ? " (bound to a redirected buffer, not the chunk)" : ""); }
+}
+static void crumb_ssbo_lines(const crumb_disp_t *d) {
+    for (int i = 0; i < d->nb; i++) { const crumb_ssbo_t *b = &d->b[i];
+        if (b->flags & 32) { VKLOG("[crumbs]     binding %d: %s, texture id %llu, game %#llx +%#llx, %llux%llu nvn format %#llx%s%s", i, b->flags & 512 ? "storage image" : "texture",
+              (unsigned long long)b->range, (unsigned long long)b->a, (unsigned long long)b->req, (unsigned long long)b->lo, (unsigned long long)b->hi, (unsigned long long)b->off,
+              b->flags & 1 ? " written" : "", b->flags & 4 ? " (no texture for the handle)" : ""); continue; }
+        if (b->flags & 16) { VKLOG("[crumbs]     binding %d: %s texel buffer, game %#llx +%#llx, %llu elements, buffer %p offset %#llx; %s%s%s", i, b->flags & 1 ? "storage" : "uniform",
+              (unsigned long long)b->a, (unsigned long long)b->req, (unsigned long long)b->range, (void *)b->pbuf, (unsigned long long)b->off,
+              b->flags & 128 ? "descriptor buffer" : b->flags & 256 ? "copy view" : b->flags & 1024 ? "dummy view" : "cached view",
+              b->flags & 4 ? " (not in a chunk)" : "", b->flags & 64 ? " (the cached view was made at ANOTHER chunk serial: a stale view)" : ""); continue; }
+        VKLOG("[crumbs]     storage buffer %d: game %#llx +%#llx%s%s; chunk %#llx..%#llx; bound offset %#llx range %#llx%s%s", i, (unsigned long long)b->a, (unsigned long long)b->req,
+              b->flags & 1 ? " written" : "", b->flags & 2 ? " atomic" : "", (unsigned long long)b->lo, (unsigned long long)b->hi, (unsigned long long)b->off,
+              (unsigned long long)b->range, b->flags & 4 ? " (no chunk: stand-in buffer)" : "", b->flags & 8 ? " (CUT at the chunk's end)" : ""); }
+}
+static struct { uint64_t key; uint32_t at; int nb; crumb_ssbo_t b[16]; } lastb[512];   // each shader's last bindings: a dispatch that binds nothing reuses them
+static void crumb_dispatch(uint64_t key, uint32_t x, uint32_t y, uint32_t z) {
+    const uint32_t ord = atomic_fetch_add(&g_cdn, 1) + 1;
+    crumb_disp_t *e = &g_cdisp[ord % 4096];
+    *e = (crumb_disp_t){ord, (uint32_t)mtl_last_fence() + 1, x, y, z, g_sub_pass - 1, key, g_cnpend};
+    memcpy(e->b, g_cpend, sizeof(crumb_ssbo_t) * (size_t)g_cnpend);
+    pthread_mutex_lock(&g_cdmu);
+    { unsigned hb = (unsigned)(key ^ key >> 29) & 511, kb = 0;
+      while (kb < 512 && lastb[hb].key && lastb[hb].key != key) { hb = (hb + 1) & 511; kb++; }
+      if (kb < 512) {
+          if (g_cnpend) { lastb[hb].key = key; lastb[hb].at = ord; lastb[hb].nb = g_cnpend; memcpy(lastb[hb].b, g_cpend, sizeof(crumb_ssbo_t) * (size_t)g_cnpend); e->bound_at = ord; }
+          else if (lastb[hb].key == key) { e->nb = lastb[hb].nb; e->reused = 1; e->bound_at = lastb[hb].at; memcpy(e->b, lastb[hb].b, sizeof(crumb_ssbo_t) * (size_t)lastb[hb].nb); } } }
+    g_cnpend = 0;
+    static struct { uint64_t key, groups; } mx[512];   // each shader's largest dispatch so far: a new largest one is logged with its bindings
+    const uint64_t groups = (uint64_t)x * y * z;
+    unsigned h = (unsigned)(key ^ key >> 29) & 511, k = 0;
+    while (k < 512 && mx[h].key && mx[h].key != key) { h = (h + 1) & 511; k++; }
+    if (k < 512 && groups > mx[h].groups) {
+        static unsigned nlog;
+        if (nlog++ < 2000) { VKLOG("[crumbs] dispatch %016llx: new largest %ux%ux%u (was %llu groups), #%u submission %u present %llu", (unsigned long long)key, x, y, z,
+                                  (unsigned long long)mx[h].groups, ord, e->sub, (unsigned long long)g_tex_frame); crumb_ssbo_lines(e); }
+        mx[h].key = key; mx[h].groups = groups;
+    }
+    pthread_mutex_unlock(&g_cdmu);
+    vkCmdFillBuffer(vk_cmd(), g_crumb_buf, 4, 4, ord);   // after crumb_mark's full barrier: written once this dispatch is done
+}
+static void crumb_dispatch_report(void) {
+    const uint32_t done = g_crumb[1];
+    if (!done) { VKLOG("[crumbs] no dispatch has finished on the GPU"); return; }
+    const crumb_disp_t *d = &g_cdisp[done % 4096];
+    if (d->ord == done)
+        VKLOG("[crumbs] the last dispatch the GPU finished: #%u %016llx %ux%ux%u, submission %u, after pass %d", done, (unsigned long long)d->key, d->x, d->y, d->z, d->sub, d->pass);
+    const uint32_t last = atomic_load(&g_cdn);
+    for (uint32_t o = done + 1; o <= last && o <= done + 12; o++) {
+        const crumb_disp_t *n = &g_cdisp[o % 4096];
+        if (n->ord != o) break;
+        VKLOG("[crumbs]   recorded after it, not finished: #%u %016llx %ux%ux%u, submission %u, after pass %d", o, (unsigned long long)n->key, n->x, n->y, n->z, n->sub, n->pass);
+        if (o == done + 1) {   // the first one not finished
+            if (n->reused) VKLOG("[crumbs]     (it bound nothing new: its storage buffers are the ones bound at dispatch #%u, %u dispatches earlier)", n->bound_at, o - n->bound_at);
+            if (!n->nb) {   // look the shader up again: its table entry now (a later binding may have filled it)
+                unsigned hb = (unsigned)(n->key ^ n->key >> 29) & 511, kb = 0;
+                while (kb < 512 && lastb[hb].key && lastb[hb].key != n->key) { hb = (hb + 1) & 511; kb++; }
+                if (kb < 512 && lastb[hb].key == n->key) { VKLOG("[crumbs]     (none recorded with it; the shader's last bindings were made at dispatch #%u)", lastb[hb].at);
+                    crumb_disp_t t = *n; t.nb = lastb[hb].nb; memcpy(t.b, lastb[hb].b, sizeof t.b); crumb_ssbo_lines(&t); crumb_chunk_check(&t); }
+                else VKLOG("[crumbs]     (no storage buffer binding was ever recorded for this shader: probed %u slots)", kb); }
+            crumb_ssbo_lines(n); crumb_chunk_check(n); }
+    }
+}
 void vk_crumbs_report(void) {
     if (g_crumbs <= 0 || !g_crumb) return;
     uint32_t v = g_crumb[0], sub = v >> 16, pass = v & 0x7fff;
     VKLOG("[crumbs] the GPU last finished submission %u (low 16 bits) %s %u", sub, v & 0x8000 ? "a dispatch after pass" : "pass", pass);
+    crumb_dispatch_report();
     int shown = 0;
     for (unsigned i = g_cn > 512 ? g_cn - 512 : 0; i < g_cn && shown < 12; i++) { crumb_t *c = &g_cring[i % 512];
         if ((c->sub & 0xffff) < sub || ((c->sub & 0xffff) == sub && c->pass < (int)pass)) continue;
@@ -4625,6 +4869,15 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
     if (vk_ubd_shadow(u->addr, n, &buf, &off)) { *bi = (VkDescriptorBufferInfo){buf, off, n}; cbuf_watch(st, s, reg, u->addr, n, bi, 1);
         if (umemo) g_rec->ubo_memo[st][reg] = (typeof(g_rec->ubo_memo[0][0])){g_set_epoch, u->addr, u->size, S.ubo_snap[st][reg], g_ubd_gen, vk_pool_gen(), *bi};
         return; }   // deferred updates in it: their shadow
+    if (st == 0 && p->zero_copy && !p->bridge && vsmir_on()) {   // vsmir: a vertex-stage uniform buffer from the device-local mirror (not memoized: the mirror can be refused later in the submission)
+        const VkDeviceSize ual = V.props.limits.minUniformBufferOffsetAlignment ? V.props.limits.minUniformBufferOffsetAlignment : 256, lead = off % ual;
+        VkBuffer mb; VkDeviceSize mo;
+        if (vsmir_bind(2, ua - lead, n + lead, &mb, &mo) && mo % ual == 0) {
+            *bi = (VkDescriptorBufferInfo){mb, mo, n + lead};
+            cbuf_watch(st, s, reg, u->addr, n, bi, 0);
+            return;
+        }
+    }
     VkDeviceSize al = V.props.limits.minUniformBufferOffsetAlignment; if (off % al) VKRED_ONCE(40, "uniform buffer at an offset not aligned to %llu", (unsigned long long)al);
     *bi = (VkDescriptorBufferInfo){buf, off - off % al, n + off % al};
     cbuf_watch(st, s, reg, u->addr, n, bi, 0);
@@ -4966,8 +5219,57 @@ static void fgc_draw(void);   // fgcamera (gfx_vk_fg_camera.inc)
 static void oda_draw(int prim, const p_draw_idx *d);   // ootdlss actor motion (gfx_vk_ootdl_actor.inc): Longshot skin_check, hidden_depth_draw, temporal_note_skinned_draw
 static int oda_left_out(void);   // ootdlss: this draw is a hidden mesh's depth draw, left out (Longshot hidden_depth_draw)
 #endif
+// vbimp (DM_VK_VBIMP=1, read once, log only, default off): which draws still fetch vertices or indices from imported pool chunks (vbmir leaves a range
+// the open submission's GPU work wrote earlier in the pool; N1X fixed-function fetch from imported memory is ~100x slower), counted by pass (size and
+// colour format, as r138 groups them). Every 600 presents the 8 pass groups with the most indices are logged
+typedef struct { uint32_t w, h, fmt; uint64_t draws, idx, vdraws, vidx, idraws, iidx, indirect; } vbimp_e;
+static vbimp_e g_vbimp[64]; static pthread_mutex_t g_vbimp_mu = PTHREAD_MUTEX_INITIALIZER; static uint64_t g_vbimp_p0;
+static _Thread_local int tl_vbimp;   // the draw being made: bit 0 a vertex stream, bit 1 its index buffer, read from an imported chunk
+static int dt_sampling(void);   // drawtime: this draw is in the sample frame (below); its vertex and index sources are noted too
+static int vbimp_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_VK_VBIMP"); v = e && atoi(e) != 0; if (v) VKLOG("vbimp: counting draws that fetch vertices or indices from imported pool chunks, by pass (DM_VK_VBIMP, log only)"); }
+    return v;
+}
+static int vbimp_imported(uint64_t a, VkBuffer b) {
+    vkpool_t *p = vk_pool_of(a, 1);
+    return p && p->zero_copy && !p->bridge && b == p->buf;
+}
+static void vbimp_report(void) {
+    extern uint64_t g_tex_frame;
+    const double f = (double)(g_tex_frame - g_vbimp_p0 + 1);
+    int ix[64], n = 0;
+    for (int i = 0; i < 64; i++) if (g_vbimp[i].draws) { int j = n++; while (j > 0 && g_vbimp[ix[j - 1]].idx < g_vbimp[i].idx) { ix[j] = ix[j - 1]; j--; } ix[j] = i; }
+    VKLOG("vbimp: per present over %.0f presents, %d pass groups (top 8 by indices):", f, n);
+    for (int k = 0; k < n && k < 8; k++) {
+        const vbimp_e *e = &g_vbimp[ix[k]];
+        VKLOG("vbimp:   %ux%u fmt %u: %.1f draws, %.2f M indices; vertices from imported chunks %.1f draws, %.2f M indices; indices from imported chunks %.1f draws, %.2f M indices; indirect %.1f draws",
+              e->w, e->h, e->fmt, e->draws / f, e->idx / f / 1e6, e->vdraws / f, e->vidx / f / 1e6, e->idraws / f, e->iidx / f / 1e6, e->indirect / f);
+    }
+    memset(g_vbimp, 0, sizeof g_vbimp);
+    g_vbimp_p0 = g_tex_frame + 1;
+}
+static void vbimp_draw(uint64_t count, uint64_t inst, int indirect) {
+    extern uint64_t g_tex_frame;
+    const uint64_t idx = count * (inst ? inst : 1);
+    const uint32_t w = S.pass_w, h = S.pass_h, fmt = (uint32_t)S.cfmt[0];
+    pthread_mutex_lock(&g_vbimp_mu);
+    if (!g_vbimp_p0) g_vbimp_p0 = g_tex_frame + 1;
+    unsigned s = (w * 31u + h * 17u + fmt) & 63u;
+    for (int i = 0; i < 64 && g_vbimp[s].draws && !(g_vbimp[s].w == w && g_vbimp[s].h == h && g_vbimp[s].fmt == fmt); i++) s = (s + 1) & 63u;
+    vbimp_e *e = &g_vbimp[s];
+    if (!e->draws) { e->w = w; e->h = h; e->fmt = fmt; }
+    if (e->w == w && e->h == h && e->fmt == fmt) {
+        e->draws++; e->idx += idx; e->indirect += indirect != 0;
+        if (tl_vbimp & 1) { e->vdraws++; e->vidx += idx; }
+        if (tl_vbimp & 2) { e->idraws++; e->iidx += idx; }
+    }
+    if (g_tex_frame >= g_vbimp_p0 + 600) vbimp_report();
+    pthread_mutex_unlock(&g_vbimp_mu);
+}
 static int prepare_draw(int prim, int indexed, const p_draw *arrays, const p_draw_idx *elements) {
     tl_eden_draw_pipe = NULL;
+    tl_vbimp = 0;   // vbimp (log only)
     const uint64_t t = wkcost_on() ? tick() : 0;
     const int r = prepare_draw_body(prim, indexed, arrays, elements);
     if (t) tl_wc[1] += tick() - t;
@@ -5235,6 +5537,7 @@ static int prepare_draw_body(int prim, int indexed, const p_draw *arrays, const 
         else if (!((S.vbuf[b].size && vk_buf_at(S.vbuf[b].address, S.vbuf[b].size, &buf, &off)) || vk_buf_at(S.vbuf[b].address, 1, &buf, &off))) {   /* r78: as far as it reads */ buf = vk_zero_buffer(); off = 0; VKRED_ONCE(51, "vertex buffer outside the memory pools"); }
         else { if (g_vb_on) vb_note(0, S.vbuf[b].address, S.vbuf[b].size);   // vbytes (NXN1X_VBYTES, log only)
             if (S.vbuf[b].size) vbm_bind(S.vbuf[b].address, S.vbuf[b].size, &buf, &off); }   // vbmir
+        if ((vbimp_on() || dt_sampling()) && b < 16 && S.vbuf[b].address && vbimp_imported(S.vbuf[b].address, buf)) tl_vbimp |= 1;   // vbimp (log only)
         if (g_var_now == 5) { buf = vk_zero_buffer(); off = 0; }
         if (!(dbg_draw() & 2) && b < 17) { int fresh = bc_fresh(); if (fresh || g_bc.vb[b] != buf || g_bc.vo[b] != off) { vkCmdBindVertexBuffers(cb, b, 1, &buf, &off); g_bc.vb[b] = buf; g_bc.vo[b] = off; g_r131.vb++; } }
     }
@@ -5440,6 +5743,131 @@ static void drawprof_poll(void) {   // at a later draw: once, 3 presents after t
     }
     VKLOG("drawprof: %d draws: earlier work %.2f ms, the draws themselves %.2f ms in all", DP_N, wait_sum, own_sum);
 }
+// drawtime (NXN1X_DRAWTIME=1, log only): every 120th present, every indexed draw of that frame gets three timestamps: TOP_OF_PIPE (it reached the GPU front), BOTTOM_OF_PIPE
+// before it (earlier work done) and after it (the draw done), and whether its vertices or indices came from an imported chunk, as drawprof does for one shader at startup. Read 4 presents later; the draws' own time summed by vertex and fragment shader pair, the top 8 logged
+// with the frame's sum. Which draws grow when the same passes get slower?
+enum { DT_N = 4096, DT_EVERY = 120, DT_TOP = 8 };
+static VkQueryPool g_dt_pool, g_dt_stat; static _Atomic int g_dt_n; static _Atomic uint64_t g_dt_frame; static int g_dt_on = -1, g_dt_state;
+static struct { uint64_t vs, fs; uint32_t verts; uint16_t w, h; uint8_t gated, stat, vbimp; } g_dt_meta[DT_N];   // gated: under a GPU render condition (rcg); stat: its pipeline statistics query ran
+static int dt_sampling(void) {
+    extern uint64_t g_tex_frame;
+    return g_dt_on > 0 && g_dt_pool && g_tex_frame == atomic_load(&g_dt_frame);
+}
+static int drawtime_begin(VkCommandBuffer cb, uint32_t count, uint32_t inst) {
+    extern uint64_t g_tex_frame;
+    if (g_dt_on < 0) { const char *e = getenv("NXN1X_DRAWTIME"); g_dt_on = e && *e && *e != '0'; }
+    if (!g_dt_on || !g_dt_pool || g_tex_frame != atomic_load(&g_dt_frame)) return -1;
+    const int k = atomic_fetch_add(&g_dt_n, 1);
+    if (k >= DT_N) return -1;
+    g_dt_meta[k].vs = S.sh[0] ? S.sh[0]->key : 0; g_dt_meta[k].fs = S.sh[1] ? S.sh[1]->key : 0;
+    g_dt_meta[k].verts = count * (inst ? inst : 1); g_dt_meta[k].w = (uint16_t)S.pass_w; g_dt_meta[k].h = (uint16_t)S.pass_h;
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_dt_pool, (uint32_t)k * 3);   // the draw reached the front of the GPU
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_dt_pool, (uint32_t)k * 3 + 1);   // earlier work done
+    g_dt_meta[k].vbimp = (uint8_t)tl_vbimp;   // bit 0 a vertex stream, bit 1 the index buffer from an imported chunk
+    g_dt_meta[k].gated = (uint8_t)(g_rec->X.rcg_on != 0);
+    g_dt_meta[k].stat = g_dt_stat && (g_dp_n == 0 || g_dp_done);   // (not while drawprof has its own statistics query open)
+    if (g_dt_meta[k].stat) vkCmdBeginQuery(cb, g_dt_stat, (uint32_t)k, 0);
+    return k;
+}
+static void drawtime_end(VkCommandBuffer cb, int k) {
+    if (k < 0) return;
+    if (g_dt_meta[k].stat) vkCmdEndQuery(cb, g_dt_stat, (uint32_t)k);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_dt_pool, (uint32_t)k * 3 + 2);
+}
+// drawtime binding sources: in the sample frame, each vertex shader's uniform / storage / texel bindings by what they read: the imported game memory, a chunk's
+// device-local copy (hybrid conversion), or another device-local buffer (vertex mirror, scratch, shadow). Logged with the shader pairs that took the most time
+enum { DT_VS = 64 };
+static struct { _Atomic uint64_t key; _Atomic uint32_t n[3][3]; _Atomic uint64_t b[3][3]; } g_dt_vs[DT_VS];
+static void dt_bind_note(int st, int kind, uint64_t a, uint64_t n, int imported) {
+    extern uint64_t g_tex_frame;
+    if (st != 0 || !g_dt_on || !g_dt_pool || !a || kind < 0 || kind > 2 || !S.sh[0] || g_tex_frame != atomic_load(&g_dt_frame)) return;
+    const vkpool_t *p = imported ? NULL : vk_pool_of(a, n ? n : 1);
+    const int src = imported ? 0 : p && p->dl ? 1 : 2;
+    const uint64_t key = S.sh[0]->key;
+    for (int i = 0, h = (int)(key % DT_VS); i < DT_VS; i++, h = (h + 1) % DT_VS) {
+        uint64_t k = atomic_load(&g_dt_vs[h].key);
+        if (!k && atomic_compare_exchange_strong(&g_dt_vs[h].key, &k, key)) k = key;
+        if (k != key) continue;
+        atomic_fetch_add(&g_dt_vs[h].n[kind][src], 1); atomic_fetch_add(&g_dt_vs[h].b[kind][src], n); return;
+    }
+}
+int vk_stgimp_want(int st) {   // cheap gate before the per-binding stgimp/drawtime hooks
+    extern uint64_t g_tex_frame;
+    if (stgimp_on()) return 1;
+    return st == 0 && g_dt_on > 0 && g_dt_pool && g_tex_frame == atomic_load(&g_dt_frame);
+}
+static void dt_bind_log(uint64_t key) {
+    for (int i = 0, h = (int)(key % DT_VS); i < DT_VS; i++, h = (h + 1) % DT_VS) {
+        if (atomic_load(&g_dt_vs[h].key) != key) continue;
+        static const char *const kn[3] = {"uniform", "storage", "texel"};
+        char line[600]; int o = 0;
+        for (int k = 0; k < 3; k++) {
+            const uint32_t a = atomic_load(&g_dt_vs[h].n[k][0]), c = atomic_load(&g_dt_vs[h].n[k][1]), d = atomic_load(&g_dt_vs[h].n[k][2]);
+            if (a || c || d) o += snprintf(line + o, sizeof line - (size_t)o, " %s: imported %u (%.2f MB), chunk copy %u (%.2f MB), other device-local %u (%.2f MB);", kn[k],
+                                           a, atomic_load(&g_dt_vs[h].b[k][0]) / 1048576.0, c, atomic_load(&g_dt_vs[h].b[k][1]) / 1048576.0, d, atomic_load(&g_dt_vs[h].b[k][2]) / 1048576.0);
+        }
+        VKLOG("drawtime:     its vertex shader read%s", o ? line : " no buffers");
+        return;
+    }
+}
+void vk_drawtime_poll(void) {   // at a submission's start (replay thread)
+    extern uint64_t g_tex_frame;
+    if (g_dt_on < 0) { const char *e = getenv("NXN1X_DRAWTIME"); g_dt_on = e && *e && *e != '0'; }
+    if (!g_dt_on) return;
+    static PFN_vkResetQueryPool reset;
+    if (!g_dt_pool) {
+        reset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(V.dev, "vkResetQueryPool");
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, DT_N * 3};
+        if (!reset || vkCreateQueryPool(V.dev, &qi, NULL, &g_dt_pool) != VK_SUCCESS) { g_dt_on = 0; g_dt_pool = VK_NULL_HANDLE; VKLOG("drawtime: off (no host query reset or query pool)"); return; }
+        reset(V.dev, g_dt_pool, 0, DT_N * 3);
+        VkQueryPoolCreateInfo si = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_PIPELINE_STATISTICS, DT_N, DP_STAT_FLAGS};   // IA vertices and primitives, VS runs, clipping in / out, FS runs
+        if (vkCreateQueryPool(V.dev, &si, NULL, &g_dt_stat) != VK_SUCCESS) g_dt_stat = VK_NULL_HANDLE; else reset(V.dev, g_dt_stat, 0, DT_N);
+        if (!g_dt_stat) VKLOG("drawtime: pipeline statistics unavailable");
+        VKLOG("drawtime: every %d presents, the own GPU time of every indexed draw of one frame, by shader pair (NXN1X_DRAWTIME)", DT_EVERY);
+    }
+    if (!g_dt_state) {   // arm the next sample frame
+        if (g_tex_frame % DT_EVERY) return;
+        atomic_store(&g_dt_n, 0); atomic_store(&g_dt_frame, g_tex_frame + 1); g_dt_state = 1; return;
+    }
+    if (g_tex_frame < atomic_load(&g_dt_frame) + 4) return;
+    atomic_store(&g_dt_frame, 0);   // no more draws join this sample
+    const int n = atomic_load(&g_dt_n) < DT_N ? atomic_load(&g_dt_n) : DT_N;
+    static uint64_t r[DT_N * 3][2];
+    struct { uint64_t vs, fs; double ms, wait; int n; uint64_t verts; uint16_t w, h; int gated, nst, vimp, iimp; uint64_t st[DP_STATS]; } agg[256];
+    static uint64_t sr[DT_N][DP_STATS + 1];   // pipeline statistics, then availability
+    if (g_dt_stat && n && vkGetQueryPoolResults(V.dev, g_dt_stat, 0, (uint32_t)n, sizeof sr[0] * (size_t)n, sr, sizeof sr[0], VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) < 0)
+        memset(sr, 0, sizeof sr[0] * (size_t)n);
+    int na = 0, missing = 0, over = 0; double all = 0, wall = 0;
+    if (n && vkGetQueryPoolResults(V.dev, g_dt_pool, 0, (uint32_t)n * 3, sizeof r[0] * (size_t)n * 3, r, sizeof r[0], VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) < 0)
+        memset(r, 0, sizeof r[0] * (size_t)n * 3);   // (every draw counted as not read)
+    for (int k = 0; k < n; k++) {
+        if (!r[k * 3][1] || !r[k * 3 + 1][1] || !r[k * 3 + 2][1]) { missing++; continue; }
+        const double ms = (double)(r[k * 3 + 2][0] - r[k * 3 + 1][0]) * V.props.limits.timestampPeriod / 1e6; all += ms;
+        const double wait = r[k * 3 + 1][0] > r[k * 3][0] ? (double)(r[k * 3 + 1][0] - r[k * 3][0]) * V.props.limits.timestampPeriod / 1e6 : 0; wall += wait;   // earlier work still running when the draw reached the front
+        int i = 0; while (i < na && (agg[i].vs != g_dt_meta[k].vs || agg[i].fs != g_dt_meta[k].fs)) i++;
+        if (i == na) { if (na == 256) { over++; continue; } agg[na].vs = g_dt_meta[k].vs; agg[na].fs = g_dt_meta[k].fs; agg[na].ms = 0; agg[na].wait = 0; agg[na].vimp = 0; agg[na].iimp = 0; agg[na].n = 0; agg[na].verts = 0; agg[na].gated = 0; agg[na].nst = 0; memset(agg[na].st, 0, sizeof agg[na].st); agg[na].w = g_dt_meta[k].w; agg[na].h = g_dt_meta[k].h; na++; }
+        agg[i].ms += ms; agg[i].wait += wait; agg[i].vimp += g_dt_meta[k].vbimp & 1; agg[i].iimp += (g_dt_meta[k].vbimp >> 1) & 1; agg[i].n++; agg[i].verts += g_dt_meta[k].verts;
+        agg[i].gated += g_dt_meta[k].gated;
+        if (g_dt_stat && g_dt_meta[k].stat && sr[k][DP_STATS]) { agg[i].nst++; for (int s = 0; s < DP_STATS; s++) agg[i].st[s] += sr[k][s]; }
+    }
+    VKLOG("drawtime: frame %llu: %d indexed draws, own GPU time %.2f ms in all, waiting for earlier work at their start %.2f ms (%d not read, %d past the pair table)", (unsigned long long)(g_tex_frame - 4), n, all, wall, missing, over);
+    for (int t = 0; t < DT_TOP && na; t++) {
+        int b = 0; for (int i = 1; i < na; i++) if (agg[i].ms > agg[b].ms) b = i;
+        if (agg[b].ms <= 0) break;
+        VKLOG("drawtime:   vs %016llx fs %016llx: %.2f ms in %d draws (%llu vertices), pass %ux%u", (unsigned long long)agg[b].vs, (unsigned long long)agg[b].fs, agg[b].ms, agg[b].n,
+              (unsigned long long)agg[b].verts, agg[b].w, agg[b].h);
+        VKLOG("drawtime:     waiting for earlier work at their start %.2f ms; vertices from an imported chunk in %d draws, indices in %d", agg[b].wait, agg[b].vimp, agg[b].iimp);
+        VKLOG("drawtime:     %d of its draws under a GPU render condition; statistics of %d draws: input vertices %llu primitives %llu, vertex shader runs %llu, clipping in %llu out %llu, fragment shader runs %llu",
+              agg[b].gated, agg[b].nst, (unsigned long long)agg[b].st[0], (unsigned long long)agg[b].st[1], (unsigned long long)agg[b].st[2], (unsigned long long)agg[b].st[3],
+              (unsigned long long)agg[b].st[4], (unsigned long long)agg[b].st[5]);
+        if (t < 5) dt_bind_log(agg[b].vs);
+        agg[b].ms = -1;
+    }
+    reset(V.dev, g_dt_pool, 0, DT_N * 3);
+    g_dt_state = 0;
+    if (g_dt_stat) reset(V.dev, g_dt_stat, 0, DT_N);
+    memset((void *)g_dt_vs, 0, sizeof g_dt_vs);
+}
 static void draw(const p_draw *d);
 static void r136_draw(const char *kind, int prim, uint32_t count, uint32_t inst, uint64_t ind, int ok) {   // r136: the -2 listing's line per draw
     VKLOG("    %s%s prim %d count %u instances %u%s%#llx; shaders %016llx %016llx %016llx %016llx %016llx; targets %d (formats %d %d) depth format %d; viewport %.0f %.0f %.0f %.0f", kind, ok ? "" : " (not drawn)", prim, count, inst,
@@ -5465,7 +5893,7 @@ static void trace_draw(const char *kind, int prim, uint32_t count, uint32_t inst
               im ? im->fmt : 0, t->d.format, t->d.flags, (unsigned long long)t->L.size, (const void *)t->pool, (unsigned long long)t->off); }
     VKLOG("  scissor set %d: %d %d %d %d; depth range %.3f %.3f; viewport count first %.1f %.1f %.1f %.1f", S.sc_set, S.sc.x, S.sc.y, S.sc.w, S.sc.h, S.dnear, S.dfar, S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3]);
     vkshader_t *vsh = S.sh[0]; uint32_t in_mask = vsh ? vsh->local[0] : 0;
-    for (int l = 0; l < 16; l++) if (in_mask >> l & 1) { uint32_t a = S.vattr[l]; VKLOG("  location %d: attrib state %#x (stream %u) stride %d divisor %d buffer %#llx +%llu", l, a, (a >> 16) & 0x1f,
+    for (int l = 0; l < 32; l++) if (in_mask >> l & 1) { uint32_t a = S.vattr[l]; VKLOG("  location %d: attrib state %#x (stream %u) stride %d divisor %d buffer %#llx +%llu", l, a, (a >> 16) & 0x1f,
         S.vstream[(a >> 16) & 0xf].stride, S.vstream[(a >> 16) & 0xf].divisor, (unsigned long long)S.vbuf[(a >> 16) & 0xf].address, (unsigned long long)S.vbuf[(a >> 16) & 0xf].size); }
 }
 // Indirect-count multi-draws (hle_nvn.c: a call of up to MDI_INLINE draws is recorded as max indirect draws carrying the count's address and their index). Each used to be drawn,
@@ -5621,6 +6049,7 @@ static void draw_body(const p_draw *d) {
     g_vpull_direct = !d->ind && !d->mdi_cnt && prim != 7;   // vtxpull
     g_vsres_count = (uint32_t)d->count; g_vsres_base = d->first; g_vsres_ibuf = 0; g_vsres_itype = -1;
     if (!prepare_draw(prim == 7 ? 4 : prim, prim == 7, d, NULL)) return;
+    if (vbimp_on()) vbimp_draw(d->ind ? 0 : (uint32_t)d->count, d->instances ? (uint32_t)d->instances : 1, d->ind != 0);   // vbimp (log only)
     DR(2);   // s18
     VkCommandBuffer cb = vk_cmd(); vk_oq_draw(cb); if (g_occ2) vk_occ2_begin(cb, g_oser - 1); if (g_rec->X.rcg_on) rcg_begin(cb, 0);   // (occ-s1: the draw's own query, ended by draw / draw_idx; occ-s3: a GPU condition's block; occ-s3fast: kept open across draws with the same predicate)
     int g_ok = draw_allowed(); if (g_x_listpasses) r136_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->ind, g_ok); if (g_ok == 2 || (g_tracing && (g_x_tracepass >= 0 || g_pkm7_tr))) trace_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, -1);
@@ -5740,6 +6169,7 @@ static void draw_idx_body(const p_draw_idx *d) {
             }
         }
     }
+    if (vbimp_on() || dt_sampling()) { if (prim != 7 && vbimp_imported(d->ibuf, ib)) tl_vbimp |= 2; if (vbimp_on()) vbimp_draw(d->ind ? 0 : (uint32_t)d->count, d->instances ? (uint32_t)d->instances : 1, d->ind != 0); }   // vbimp (log only)
     if (g_ubolog_key && S.sh[0] && S.sh[0]->key == g_ubolog_key && g_ubolog_n > 0) {   // DM_VK_UBO_LOG: the index data the draw reads (CPU view at replay)
         const uint8_t *ix = (const uint8_t *)(uintptr_t)d->ibuf; uint64_t h = 1469598103934665603ull; uint32_t mn = ~0u, mx = 0;
         for (uint32_t i = 0; i < (uint32_t)d->count; i++) { uint32_t v = isz == 1 ? ix[i] : isz == 2 ? ((const uint16_t *)ix)[i] : ((const uint32_t *)ix)[i]; h = (h ^ v) * 1099511628211ull; if (v < mn) mn = v; if (v > mx) mx = v; }
@@ -5787,10 +6217,12 @@ static void draw_idx_body(const p_draw_idx *d) {
     if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
     bc_index(cb, ib, io, it);
     const int dp = !(dbg_draw() & 1) && g_ok ? drawprof_begin(cb, (uint32_t)d->count, inst) : -1;   // drawprof (NXN1X_DRAWPROF, log only)
+    const int dtk = !(dbg_draw() & 1) && g_ok ? drawtime_begin(cb, (uint32_t)d->count, inst) : -1;   // drawtime (NXN1X_DRAWTIME, log only)
     if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); uint32_t bi = r132_binst((uint32_t)d->base_instance, inst); if ((g_x_vb || g_x_ib) && g_r131_dupok && !xf) r135_force(cb, 1); { const uint64_t wt = tl_wc_tick(); if (!r151_draw(cb, d->count, inst, d->base_vertex, bi, xf) && !r142_merge(cb, d->count, inst, d->base_vertex, bi, xf)) vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, bi); tl_wc_call(wt); }
         oot_flash_lighting_draw();
         drawprof_end(cb, dp);
         for (int r = r131_draw(1, (uint32_t)d->count, inst, xf); r > 0; r--) vkCmdDrawIndexed(cb, (uint32_t)d->count, inst, 0, d->base_vertex, bi);   // r131 DM_VK_X_DUP (live, diagnostic)
+        drawtime_end(cb, dtk);
         if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst); }
 }
 static nvn_hmap g_cpipes = {.klen = 24};   // {shader, its integer-texel bindings}
@@ -7101,7 +7533,7 @@ static void dispatch_(const p_dispatch *d) {
     if (meter_publish) vk_hy3_close_for(cb);   // merge the tail while this dispatch still owns its staged range
     g_st_ser.dp_post_ns += tick() - dpt5;
     if (rd) rd_mark(25);   // end timestamp, barrier after, staging after
-    if (crumbs_on()) { crumb_t *c = crumb_cur(); if (c->n < 8) { c->k[c->n][0] = 0; c->k[c->n][1] = 0; c->k[c->n][2] = cs->key; c->n++; } crumb_mark(1); }
+    if (crumbs_on()) { crumb_t *c = crumb_cur(); if (c->n < 8) { c->k[c->n][0] = 0; c->k[c->n][1] = 0; c->k[c->n][2] = cs->key; c->n++; } crumb_mark(1); crumb_dispatch(cs->key, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z); }
     if (g_x_tracepass == -2) VKLOG("--- dispatch %016llx %dx%dx%d%s after pass %d (Eden hash %016llx)", (unsigned long long)cs->key, d->x, d->y, d->z, d->ind ? " (indirect)" : "", g_sub_pass - 1,
                                    (unsigned long long)(cs->eden ? nvn_eden_shader_hash(cs->eden) : 0));   // svcprobe (log only): Eden hash = the SPIR-V dump's name   // (DM_VK_TRACE_PASS=-2 lists the dispatches too)
 }
@@ -7939,7 +8371,7 @@ static inline __attribute__((always_inline)) int state_op_on(rec_state_t *st, ui
         case 5: memcpy(&st->ds, s->bytes, sizeof st->ds); break;
         }
         break; }
-    case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; memset(st->vattr, 0, sizeof st->vattr); for (int i = 0; i < v->n && i < 16; i++) st->vattr[v->first + i] = v->st[i]; break; }
+    case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; memset(st->vattr, 0, sizeof st->vattr); for (int i = 0; i < v->n && v->first + i < 32; i++) st->vattr[v->first + i] = v->st[i]; break; }
     case OP_BIND_VSTREAM: { const p_bind_vstream *v = (const p_bind_vstream *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) st->vstream[v->first + i] = v->st[i]; break; }
     case OP_BIND_VBUF: case OP_BIND_VBUF1: {
         p_bind_vbuf tv;

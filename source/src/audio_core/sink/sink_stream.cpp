@@ -26,7 +26,7 @@
 namespace AudioCore::Sink {
 
 SinkStream::~SinkStream() {
-    SnapGo::CloseAudioStream(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)));
+    Nxn1xGo::CloseAudioStream(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)));
 }
 
 void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
@@ -219,7 +219,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
     if (system.IsPaused() || system.IsShuttingDown() ||
         (type == StreamType::Sysmix && !IsReady())) {
-        SnapGo::CloseAudioStream(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)));
+        Nxn1xGo::CloseAudioStream(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)));
         if (system.IsShuttingDown()) {
             std::scoped_lock lk{release_mutex};
             queued_buffers.store(0);
@@ -297,7 +297,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     // than concatenating renderer sessions or audio-out streams.
     const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (SnapGo::ProcessAudioCallback(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)),
+    if (Nxn1xGo::ProcessAudioCallback(static_cast<u64>(reinterpret_cast<std::uintptr_t>(this)),
                                     static_cast<u64>(now_us), static_cast<u32>(num_channels),
                                     static_cast<u32>(num_frames), output_buffer.data()))
         std::fill(output_buffer.begin(), output_buffer.end(), s16{});

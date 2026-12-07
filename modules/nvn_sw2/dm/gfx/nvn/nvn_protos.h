@@ -748,3 +748,5 @@ typedef void (*NVNT_nvnCommandBufferSignalEvent)(NVNcommandBuffer*, const NVNeve
 //   nvnWindowSetAcquireTimeout
 //   nvnWindowGetAcquireTimeout
 //   nvnTextureGetNvRmSurfaceNVX
+//   nvnSyncInitializeFromNvRmSyncNVX
+//   nvnSyncGetNvRmSyncNVX

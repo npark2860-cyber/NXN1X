@@ -1,4 +1,5 @@
 #include "video_core/renderer_vulkan/nvn_streamline.h"
+#include "video_core/renderer_vulkan/nvn_dlss_nr.h"
 #include "video_core/renderer_vulkan/fg_status.h"
 #include "nvn_fg_input.h"
 #include "common/dynamic_library.h"
@@ -32,8 +33,8 @@
 namespace Vulkan::NvnStreamline {
 namespace {
 std::atomic_bool active{};
-#ifdef NXN1X_STREAMLINE_SDK
 std::mutex mutex;
+#ifdef NXN1X_STREAMLINE_SDK
 PFun_slShutdown* shutdown_sl{};
 PFun_slGetNewFrameToken* new_token{};
 PFun_slSetTagForFrame* set_tags{};
@@ -55,13 +56,14 @@ struct Inputs {
     uint32_t width{}, height{};
     sl::float4x4 world{}, projection{};
     sl::float2 scale{}, jitter{};
-    bool camera{}, tagged{}, ambiguous{}, multiple_inputs{}, explicit_inputs{}, reset{};
+    bool camera{}, tagged{}, nr_snapshotted{}, ambiguous{}, multiple_inputs{}, explicit_inputs{}, reset{};
 };
 Inputs pending{}, previous{}, presenting{};
 uint64_t generation{};
 std::array<Inputs, sl::MAX_FRAMES_IN_FLIGHT> sealed{};
 nvn_fg_profile profile{};
 std::atomic_bool ready{};
+std::atomic_bool profile_ready{};
 // fgquit (11-28, Mario Kart World): automatic input discovery collects per draw on the replay thread, which keeps every draw off the
 // parallel recording workers. A title where it finds no depth / motion inputs to tag in fgquit_limit presents (no profile either; MKW
 // finds its camera but no motion vectors) stops collecting, so its draws go to the workers again (MKW: all 762 draws a frame were kept serial, replay 17 ms). NXN1X_FG_DISCOVERY_PRESENTS=0: never stops
@@ -130,7 +132,7 @@ unsigned monitor_hz{};
 Clock::time_point next_monitor_query{}, retry_auto{};
 double native_baseline{};
 bool supports_dynamic{}, dynamic_active{};
-bool dlssg_failed{}, prev_fg_setting{};
+bool dlssg_failed{}, prev_fg_setting{}, prev_nr_setting{};
 uint32_t range_ow{}, range_oh{}, rmin[5][2]{}, rmax[5][2]{};
 bool have_ranges{};
 sl::DLSSMode cur_mode = sl::DLSSMode::eOff;
@@ -255,6 +257,7 @@ bool CameraConstants(const Inputs& f, sl::Constants& c) {
 }
 
 bool Active() { return active.load(std::memory_order_acquire); }
+std::mutex& NgxMutex() { return mutex; }
 
 std::shared_ptr<Common::DynamicLibrary> Open() {
     const char* requested = std::getenv("NXN1X_DLSS_FG");
@@ -316,6 +319,7 @@ void Shutdown() {
     std::scoped_lock lock{mutex};
     if (active.exchange(false)) {
         ready.store(false, std::memory_order_release);
+        profile_ready.store(false, std::memory_order_release);
         cadence = {};
         multiplier = 1;
         if (enabled) fg_options(sl::ViewportHandle{0}, sl::DLSSGOptions{});
@@ -329,6 +333,7 @@ void Shutdown() {
         cur_mode = sl::DLSSMode::eOff;
         dlssg_failed = false;
         prev_fg_setting = false;
+        prev_nr_setting = false;
         zero_run = 0;
         present_stage = "startup";
         inputs_seen.store(false, std::memory_order_relaxed);
@@ -348,6 +353,7 @@ void Configure(void* physical_device, void* window) {
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
     ready.store(false, std::memory_order_release);
+    profile_ready.store(false, std::memory_order_release);
     render_hwnd = static_cast<HWND>(window);
     next_monitor_query = retry_auto = {};
     native_baseline = 0;
@@ -359,6 +365,7 @@ void Configure(void* physical_device, void* window) {
     sample_shown = sample_gen_presents = zero_run = 0;
     dlssg_failed = false;
     prev_fg_setting = Settings::dlss_frame_generation.GetValue();
+    prev_nr_setting = Settings::dlss_nr.GetValue();
     present_stage = "startup";
     profile = {};
     range_ow = range_oh = 0;
@@ -380,26 +387,8 @@ void Configure(void* physical_device, void* window) {
         Function(sl::kFeatureDLSS, "slDLSSSetOptions", sr_options);
     sr_available.store(sr_options != nullptr, std::memory_order_relaxed);
     LOG_INFO(Render_Vulkan, "Guest NVN DLSS SR available={}", sr_options != nullptr);
+    NvnDlssNr::RefreshRuntimeDllCache();
     LogRuntime();
-    if (!fg_requested) return;
-    PFun_slReflexSetOptions* reflex{};
-    sl::ReflexOptions options{};
-    options.mode = sl::ReflexMode::eLowLatency;
-    const bool available = supported(sl::kFeatureDLSS_G, adapter) == sl::Result::eOk &&
-        Function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fg_options) &&
-        Function(sl::kFeatureDLSS_G, "slDLSSGGetState", fg_state) &&
-        Function(sl::kFeaturePCL, "slPCLSetMarker", marker) &&
-        Function(sl::kFeatureReflex, "slReflexSetOptions", reflex) && reflex(options) == sl::Result::eOk;
-    if (!available) { LOG_ERROR(Render_Vulkan, "DLSS-G device or Reflex unavailable"); return; }
-    sl::DLSSGState capabilities{};
-    if (fg_state(sl::ViewportHandle{0}, capabilities, nullptr) != sl::Result::eOk ||
-        capabilities.numFramesToGenerateMax == 0) {
-        LOG_ERROR(Render_Vulkan, "DLSS-G maximum generation count unavailable");
-        return;
-    }
-    max_generated = capabilities.numFramesToGenerateMax;
-    supports_dynamic = capabilities.bIsDynamicMFGSupported == sl::eTrue;
-    dynamic_active = false;
     const u64 title_id = Settings::GetCurrentProgramID();
     configured_title_id.store(title_id, std::memory_order_relaxed);
     RefreshFgEnvFlags();
@@ -419,6 +408,26 @@ void Configure(void* physical_device, void* window) {
         std::isfinite(p.mv_scale_x) && std::isfinite(p.mv_scale_y) && p.mv_scale_x && p.mv_scale_y) {
         profile = p;
     } else LOG_INFO(Render_Vulkan, "DLSS-G automatic NVN input discovery for title {:016x}", Settings::GetCurrentProgramID());
+    profile_ready.store(true, std::memory_order_release);
+    if (!fg_requested) return;
+    PFun_slReflexSetOptions* reflex{};
+    sl::ReflexOptions options{};
+    options.mode = sl::ReflexMode::eLowLatency;
+    const bool available = supported(sl::kFeatureDLSS_G, adapter) == sl::Result::eOk &&
+        Function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fg_options) &&
+        Function(sl::kFeatureDLSS_G, "slDLSSGGetState", fg_state) &&
+        Function(sl::kFeaturePCL, "slPCLSetMarker", marker) &&
+        Function(sl::kFeatureReflex, "slReflexSetOptions", reflex) && reflex(options) == sl::Result::eOk;
+    if (!available) { LOG_ERROR(Render_Vulkan, "DLSS-G device or Reflex unavailable"); return; }
+    sl::DLSSGState capabilities{};
+    if (fg_state(sl::ViewportHandle{0}, capabilities, nullptr) != sl::Result::eOk ||
+        capabilities.numFramesToGenerateMax == 0) {
+        LOG_ERROR(Render_Vulkan, "DLSS-G maximum generation count unavailable");
+        return;
+    }
+    max_generated = capabilities.numFramesToGenerateMax;
+    supports_dynamic = capabilities.bIsDynamicMFGSupported == sl::eTrue;
+    dynamic_active = false;
     ready.store(true, std::memory_order_release);
 #endif
 }
@@ -544,6 +553,14 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
         inputs[count++] = &tags[i];
     }
     discovery_quit.store(false, std::memory_order_relaxed);
+    if ((!pending.nr_snapshotted || !pending.explicit_inputs) && images[1].image &&
+        images[2].image) {
+        if (NvnDlssNr::RecordInputsSnapshot(cmd, &images[1], &images[2], iw, ih, mv, reset != 0,
+                                            (flags & 8u) != 0)) {
+            pending.nr_snapshotted = true;
+            pending.explicit_inputs = true;
+        }
+    }
     if (result == sl::Result::eOk) result = evaluate(sl::kFeatureDLSS, *frame, inputs, count, cmd);
     sr_history = result == sl::Result::eOk;
     sr_network = network;
@@ -574,8 +591,11 @@ extern "C" double nvn_fg_hold_fps(void) {
 }
 extern "C" int nvn_fg_collecting() {
 #ifdef NXN1X_STREAMLINE_SDK
-    // fgtoggle: the setting is read live (F10), so with frame generation switched off the replay collects nothing for it and its segments may go to the workers
-    return Active() && ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() &&
+    // fgtoggle: the setting is read live (F10), so with frame generation switched off the replay collects nothing for it and its segments may go to the workers.
+    // DLSS 5 Neural Rendering also reuses guest 3D depth/motion discovery when enabled in Auto or 3D-only mode.
+    const bool fg_collect = ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue();
+    const bool nr_collect = profile_ready.load(std::memory_order_acquire) && NvnDlssNr::Want3DInputs();
+    return Active() && (fg_collect || nr_collect) &&
            (!discovery_quit.load(std::memory_order_relaxed) || profile.vertex != 0 || HasExplicitFgSource());
 #else
     return 0;
@@ -583,14 +603,14 @@ extern "C" int nvn_fg_collecting() {
 }
 extern "C" const nvn_fg_profile* nvn_fg_get_profile() {
 #ifdef NXN1X_STREAMLINE_SDK
-    if (Active() && ready.load(std::memory_order_acquire) && profile.vertex) return &profile;
+    if (Active() && (ready.load(std::memory_order_acquire) || profile_ready.load(std::memory_order_acquire)) && profile.vertex) return &profile;
 #endif
     return nullptr;
 }
 extern "C" void nvn_fg_camera(const float* world, const float* projection) {
 #ifdef NXN1X_STREAMLINE_SDK
     std::scoped_lock lock{mutex};
-    if (!ready) return;
+    if (!ready && !profile_ready) return;
     for (unsigned i = 0; i < 16; ++i)
         if (!std::isfinite(world[i]) || !std::isfinite(projection[i])) return;
     if (pending.camera && (std::memcmp(&pending.world, world, 64) ||
@@ -604,10 +624,13 @@ extern "C" void nvn_fg_camera(const float* world, const float* projection) {
 extern "C" void nvn_fg_seal(uint64_t ticket) {
 #ifdef NXN1X_STREAMLINE_SDK
     if (!Active()) return;
-    std::scoped_lock lock{mutex};
-    pending.ticket = ticket;
-    sealed[ticket % sealed.size()] = pending;
-    pending = {};
+    {
+        std::scoped_lock lock{mutex};
+        pending.ticket = ticket;
+        sealed[ticket % sealed.size()] = pending;
+        pending = {};
+    }
+    NvnDlssNr::SealTicket(ticket);
 #endif
 }
 
@@ -618,9 +641,25 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
     std::scoped_lock lock{mutex};
     if (!Active()) return;
     inputs_seen.store(true, std::memory_order_relaxed);
-    if (!ready || pending.ambiguous || !width || !height ||
+    if (!width || !height || !depth || !motion ||
         !std::isfinite(scale[0]) || !std::isfinite(scale[1]) ||
         !std::isfinite(jitter[0]) || !std::isfinite(jitter[1])) return;
+    if ((!pending.nr_snapshotted || (explicit_inputs && !pending.explicit_inputs)) &&
+        NvnDlssNr::Want3DInputs()) {
+        bool depth_inv = false;
+        if (pending.camera && !pending.ambiguous && pending.projection[2].z != 0.0f &&
+            pending.projection[2].z != pending.projection[2].w) {
+            const float z0 = -pending.projection[3].z / pending.projection[2].z;
+            const float z1 = (pending.projection[3].w - pending.projection[3].z) /
+                             (pending.projection[2].z - pending.projection[2].w);
+            depth_inv = std::isfinite(z0) && std::isfinite(z1) && std::abs(z0) > std::abs(z1);
+        }
+        if (NvnDlssNr::RecordInputsSnapshot(cmd, depth, motion, width, height, scale, reset != 0,
+                                            depth_inv)) {
+            pending.nr_snapshotted = true;
+        }
+    }
+    if (!ready || pending.ambiguous) return;
     if (presenting.token && generation + 1 - presenting.generation >= sealed.size()) return;
     if (pending.explicit_inputs && !explicit_inputs) return;
     if (pending.tagged && pending.explicit_inputs == bool(explicit_inputs)) {
@@ -666,6 +705,7 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
 }
 
 void ResetHistory() {
+    NvnDlssNr::ResetHistory();
 #ifdef NXN1X_STREAMLINE_SDK
     if (!Active()) return;
     std::scoped_lock lock{mutex};
@@ -704,13 +744,17 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
     if (!ready) return;
     RefreshFgEnvFlags();
     const bool fg_on = Settings::dlss_frame_generation.GetValue();
-    if (fg_on && !prev_fg_setting) {
-        dlssg_failed = false;
-        zero_run = 0;
+    const bool nr_on = Settings::dlss_nr.GetValue();
+    if ((fg_on && !prev_fg_setting) || (nr_on && !prev_nr_setting)) {
+        if (fg_on && !prev_fg_setting) {
+            dlssg_failed = false;
+            zero_run = 0;
+        }
         discovery_quit.store(false, std::memory_order_relaxed);
         discovery_presents.store(0, std::memory_order_relaxed);
     }
     prev_fg_setting = fg_on;
+    prev_nr_setting = nr_on;
     const auto& f = sealed[ticket % sealed.size()];
     sl::Constants c{};
     present_stage = !fg_on ? "switched-off" : Settings::dlss_fg_source.GetValue() == 2 ? "optical-chosen" : dlssg_failed ? "dlssg-not-presenting" : !ticket ? "geometry-or-ticket" :   // fgtoggle: F10 off turns DLSS-G off below
@@ -770,8 +814,11 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
 }
 
 void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool generated) {
-    // Presents count only while frame generation is on: with it off nothing collects inputs, and an early quit would leave F10 nothing to turn on
-    if (ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
+    // Presents count only while frame generation or DLSS 5 3D input collection is on: with both off nothing collects inputs
+    const bool collecting_wanted =
+        (ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue()) ||
+        (profile_ready.load(std::memory_order_acquire) && NvnDlssNr::Want3DInputs());
+    if (collecting_wanted && !profile.vertex && !inputs_seen.load(std::memory_order_relaxed) &&
         !discovery_quit.load(std::memory_order_relaxed) && !HasExplicitFgSource() && FgQuitLimit() != 0 &&
         discovery_presents.fetch_add(1, std::memory_order_relaxed) + 1 >= FgQuitLimit()) {
         discovery_quit.store(true, std::memory_order_relaxed);

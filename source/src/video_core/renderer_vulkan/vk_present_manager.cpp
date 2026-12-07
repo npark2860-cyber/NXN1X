@@ -395,21 +395,26 @@ size_t PresentManager::MaxExtraFrames() const {
 }
 
 void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
-                                   VkRenderPass rd) {
+                                   VkRenderPass rd, VkFormat override_image_format) {
     auto& dld = device.GetLogical();
 
     frame->width = width;
     frame->height = height;
+    frame->override_format = override_image_format;
 
+    const bool overridden = override_image_format != VK_FORMAT_UNDEFINED;
+    const VkFormat image_format = overridden ? override_image_format : swapchain.GetImageFormat();
+    const bool can_store =
+        overridden ? CanStoreToFrame(device.GetPhysical(), image_format) : storage_supported;
     const VkImageUsageFlags storage_usage =
-        storage_supported ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT) : 0;
+        can_store ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT) : 0;
 
     frame->image = memory_allocator.CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = swapchain.GetImageFormat(),
+        .format = image_format,
         .extent =
             {
                 .width = width,
@@ -441,11 +446,11 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
     };
-    { static VkFormat said = VK_FORMAT_UNDEFINED; if (storage_supported && image_view_format != said) { said = image_view_format;
-          LOG_INFO(Render_Vulkan, "viewusage: frame view format {} (storage view {}): usage {} (NXN1X_VIEW_USAGE=0 off)", int(image_view_format), int(swapchain.GetImageFormat()), view_usage ? "stated without STORAGE" : "inherited"); } }
+    { static VkFormat said = VK_FORMAT_UNDEFINED; if (can_store && image_view_format != said) { said = image_view_format;
+          LOG_INFO(Render_Vulkan, "viewusage: frame view format {} (storage view {}): usage {} (NXN1X_VIEW_USAGE=0 off)", int(image_view_format), int(image_format), view_usage ? "stated without STORAGE" : "inherited"); } }
     frame->image_view = dld.CreateImageView({
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .pNext = (view_usage && storage_supported) ? &view_usage_ci : nullptr,
+        .pNext = (view_usage && can_store) ? &view_usage_ci : nullptr,
         .flags = 0,
         .image = *frame->image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
@@ -468,14 +473,14 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
     });
 
     frame->storage_view = vk::ImageView{};
-    if (storage_supported) {
+    if (can_store) {
         frame->storage_view = dld.CreateImageView({
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
             .image = *frame->image,
             .viewType = VK_IMAGE_VIEW_TYPE_2D,
-            .format = swapchain.GetImageFormat(),
+            .format = image_format,
             .components =
                 {
                     .r = VK_COMPONENT_SWIZZLE_IDENTITY,

@@ -159,7 +159,7 @@ Result ISettingsServer::GetAvailableLanguageCodeCount(Out<s32> out_count) {
 Result ISettingsServer::GetRegionCode(Out<SystemRegionCode> out_region_code) {
     LOG_DEBUG(Service_SET, "called");
 
-    *out_region_code = static_cast<SystemRegionCode>(Settings::values.region_index.GetValue());
+    *out_region_code = ToSystemRegionCode(Settings::values.region_index.GetValue());
     R_SUCCEED();
 }
 

@@ -11,6 +11,7 @@
 #include "common/bit_field.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/settings_enums.h"
 #include "common/uuid.h"
 #include "core/hle/service/psc/time/common.h"
 
@@ -235,6 +236,47 @@ enum class SystemRegionCode : u32 {
     HongKongTaiwanKorea,
     China,
 };
+
+// The region setting lists Korea and Taiwan on their own; the console has one code for both
+// (a Korean console reports HongKongTaiwanKorea). Its order also differs after Australia.
+constexpr SystemRegionCode ToSystemRegionCode(::Settings::Region region) {
+    switch (region) {
+    case ::Settings::Region::Japan:
+        return SystemRegionCode::Japan;
+    case ::Settings::Region::Usa:
+        return SystemRegionCode::Usa;
+    case ::Settings::Region::Europe:
+        return SystemRegionCode::Europe;
+    case ::Settings::Region::Australia:
+        return SystemRegionCode::Australia;
+    case ::Settings::Region::China:
+        return SystemRegionCode::China;
+    case ::Settings::Region::Korea:
+    case ::Settings::Region::Taiwan:
+        return SystemRegionCode::HongKongTaiwanKorea;
+    }
+    return SystemRegionCode::Usa;
+}
+
+// current: kept when it is already Korea or Taiwan, the two settings behind HongKongTaiwanKorea.
+constexpr ::Settings::Region ToSettingsRegion(SystemRegionCode code, ::Settings::Region current) {
+    switch (code) {
+    case SystemRegionCode::Japan:
+        return ::Settings::Region::Japan;
+    case SystemRegionCode::Usa:
+        return ::Settings::Region::Usa;
+    case SystemRegionCode::Europe:
+        return ::Settings::Region::Europe;
+    case SystemRegionCode::Australia:
+        return ::Settings::Region::Australia;
+    case SystemRegionCode::China:
+        return ::Settings::Region::China;
+    case SystemRegionCode::HongKongTaiwanKorea:
+        return current == ::Settings::Region::Taiwan ? ::Settings::Region::Taiwan
+                                                     : ::Settings::Region::Korea;
+    }
+    return current;
+}
 
 /// This is nn::settings::system::TouchScreenMode
 enum class TouchScreenMode : u32 {
