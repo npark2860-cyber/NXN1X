@@ -58,6 +58,7 @@
 #include "core/nvn/nvn_gate.h"
 #include "core/nvn/nvn_layer.h"
 #include "nvn_host/nvn_backend_loader.h"
+#include "video_core/renderer_vulkan/nx2_vk_bypass.h"
 
 #include "nvnh_api.h"
 #include "nvnh_memory_guard.h"
@@ -79,8 +80,14 @@ namespace {
 using namespace oaknut::util;
 using Params = Kernel::KThread::NativeExecutionParameters;
 
-constexpr size_t MaxHooks = 64;
+constexpr size_t MaxNvnHooks = 64;
+constexpr size_t MaxExtra = GateExtraMax;
+constexpr size_t MaxHooks = MaxNvnHooks + MaxExtra;
 constexpr size_t MaxForce = 32;
+constexpr u32 ExtraSvcBit = 0x8000;   // S calls of extra entries: SlowGateSvcBase | ExtraSvcBit | index
+static_assert(MaxExtra <= ExtraSvcBit);
+constexpr const char* ExtraAnchor = "vkCreateInstance";
+constexpr u64 ExtraProgramId = 0x0400FD8022DAA000ULL;   // Super Mario Galaxy + Super Mario Galaxy 2 (Switch 2)   // the module that defines it is a Vulkan driver (Switch 2 bypass)
 constexpr const char* BootstrapName = "nvnBootstrapLoader";
 
 // The S gate's functions: they wait (GPU, display pacing) or will touch the kernel (pools, windows, present). nvnQueueSubmitCommands
@@ -134,6 +141,15 @@ size_t g_nforce{};
 std::array<Record, MaxForce> g_force_records{};
 const u8* g_slot0{};            // &nvn_slot[0]
 unsigned g_nfunc{};
+
+// Extra entries (Switch 2 Vulkan bypass): records the bypass fills, an H and an S entry per index; the cells of hooked definitions pick by g_extra_slow
+std::array<Record, MaxExtra> g_extra_records{};
+std::array<u8, MaxExtra> g_extra_slow{};
+std::mutex g_extra_mutex;
+std::vector<std::string> g_extra_names;   // under g_extra_mutex
+std::unordered_map<std::string, size_t> g_extra_index;
+u64 g_extra_entries{};   // H entry i at + 16 * i, S entry i at + 16 * (MaxExtra + i)
+std::atomic<bool> g_extra_used{false};
 
 std::unique_ptr<std::atomic<u8>[]> g_first_seen; // NXN1X_NVN_GATE_TRACE: one flag per function, then per take-over
 std::atomic<u32> g_traced_lookups{};
@@ -314,7 +330,7 @@ void EmitGate(oaknut::VectorCodeGenerator& cg, bool counting, bool trace, oaknut
 // As patcher.cpp WriteSvcTrampoline (Windows): take the parameters lock, save the guest context, pc = the caller's x30,
 // svc = SlowGateSvcBase + i, take esr_el1 with SupervisorCall added as the host return value, and return to RunThread with the host's
 // FPCR, TEB stack bounds, SP and callee-saved registers. RunThread re-enters at pc through the generic context restore, which unlocks.
-void EmitSlowGate(oaknut::VectorCodeGenerator& cg, oaknut::Label& slot0) {
+void EmitSlowGate(oaknut::VectorCodeGenerator& cg, oaknut::Label& slot0, bool extra) {
     constexpr u32 Vecs = static_cast<u32>(offsetof(GuestContext, vector_registers));
     constexpr u32 HostCtx = static_cast<u32>(offsetof(GuestContext, host_ctx));
     constexpr u32 HostStackBase = static_cast<u32>(offsetof(GuestContext, windows_host_stack_base));
@@ -379,12 +395,15 @@ void EmitSlowGate(oaknut::VectorCodeGenerator& cg, oaknut::Label& slot0) {
     cg.ORR(W10, W10, W9);
     cg.STR(W10, X17, offsetof(GuestContext, pstate));
 
-    // svc = base + (x16 - &nvn_slot[0]) / 16
+    // svc = base + (x16 - &nvn_slot[0]) / 16; an extra entry: base + ExtraSvcBit + (x16 - &g_extra_records[0]) / 16 (slot0 is then that label)
     cg.LDR(X9, slot0);
     cg.SUB(X9, X16, X9);
     cg.LSR(X9, X9, 4);
     cg.MOVZ(W10, SlowGateSvcBase);
     cg.ORR(W9, W9, W10);
+    if (extra) {
+        cg.ORR(W9, W9, ExtraSvcBit);
+    }
     cg.STR(W9, X17, offsetof(GuestContext, svc));
 
     // esr_el1 -> x0, cleared, plus SupervisorCall
@@ -412,6 +431,15 @@ void EmitSlowGate(oaknut::VectorCodeGenerator& cg, oaknut::Label& slot0) {
         cg.LDP(oaknut::QReg{8 + i}, oaknut::QReg{9 + i}, X1, HostVregs + 16 * i);
     }
     cg.RET();
+}
+
+// An extra entry whose function the bypass has not set yet (a call before the bypass's first vkCreateInstance): VK_ERROR_INITIALIZATION_FAILED
+u64 ExtraNotReady() noexcept {
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_ERROR(Core, "NVN gate: an extra (Vulkan bypass) entry was called before the bypass set its function");
+    }
+    return static_cast<u64>(static_cast<s64>(-3));
 }
 
 bool BuildOnce() {
@@ -505,15 +533,44 @@ bool BuildOnce() {
         cg.l(cell);
         cg.dx(reinterpret_cast<u64>(&g_cells[j]));
     }
-    // Live: the cell's record, through its function entry when it is nvn_slot[i] (H or S), else (a take-over) the H gate.
-    // Off: the original start, or the layer anyway when the definition has none. x9, x10 are free at a call
-    oaknut::Label off, to_record;
+    // Extra entries (16 bytes): x16 = &g_extra_records[i], H entries first, then S entries
+    oaknut::Label extra_entries, slow_gate_extra, extra0, extra_slow, extra_bytes;
+    cg.l(extra_entries);
+    const size_t extra_entries_offset = static_cast<size_t>(cg.offset());
+    for (int s = 0; s < 2; ++s) {
+        for (size_t i = 0; i < MaxExtra; ++i) {
+            oaknut::Label record;
+            cg.LDR(X16, record);
+            cg.B(s == 0 ? gate : slow_gate_extra);
+            cg.l(record);
+            cg.dx(reinterpret_cast<u64>(&g_extra_records[i]));
+        }
+    }
+    // Live: the cell's record, through its function entry when it is nvn_slot[i] (H or S) or an extra record (H or S by g_extra_slow),
+    // else (a take-over) the H gate. Off: the original start, or the layer anyway when the definition has none. x9-x11 are free at a call
+    oaknut::Label off, to_record, not_extra, extra_go;
     cg.l(hook_common);
     cg.LDR(X16, live_flag);
     cg.LDRB(W16, X16);
     cg.CBZ(W16, off);
     cg.l(to_record);
     cg.LDR(X16, X17, 0);
+    cg.LDR(X9, extra0);
+    cg.SUB(X9, X16, X9);
+    cg.LDR(X10, extra_bytes);
+    cg.CMP(X9, X10);
+    cg.B(oaknut::Cond::HS, not_extra);
+    cg.LDR(X11, extra_slow);
+    cg.ADD(X11, X11, X9, oaknut::AddSubShift::LSR, 4);
+    cg.LDRB(W11, X11);
+    cg.ADR(X10, extra_entries);
+    cg.ADD(X10, X10, X9);
+    cg.CBZ(W11, extra_go);
+    cg.MOV(X11, 16 * MaxExtra);
+    cg.ADD(X10, X10, X11);
+    cg.l(extra_go);
+    cg.BR(X10);
+    cg.l(not_extra);
     cg.LDR(X9, slot0);
     cg.SUB(X9, X16, X9);
     cg.LDR(X10, slots_bytes);
@@ -529,7 +586,15 @@ bool BuildOnce() {
     cg.l(gate);
     EmitGate(cg, counting, g_trace, trace_fn);
     cg.l(slow_gate);
-    EmitSlowGate(cg, slot0);
+    EmitSlowGate(cg, slot0, false);
+    cg.l(slow_gate_extra);
+    EmitSlowGate(cg, extra0, true);
+    cg.l(extra0);
+    cg.dx(reinterpret_cast<u64>(&g_extra_records[0]));
+    cg.l(extra_slow);
+    cg.dx(reinterpret_cast<u64>(&g_extra_slow[0]));
+    cg.l(extra_bytes);
+    cg.dx(16 * static_cast<u64>(MaxExtra));
     cg.l(live_flag);
     cg.dx(reinterpret_cast<u64>(&g_live));
     cg.l(trace_fn);
@@ -555,6 +620,10 @@ bool BuildOnce() {
     FlushInstructionCache(GetCurrentProcess(), block, g_block_size);
     g_block = static_cast<u8*>(block);
     g_hook_entries = reinterpret_cast<u64>(g_block) + hook_entries;
+    g_extra_entries = reinterpret_cast<u64>(g_block) + extra_entries_offset;
+    for (Record& record : g_extra_records) {
+        record.fn = reinterpret_cast<void*>(&ExtraNotReady);
+    }
     g_entries.resize(g_nfunc);
     for (unsigned i = 0; i < g_nfunc; ++i) {
         g_entries[i] = g_block + 16 * i;
@@ -834,6 +903,80 @@ static void ReadNvn2(std::span<const u8> image, const Kernel::CodeSet::Segment& 
     }
 }
 
+namespace {
+
+size_t ExtraIndexLocked(std::string_view name, bool slow) {
+    const std::string key{name};
+    if (const auto it = g_extra_index.find(key); it != g_extra_index.end()) {
+        return it->second;
+    }
+    if (g_extra_names.size() == MaxExtra) {
+        return MaxExtra;
+    }
+    const size_t index = g_extra_names.size();
+    g_extra_names.push_back(key);
+    g_extra_index.emplace(key, index);
+    g_extra_slow[index] = slow ? 1 : 0;
+    return index;
+}
+
+// Switch 2 Vulkan bypass: the module that defines vkCreateInstance is NVIDIA's Vulkan driver. Every vk* function it defines is taken over,
+// so the game's direct imports and its own lookups inside the driver both reach the bypass (under g_plan_mutex)
+void PlanExtraHooks(std::span<const u8> image, const Kernel::CodeSet::Segment& code, std::string_view module,
+                    std::vector<Core::NCE::EntryHook>& hooks) {
+    bool driver = false;
+    ForEachSymbol(image, [&](std::string_view name, const Common::ELF::Elf64_Sym& sym) {
+        driver = driver || (name == ExtraAnchor && sym.st_shndx != Common::ELF::ElfShnUndef);
+    });
+    if (!driver) {
+        return;
+    }
+    // Only the title the bypass was made and checked for; another game with the same driver keeps the GPU emulation
+    if (Settings::GetCurrentProgramID() != ExtraProgramId) {
+        LOG_WARNING(Core, "NVN gate: {} is a Vulkan driver, but program {:016X} is not the one the Switch 2 Vulkan bypass is for: not taken over",
+                    module, Settings::GetCurrentProgramID());
+        return;
+    }
+    // All or nothing: a driver half taken over would mix the game's driver and the host's on the same objects
+    struct Planned {
+        std::string_view name;
+        u32 text_offset;
+    };
+    std::vector<Planned> planned;
+    std::vector<std::string_view> outside;
+    const u64 code_start = static_cast<u64>(code.offset);
+    ForEachSymbol(image, [&](std::string_view name, const Common::ELF::Elf64_Sym& sym) {
+        const u8 bind = Common::ELF::ElfStBind(sym.st_info);
+        if (sym.st_shndx == Common::ELF::ElfShnUndef || Common::ELF::ElfStType(sym.st_info) != Common::ELF::ElfTypeFunc ||
+            (bind != Common::ELF::ElfBindGlobal && bind != Common::ELF::ElfBindWeak) || !name.starts_with("vk")) {
+            return;
+        }
+        if (sym.st_value < code_start || sym.st_value - code_start >= code.size || (sym.st_value & 3) != 0) {
+            outside.push_back(name);
+            return;
+        }
+        planned.push_back(Planned{name, static_cast<u32>(sym.st_value - code_start)});
+    });
+    std::scoped_lock lock{g_extra_mutex};
+    if (!outside.empty() || g_hooks.size() + planned.size() > MaxHooks || g_extra_names.size() + planned.size() > MaxExtra) {
+        LOG_ERROR(Core, "NVN gate: the Switch 2 Vulkan bypass cannot take over all of {} ({} vk functions, {} outside its text, {} hooks and {} "
+                  "extra entries in use): not taken over",
+                  module, planned.size(), outside.size(), g_hooks.size(), g_extra_names.size());
+        return;
+    }
+    for (const Planned& p : planned) {
+        const size_t index = ExtraIndexLocked(p.name, Vulkan::Nx2VkBypass::IsSlow(p.name));
+        const size_t cell = g_hooks.size();
+        g_cells[cell] = HookCell{&g_extra_records[index], 0};
+        g_hooks.push_back(HookInfo{std::string{p.name}, std::string{module}, p.text_offset, cell});
+        hooks.push_back(Core::NCE::EntryHook{p.text_offset, g_hook_entries + 16 * cell, &g_cells[cell].original_start});
+    }
+    LOG_INFO(Core, "NVN gate: {} is a Vulkan driver (defines {}): all {} vk functions taken over for the Switch 2 Vulkan bypass", module,
+             ExtraAnchor, planned.size());
+}
+
+} // Anonymous namespace
+
 std::vector<Core::NCE::EntryHook> PlanHooks(std::span<const u8> image, const Kernel::CodeSet::Segment& code, std::string_view module) {
     std::vector<Core::NCE::EntryHook> hooks;
     if (!Wanted()) {
@@ -895,6 +1038,9 @@ std::vector<Core::NCE::EntryHook> PlanHooks(std::span<const u8> image, const Ker
         LOG_INFO(Core, "NVN gate: {} in {} (text {:#x}) taken over{}", name, module, text_offset,
                  it->second.needs_import ? " (imported directly by another module)" : "");
     });
+    if (Settings::CurrentProgramIsSwitch2()) {
+        PlanExtraHooks(image, code, module, hooks);
+    }
     if (!Wanted()) {
         hooks.clear();
     }
@@ -955,6 +1101,7 @@ void GateBeginBoot() {
     g_cells = {};
     g_bootstrap_hooked = false;
     g_bootstrap_called.store(false, std::memory_order_release);
+    g_extra_used.store(false, std::memory_order_release);
     g_range_registered = false;
 }
 
@@ -1165,11 +1312,21 @@ void GateDetachHostHooks() {
 
 void GateSlowCall(Core::ArmInterface& cpu, u32 svc, Core::System& system) {
     const u32 index = svc - SlowGateSvcBase;
-    if (index >= g_nfunc || g_slow.empty() || g_slow[index] == 0) {
-        LOG_CRITICAL(Core, "NVN gate: S call {:#x} is not an S function", svc);
-        return;
+    Record* record = nullptr;
+    if ((index & ExtraSvcBit) != 0) {
+        const u32 extra = index & ~ExtraSvcBit;
+        if (extra >= MaxExtra || g_extra_slow[extra] == 0) {
+            LOG_CRITICAL(Core, "NVN gate: S call {:#x} is not an S extra", svc);
+            return;
+        }
+        record = &g_extra_records[extra];
+    } else {
+        if (index >= g_nfunc || g_slow.empty() || g_slow[index] == 0) {
+            LOG_CRITICAL(Core, "NVN gate: S call {:#x} is not an S function", svc);
+            return;
+        }
+        record = reinterpret_cast<Record*>(const_cast<u8*>(g_slot0) + 16 * static_cast<size_t>(index));
     }
-    auto* const record = reinterpret_cast<Record*>(const_cast<u8*>(g_slot0) + 16 * static_cast<size_t>(index));
     std::array<u64, 8> args{};
     cpu.GetSvcArguments(args);
     if (g_counting) {
@@ -1202,6 +1359,63 @@ void GateSlowCall(Core::ArmInterface& cpu, u32 svc, Core::System& system) {
     } else {
         cpu.SetSvcArguments(args);
     }
+}
+
+size_t GateExtraIndex(std::string_view name, bool slow) {
+    if (!g_built) {
+        return MaxExtra;
+    }
+    std::scoped_lock lock{g_extra_mutex};
+    return ExtraIndexLocked(name, slow);
+}
+
+size_t GateExtraCount() {
+    std::scoped_lock lock{g_extra_mutex};
+    return g_extra_names.size();
+}
+
+std::string GateExtraName(size_t index) {
+    std::scoped_lock lock{g_extra_mutex};
+    return index < g_extra_names.size() ? g_extra_names[index] : std::string{};
+}
+
+void* GateExtraEntry(size_t index) {
+    if (!g_built || index >= MaxExtra) {
+        return nullptr;
+    }
+    const size_t s = g_extra_slow[index] != 0 ? MaxExtra : 0;
+    return reinterpret_cast<void*>(g_extra_entries + 16 * (s + index));
+}
+
+void GateExtraSetFn(size_t index, void* fn) {
+    if (index < MaxExtra && fn != nullptr) {
+        g_extra_records[index].fn = fn;
+    }
+}
+
+void GateNoteExtraUsed() {
+    if (!g_extra_used.exchange(true, std::memory_order_acq_rel)) {
+        LOG_INFO(Core, "NVN gate: the game called the Switch 2 Vulkan bypass");
+    }
+}
+
+bool GateExtraUsed() {
+    return g_extra_used.load(std::memory_order_acquire);
+}
+
+bool GateKernelSleep(u64 ns) {
+    return S52::KSleep(ns) != 0;
+}
+
+u64 GateGuestSp() {
+    Params* const params = Core::NCE::CurrentNceContext::Get();
+    if (params == nullptr || params->native_context == nullptr) {
+        return 0;
+    }
+    // EmitGate's frame sits just below the host SP RunThread left; its first word is the guest SP
+    const auto* const context = static_cast<const GuestContext*>(params->native_context);
+    const u64 frame = context->host_ctx.host_sp - (g_trace ? FrameTrace : FrameH);
+    return *reinterpret_cast<const u64*>(frame);
 }
 
 } // namespace Core::NvnLayer

@@ -8,6 +8,7 @@
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/maxwell/decode.h"
+#include "shader_recompiler/shader_info.h"
 
 namespace {
 using Shader::Ampere::Instruction;
@@ -15,6 +16,128 @@ using Shader::Ampere::LowerToMaxwell;
 using Shader::Ampere::ProgramCaptureState;
 
 constexpr Instruction EXIT{{0x0000794d, 0, 0x03800000, 0}};
+
+TEST_CASE("Ampere USGXT uses both uniform mirrors and the immediate width", "[video_core][ampere]") {
+    for (const u32 width : {1U, 2U, 16U, 32U}) {
+        const Instruction extend{{0x0704789a, width, 0x08000000, 0x000fe400}};
+        const auto result = LowerToMaxwell(std::array{extend, EXIT});
+        REQUIRE(static_cast<bool>(result));
+        const u64 word = result.instructions.at(result.source_instruction_offsets[0]);
+        REQUIRE((word & 0xff) == 220);
+        REQUIRE(((word >> 8) & 0xff) == 223);
+        REQUIRE(((word >> 20) & 0xffff) == width << 8);
+        REQUIRE(((word >> 48) & 1) == 0);
+    }
+    const Instruction invalid{{0x0704789a, 33, 0x08000000, 0}};
+    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT})));
+}
+
+TEST_CASE("Ampere FRND.F16 floor stages the immediate as raw half bits", "[video_core][ampere]") {
+    const Instruction reg{{0x00077307, 7, 0x00104800, 0}};
+    const Instruction imm{{0x00077907, 0x481f, 0x00104800, 0}};
+    const auto r = LowerToMaxwell(std::array{reg, imm, EXIT});
+    REQUIRE(static_cast<bool>(r));
+    const auto first = r.source_instruction_offsets[0];
+    const auto second = r.source_instruction_offsets[1];
+    REQUIRE(((r.instructions[first] >> 39) & 0xf) == 9);
+    REQUIRE(((r.instructions[second] >> 20) & 0xffffffff) == 0x481f);
+    REQUIRE((r.instructions[second] & 0xff) == 251);
+    REQUIRE((r.instructions[first] ^ r.instructions[second+1]) == (u64{7 ^ 251} << 20));
+}
+
+TEST_CASE("Ampere local return PC must match its sole caller", "[video_core][ampere]") {
+    std::array<Instruction, 7> code{{
+        {{0x00027945, 0x20, 0x03800000, 0}},
+        {{0x00007944, 0x20, 0x03c00000, 0}},
+        {{0x00027941, 0, 0x03800000, 0}},
+        EXIT,
+        {{0x001e7802, 0x20, 0xf00, 0}},
+        {{0x001f7802, 0, 0xf00, 0}},
+        {{0x1e007950, 0xffffff90, 0x03c3ffff, 0}},
+    }};
+    REQUIRE(static_cast<bool>(LowerToMaxwell(code)));
+    code[4].words[1] += 16;
+    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+    code[4].words[1] -= 16;
+    code[5].words[1] = 1;
+    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+}
+
+TEST_CASE("Ampere link MOV survives an independent IMAD before CALL", "[video_core][ampere]") {
+    std::array<Instruction, 5> code{{
+        {{0x00027802, 0x30, 0xf00, 0}},
+        {{0xff007224, 0xff, 0x078e0001, 0}},
+        {{0x00007944, 0x10, 0x03c00000, 0}},
+        EXIT,
+        {{0x02007950, 0xffffffb0, 0x03c3ffff, 0}},
+    }};
+    REQUIRE(static_cast<bool>(LowerToMaxwell(code)));
+    code[1].words[0] = 0xff027224;
+    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+}
+
+TEST_CASE("Ampere uniform clamp survives independent carry consumption", "[video_core][ampere][uniform_clamp]") {
+    const Instruction less{{0x0600788c, 3, 0x0bf21070, 0x000fe200}};
+    const Instruction add{{0x3f087290, 5, 0x087fe43f, 0x000fe400}};
+    const Instruction select{{0x06067887, 3, 0x08800000, 0x000fe200}};
+    const auto has_clamp = [&](Instruction between) {
+        const auto lowered = LowerToMaxwell(std::array{less, between, select, EXIT});
+        REQUIRE(static_cast<bool>(lowered));
+        return std::any_of(lowered.instructions.begin(), lowered.instructions.end(), [](u64 op) {
+            return Shader::Maxwell::Decode(op) == Shader::Maxwell::Opcode::IMNMX_imm;
+        });
+    };
+    CHECK(has_clamp(add));
+    auto overwrite = add;
+    overwrite.words[0] = 0x3f067290; // Replaces UR6 before USEL.
+    CHECK_FALSE(has_clamp(overwrite));
+}
+
+TEST_CASE("NVN2 compute accepts validated uniform constant operands", "[video_core][ampere]") {
+    // MOV R5, cx[UR10][0xc]. UR10/11 hold the descriptor.
+    const Instruction mov{{0x00057b08, 0x0000030a, 0x08001000, 0x000e2200}};
+    constexpr Shader::Ampere::LoweringOptions compute{.compute = true};
+    const auto valid = LowerToMaxwell(std::array{mov, EXIT}, compute);
+    REQUIRE(static_cast<bool>(valid));
+    CHECK(valid.instructions.size() > 2);
+    for (const u32 bad_operand : {0x30bU, 0x33eU, 0x34aU, 0x40030aU}) {
+        auto invalid = mov;
+        invalid.words[1] = bad_operand;
+        CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT}, compute)));
+    }
+}
+
+TEST_CASE("NVN2 compute preserves address and data pairs in ATOMG.CAS", "[video_core][ampere]") {
+    const Instruction cas{{0x020273a9, 0x00000008, 0x001ee109, 0x000ea400}};
+    constexpr Shader::Ampere::LoweringOptions compute{.compute = true};
+    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{cas, EXIT})));
+    const auto valid = LowerToMaxwell(std::array{cas, EXIT}, compute);
+    REQUIRE(static_cast<bool>(valid));
+    REQUIRE_FALSE(valid.instructions.empty());
+    CHECK(valid.instructions.front() == 0xeef1000000870202ULL);
+    for (const u32 bad_mode : {0x001ee10aU, 0x001ee108U, 0x001ee309U}) {
+        auto invalid = cas;
+        invalid.words[2] = bad_mode;
+        CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT}, compute)));
+    }
+    for (const u32 bad_pair : {0x00000009U, 0x08000008U, 0xf7ffff08U}) {
+        auto invalid = cas;
+        invalid.words[1] = bad_pair;
+        CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT}, compute)));
+    }
+    auto high = cas;
+    high.words[0] = 0xe2e273a9;
+    high.words[1] = 0xe8;
+    high.words[2] = 0x001ee1e9;
+    const auto shadow = Shader::Ampere::PrepareRegisterPressure(high, 216);
+    REQUIRE(shadow.valid);
+    CHECK_FALSE(shadow.prefix.empty());
+    CHECK_FALSE(shadow.suffix.empty());
+    CHECK(shadow.instruction.Bits(16, 8) == shadow.instruction.Bits(24, 8));
+    CHECK(shadow.instruction.Bits(24, 8) < 216);
+    CHECK(shadow.instruction.Bits(32, 8) < 216);
+    CHECK(shadow.instruction.Bits(64, 8) == shadow.instruction.Bits(32, 8) + 1);
+}
 
 /// Checks that register SGXT handles out-of-range bit counts before extracting signed or unsigned
 /// fields.
@@ -482,4 +605,322 @@ TEST_CASE("Ampere uniform LDG keeps its load predicate", "[video_core][ampere]")
     REQUIRE(zeroed);
     REQUIRE(loaded);
 }
+
+TEST_CASE("Ampere shifts a constant high word by a register and negates a LEA.HI addend",
+          "[video_core][ampere][operand_forms]") {
+    using Shader::Maxwell::Decode;
+    using Shader::Maxwell::Opcode;
+    // SHF.L.U32.HI R1, RZ, R6, c[4][4].
+    constexpr Instruction shift{{0xff017619, 0x01000100, 0x00010606, 0x000fc800}};
+    const auto sh = LowerToMaxwell(std::array{shift, EXIT});
+    REQUIRE(static_cast<bool>(sh));
+    REQUIRE(sh.instructions.size() >= 2);
+    const u64 load = sh.instructions[0], op = sh.instructions[1];
+    REQUIRE(Decode(load) == Opcode::MOV_cbuf);
+    CHECK(((load >> 20) & 0x3fff) == 1);
+    CHECK(((load >> 34) & 31) == 4);
+    REQUIRE(Decode(op) == Opcode::SHF_l_reg);
+    CHECK(((op >> 8) & 255) == 255);
+    CHECK(((op >> 20) & 255) == 6);
+    CHECK(((op >> 39) & 255) == (load & 255));
+    auto unsupported = shift;
+    unsupported.words[0] &= 0x00ffffff;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported, EXIT})));
+
+    // LEA.HI R5, R0, -c[4][0x34], RZ, 8.
+    Instruction lea{{0x00057a11, 0x81000d00, 0x078f40ff, 0x020fc800}};
+    for (const u32 negate : {1U, 0U}) {
+        lea.words[1] = 0x01000d00 | (negate << 31);
+        const auto hi = LowerToMaxwell(std::array{lea, EXIT});
+        REQUIRE(static_cast<bool>(hi));
+        REQUIRE(hi.instructions.size() >= 3);
+        const u64 add = hi.instructions[2];
+        REQUIRE(Decode(hi.instructions[0]) == Opcode::MOV_cbuf);
+        REQUIRE(Decode(add) == Opcode::IADD_reg);
+        CHECK(((add >> 20) & 255) == (hi.instructions[0] & 255));
+        CHECK(((add >> 48) & 1) == negate);
+    }
+    lea.words[1] |= 1U << 30;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{lea, EXIT})));
+}
+
+TEST_CASE("Ampere bindless gather keeps the packed offset next to the handle",
+          "[video_core][ampere][operand_forms]") {
+    using Shader::Maxwell::Opcode;
+    Instruction gather{{0x1e087364, 0x38000020, 0x041e1f0a, 0x00014200}};
+    const auto g = LowerToMaxwell(std::array{gather, EXIT});
+    REQUIRE(static_cast<bool>(g));
+    REQUIRE(g.instructions.size() >= 9);
+    const auto& words = g.instructions;
+    REQUIRE(Shader::Maxwell::Decode(words[4]) == Opcode::TLD4_b);
+    CHECK(((words[4] >> 36) & 3) == 1);
+    CHECK(((words[4] >> 20) & 255) == 246);
+    for (u32 i = 0; i < 4; ++i) {
+        CHECK(((words[i] >> 20) & 255) == 30 + i);
+        CHECK((words[i] & 255) == (i < 2 ? 250 : 244) + i);
+        CHECK((words[5 + i] & 255) == 8 + i);
+    }
+    const auto saved = Shader::Ampere::PrepareRegisterPressure(gather, 32);
+    REQUIRE(saved.valid);
+    REQUIRE(saved.instruction.Bits(32, 8) + 2 <= 32);
+    gather.words[1] = 0x380000f5; // The offset would overlap the scratch bank.
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{gather, EXIT})));
+}
+
+TEST_CASE("Ampere TEX.B preserves native operands under uniform register pressure",
+          "[video_core][ampere][tex_pressure]") {
+    using Shader::Ampere::LowerToMaxwellWith;
+    using Shader::Ampere::NativeRegisterCopy;
+    using Shader::Ampere::PrepareRegisterPressure;
+    // TEX.B.2D.BIAS R213 (mask W), R210:R211, R130:R131. A single selected component
+    // occupies one destination, irrespective of its position in the mask.
+    constexpr Instruction tex{{0xd2d57361, 0x38000082, 0x011e08ff, 0x10014200}};
+    constexpr Instruction uniform{{0x00027c02, 5, 0x08000f00, 0x000fe200}};
+    const auto code = std::array{uniform, tex, EXIT};
+    for (const u32 reserved : {212U, 208U, 216U, 180U, 128U}) {
+        CAPTURE(reserved);
+        const auto saved = PrepareRegisterPressure(tex, reserved);
+        REQUIRE(saved.valid);
+        const u32 groups = (213 >= reserved) + (210 >= reserved) + (130 >= reserved);
+        REQUIRE(saved.prefix.size() == 8 * groups);
+        REQUIRE(saved.suffix.size() == 8 * groups);
+        const auto reg = [&](u32 field) { return saved.instruction.Bits(field, 8); };
+        CHECK(reg(64) == 255);
+        for (const u32 field : {16U, 24U, 32U}) {
+            const u32 original = tex.Bits(field, 8);
+            const u32 width = field == 16 ? 1 : 2;
+            CHECK(reg(field) + width <= reserved);
+            if (original < reserved) {
+                CHECK(reg(field) == original);
+                continue;
+            }
+            for (u32 i = 0; i < width; ++i) {
+                const u32 low = reg(field) + i, high = original + i;
+                CHECK(std::ranges::count(saved.prefix, NativeRegisterCopy(0, low, 1, high)) == 1);
+                CHECK(std::ranges::count(saved.suffix, NativeRegisterCopy(1, high, 0, low)) == 1);
+                CHECK(std::ranges::count(saved.prefix, NativeRegisterCopy(2, low, 0, low)) == 1);
+                CHECK(std::ranges::count(saved.suffix, NativeRegisterCopy(0, low, 2, low)) == 1);
+            }
+        }
+        if (reserved == 128) continue; // pressure mapping only, beyond the uniform bank
+        const auto result = LowerToMaxwellWith(code, 216 - reserved);
+        INFO(result.error);
+        REQUIRE(static_cast<bool>(result));
+        const auto sample = std::ranges::find_if(result.instructions, [](u64 word) {
+            return Shader::Maxwell::Decode(word) == Shader::Maxwell::Opcode::TEX_b;
+        });
+        REQUIRE(sample != result.instructions.end());
+        REQUIRE(sample - result.instructions.begin() >= 4);
+        REQUIRE(sample + 1 != result.instructions.end());
+        for (u32 i = 0; i < 4; ++i) {
+            const u64 copy = *(sample - 4 + i);
+            CHECK((copy & 255) == (i < 2 ? 250 : 244) + i);
+            CHECK(((copy >> 20) & 255) == reg(i < 2 ? 24 : 32) + i % 2);
+        }
+        CHECK((*(sample + 1) & 255) == reg(16));
+        CHECK(((*(sample + 1) >> 20) & 255) == 250);
+    }
+}
+
+TEST_CASE("Ampere TEX.B accounts for split and packed register spans",
+          "[video_core][ampere][tex_pressure]") {
+    using Shader::Ampere::PrepareRegisterPressure;
+    // RGBA, split destinations R210 and R214. Distinct quartets are borrowed.
+    Instruction tex{{0x08d27361, 0x3800000c, 0x011e0fd6, 0x10014200}};
+    auto saved = PrepareRegisterPressure(tex, 208);
+    REQUIRE(saved.valid);
+    CHECK(saved.instruction.Bits(16, 8) == 206);
+    CHECK(saved.instruction.Bits(64, 8) == 202);
+    // Splitting a pair at a quartet boundary cannot be remapped as one register.
+    tex.words[2] |= 1;
+    CHECK_FALSE(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[2] |= 1U << 15; // FP16 fits a pair in one register.
+    CHECK(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[2] |= 255;
+    CHECK(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[2] &= ~(1U << 15);
+    CHECK_FALSE(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[0] = 0xd3087361; // coordinate pair crosses a borrowed quartet
+    CHECK_FALSE(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[0] = 0xff087361; // RZ coordinates
+    tex.words[1] = 0x380000d3; // handle and LOD cross a borrowed quartet
+    CHECK_FALSE(PrepareRegisterPressure(tex, 208).valid);
+    tex.words[1] = 0x380000d2;
+    saved = PrepareRegisterPressure(tex, 208);
+    REQUIRE(saved.valid);
+    CHECK(saved.instruction.Bits(24, 8) == 255);
+    CHECK(saved.instruction.Bits(32, 8) == 206);
+}
+
+TEST_CASE("Ampere floating comparisons preserve register and immediate sources under pressure",
+          "[video_core][ampere][tex_pressure]") {
+    using Shader::Ampere::PrepareRegisterPressure;
+    constexpr Instruction uniform{{0x00027c02, 5, 0x08000f00, 0x000fe200}};
+    constexpr std::array operations{
+        Instruction{{0x66bf720a, 0x000000ff, 0x0381b200, 0x040fe200}}, // FSET with RZ
+        Instruction{{0xbed3720a, 0x000000c8, 0x0381b200, 0x001fca00}}, // FSET with R200
+        Instruction{{0xb4d77809, 0x358637bd, 0x07810000, 0x000fe200}}, // FMNMX
+        Instruction{{0x3bed780a, 0x3f000000, 0x0381e000, 0x000fe400}}, // FSET
+        Instruction{{0xe2e27809, 0x358637bd, 0x07810000, 0x000fe200}}, // in-place FMNMX
+    };
+    for (const auto& op : operations) {
+        CAPTURE(op.words);
+        const auto saved = PrepareRegisterPressure(op, 180);
+        REQUIRE(saved.valid);
+        CHECK(saved.instruction.Bits(16, 8) < 180);
+        CHECK(saved.instruction.Bits(24, 8) < 180);
+        if (op.Bits(32, 8) == 200) {
+            CHECK(saved.instruction.Bits(32, 8) < 180);
+        } else {
+            CHECK(saved.instruction.words[1] == op.words[1]);
+        }
+        if (op.Bits(16, 8) == op.Bits(24, 8)) {
+            CHECK(saved.instruction.Bits(16, 8) == saved.instruction.Bits(24, 8));
+        }
+        const auto lowered = Shader::Ampere::LowerToMaxwellWith(std::array{uniform, op, EXIT}, 36);
+        INFO(lowered.error);
+        CHECK(static_cast<bool>(lowered));
+    }
+}
+
+TEST_CASE("Ampere bound image reductions keep the data width and layer", "[video_core][ampere]") {
+    // @P0 SURED.D.2D.MAX.U64 [R0], R2, c[0][0x80].
+    const Instruction wide{{0x0000059f, 0x60002002, 0x0110e400, 0x0001e200}};
+    const auto result = LowerToMaxwell(std::array{wide, EXIT});
+    REQUIRE(static_cast<bool>(result));
+    REQUIRE(result.required_texture_buffer == 0);
+    const auto word = result.instructions.front();
+    CHECK(Shader::Maxwell::Decode(word) == Shader::Maxwell::Opcode::SURED);
+    CHECK((word & 0xffff) == 2);
+    CHECK(((word >> 16) & 15) == 0);
+    CHECK(((word >> 20) & 7) == 2);
+    CHECK(((word >> 24) & 7) == 2);
+    CHECK(((word >> 33) & 7) == 3);
+    CHECK(((word >> 36) & 0x1fff) == 0x20);
+    auto invalid = wide;
+    invalid.words[1] |= 1;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT})));
+    invalid = wide;
+    invalid.words[2] ^= 0x200;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{invalid, EXIT})));
+
+    const Instruction layered{{0x0c00759f, 0x80002a0a, 0x0090e000, 0x0001e400}};
+    const auto array = LowerToMaxwell(std::array{layered, EXIT});
+    REQUIRE(static_cast<bool>(array));
+    CHECK(((array.instructions.front() >> 33) & 7) == 4);
+    CHECK(((array.instructions.front() >> 20) & 7) == 0);
+}
+
+TEST_CASE("Ampere wrapped high-word shifts and uniform-address atomic OR", "[video_core][ampere]") {
+    for (const u32 shift : {0U, 8U, 31U, 32U, 63U}) {
+        const Instruction shr{{0xff0d7819, shift, 0x00011e0d, 0x008fc800}};
+        const auto result = LowerToMaxwell(std::array{shr, EXIT});
+        REQUIRE(static_cast<bool>(result));
+        const u64 word = result.instructions.front();
+        CHECK(((word >> 8) & 255) == 13);
+        CHECK(((word >> 20) & 0x7ffff) == (shift & 31));
+    }
+    const Instruction global_or{{0xff0079a8, 0x000000ff, 0x0b1ee146, 0x000f6600}};
+    const auto result = LowerToMaxwell(std::array{global_or, EXIT});
+    REQUIRE(static_cast<bool>(result));
+    CHECK(((result.instructions.front() >> 52) & 15U) == 6);
+    CHECK(((result.instructions.front() >> 20) & 255U) == 255);
+    auto unsupported = global_or;
+    unsupported.words[2] ^= 1U << 23;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{unsupported, EXIT})));
+}
+
+TEST_CASE("Ampere predicated REDUX ballots the contributors and restores P6", "[video_core][ampere]") {
+    for (const u32 predicate : {0U, 6U, 8U, 14U}) {
+        const Instruction reduce{{0x070403c4 | (predicate << 12), 0, 0x4000, 0x000e6200}};
+        const auto result = LowerToMaxwell(std::array{reduce, EXIT});
+        REQUIRE(static_cast<bool>(result));
+        bool ballot{}, restore{};
+        for (const u64 word : result.instructions) {
+            if ((word >> 52) == 0x50d) {
+                CHECK(((word >> 39) & 15) == predicate);
+                CHECK(((word >> 45) & 7) == 6);
+                ballot = true;
+            }
+            if (ballot && (word >> 52) == 0x38f) {
+                CHECK(((word >> 20) & 127) == 64);
+                restore = true;
+            }
+        }
+        CHECK(ballot);
+        CHECK(restore);
+    }
+}
+
+TEST_CASE("NVN2 mesh reads distinguish the output attributes from the task payload",
+          "[video_core][ampere]") {
+    const Instruction read{{0x12087923, 0x00018000, 0x0000f800, 0x000fe600}};
+    const auto output = LowerToMaxwell(std::array{read, EXIT});
+    REQUIRE(static_cast<bool>(output));
+    auto input_read = read;
+    input_read.words[2] &= ~0x8000U;
+    const auto input = LowerToMaxwell(std::array{input_read, EXIT});
+    REQUIRE(static_cast<bool>(input));
+    REQUIRE(input.instructions.size() == output.instructions.size());
+    size_t changed = 0;
+    for (size_t i = 0; i < input.instructions.size(); ++i) {
+        const u64 delta = input.instructions[i] ^ output.instructions[i];
+        if (delta == 0) continue;
+        CHECK(delta == (u64{1} << 47));
+        ++changed;
+    }
+    CHECK(changed == 1);
+    auto map_read = read;
+    map_read.words[2] &= ~0x3000U;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{map_read, EXIT})));
+}
+
+TEST_CASE("NVN2 mesh material instructions retain operands under register pressure",
+          "[video_core][ampere]") {
+    const Instruction match{{0x1c0873a1, 0, 0x000e8000, 0x000e2200}};
+    const Instruction multiply{{0x070d84a4, 2, 0x0f8e020d, 0x000fc600}};
+    const Instruction gradient{{0x2852736d, 0x28000020, 0x001e0f3c, 0x10014200}};
+    const auto matched = LowerToMaxwell(std::array{match, EXIT});
+    REQUIRE(static_cast<bool>(matched));
+    const auto guarded = LowerToMaxwell(std::array{multiply, EXIT});
+    REQUIRE(static_cast<bool>(guarded));
+    const auto sampled = LowerToMaxwell(std::array{gradient, EXIT});
+    REQUIRE(static_cast<bool>(sampled));
+    CHECK(std::ranges::any_of(sampled.instructions, [](u64 word) {
+        return (word >> 52) == 0xde7 &&
+               Shader::Maxwell::Decode(word) == Shader::Maxwell::Opcode::TXD_b &&
+               ((word >> 8) & 255) == 40 && ((word >> 20) & 255) == 32;
+    }));
+    auto bad = gradient;
+    bad.words[1] |= 1U << 8;
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(std::array{bad, EXIT})));
+    auto high = gradient;
+    high.words[0] = (high.words[0] & 0xffffU) | 0xe0d00000U;
+    high.words[1] = (high.words[1] & ~255U) | 212U;
+    const auto preserved = Shader::Ampere::PrepareRegisterPressure(high, 192);
+    REQUIRE(preserved.valid);
+    CHECK(preserved.instruction.Bits(24, 8) < 192);
+    CHECK(preserved.instruction.Bits(32, 8) < 192);
+    CHECK(preserved.instruction.Bits(16, 8) < 192);
+    CHECK(preserved.instruction.Bits(64, 8) == 60);
+}
+
+TEST_CASE("NVN2 material loads use the guard and the complete GPU address",
+          "[video_core][ampere]") {
+    constexpr u32 literal = static_cast<u32>(Shader::HandleOp::Immediate);
+    std::array program{literal, 1U, literal, 0x334002c4U, literal, 0x83U,
+                       static_cast<u32>(Shader::HandleOp::NativeWord), literal, 0x12000000U,
+                       static_cast<u32>(Shader::HandleOp::Or)};
+    const auto unused = [](u32, u32) { return 0U; };
+    const auto read = +[](u64 addr) -> u32 {
+        CHECK(addr == 0x83334002c4ULL);
+        return 0x10a1;
+    };
+    CHECK(Shader::EvaluateHandleProgram(program, unused, unused, 0, read) == 0x120010a1U);
+    CHECK_FALSE(Shader::EvaluateHandleProgram(program, unused, unused).has_value());
+    program[1] = 0;
+    const auto forbidden = +[](u64) -> u32 { FAIL("bypassed global load"); return 0; };
+    CHECK(Shader::EvaluateHandleProgram(program, unused, unused, 0, forbidden) == 0x12000000U);
+}
+
 } // namespace

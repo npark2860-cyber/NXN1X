@@ -59,8 +59,44 @@ add_library(shader_recompiler STATIC
     frontend/ir/type.h
     frontend/ir/value.cpp
     frontend/ir/value.h
+    frontend/ampere/control_flow.cpp
+    frontend/ampere/control_flow.h
+    frontend/ampere/decode.cpp
+    frontend/ampere/decode.h
+    frontend/ampere/emit.cpp
+    frontend/ampere/emit.h
+    frontend/ampere/emit_conversion.cpp
+    frontend/ampere/emit_double.cpp
+    frontend/ampere/emit_float.cpp
+    frontend/ampere/emit_global.cpp
+    frontend/ampere/emit_half.cpp
+    frontend/ampere/emit_image.cpp
+    frontend/ampere/emit_impl.h
+    frontend/ampere/emit_integer.cpp
+    frontend/ampere/emit_memory.cpp
+    frontend/ampere/emit_stage_io.cpp
+    frontend/ampere/emit_tensor.cpp
+    frontend/ampere/emit_texture.cpp
+    frontend/ampere/emit_uniform.cpp
+    frontend/ampere/emit_warp.cpp
+    frontend/ampere/errors.cpp
+    frontend/ampere/errors.h
+    frontend/ampere/flow_verify.cpp
+    frontend/ampere/flow_verify.h
     frontend/ampere/lower_to_maxwell.h
+    frontend/ampere/native_program.cpp
+    frontend/ampere/native_program.h
+    frontend/ampere/operands.cpp
+    frontend/ampere/operands.h
     frontend/ampere/program_override.h
+    frontend/ampere/semantics_analysis.cpp
+    frontend/ampere/semantics_analysis.h
+    frontend/ampere/structured_control_flow.cpp
+    frontend/ampere/structured_control_flow.h
+    frontend/ampere/translate_program.cpp
+    frontend/ampere/translate_program.h
+    frontend/ampere/translate_direct.cpp
+    frontend/ampere/translate_direct.h
     frontend/ampere/program_address_map.h
     frontend/maxwell/control_flow.cpp
     frontend/maxwell/control_flow.h
@@ -183,6 +219,7 @@ add_library(shader_recompiler STATIC
     ir_opt/global_memory_to_storage_buffer_pass.cpp
     ir_opt/identity_removal_pass.cpp
     ir_opt/layer_pass.cpp
+    ir_opt/lower_directed_rounding.cpp
     ir_opt/lower_fp16_to_fp32.cpp
     ir_opt/lower_fp64_to_fp32.cpp
     ir_opt/lower_int64_to_int32.cpp

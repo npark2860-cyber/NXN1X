@@ -34,6 +34,7 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/native_program.h"
 #include "shader_recompiler/frontend/ampere/trap_guards.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/ampere/program_address_map.h"
@@ -246,6 +247,17 @@ bool GenericEnvironment::IsNativeProgram() const {
     return native_source_size != 0 || Shader::Ampere::HasNativeAddressMap(code);
 }
 
+bool GenericEnvironment::IsDirectNativeProgram() const {
+    return lowered_native != nullptr && !lowered_native->direct.empty();
+}
+
+std::span<const Shader::Ampere::Instruction> GenericEnvironment::NativeInstructions() const {
+    if (!IsDirectNativeProgram()) {
+        return {};
+    }
+    return lowered_native->direct;
+}
+
 bool GenericEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
     if (!IsNativeProgram()) {
         return true; // Shader::Environment default: Switch 1 programs are unchanged
@@ -356,7 +368,7 @@ bool GenericEnvironment::HasNativeInstructions() const {
 }
 
 bool FileEnvironment::HasNativeInstructions() const {
-    return Shader::Ampere::HasNativeAddressMap(code);
+    return IsNativeProgram();
 }
 
 u64 GenericEnvironment::CalculateHash() const {
@@ -369,6 +381,11 @@ u64 GenericEnvironment::CalculateHash() const {
 void GenericEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
+
+// NVN2 binding records use bit 63 for indirect pointers. Direct keys have a constant
+// bank in bits 32..39. Tag table fetches in the unused non-pointer range, so old
+// recipes and the Switch 1 serialization stay byte-for-byte compatible.
+static constexpr u64 BufferFetchTag = u64{1} << 62;
 
 void GenericEnvironment::Serialize(std::ostream& file) const {
     const u64 code_size{static_cast<u64>(CachedSizeBytes())};
@@ -422,12 +439,17 @@ void GenericEnvironment::Serialize(std::ostream& file) const {
     if (Settings::CurrentProgramIsSwitch2()) {
         // Switch 2 titles only (their cache files are their own): storage pointer answers of
         // native programs and the mesh state of task and mesh programs.
-        const u64 num_storage_pointer_types{static_cast<u64>(storage_pointer_types.size())};
+        const u64 num_storage_pointer_types{storage_pointer_types.size() + nvn2_buffer_fetches.size()};
         file.write(reinterpret_cast<const char*>(&num_storage_pointer_types),
                    sizeof(num_storage_pointer_types));
         for (const auto& [key, type] : storage_pointer_types) {
             file.write(reinterpret_cast<const char*>(&key), sizeof(key))
                 .write(reinterpret_cast<const char*>(&type), sizeof(type));
+        }
+        for (const auto& [program, scalar] : nvn2_buffer_fetches) {
+            const u64 key = BufferFetchTag | program;
+            file.write(reinterpret_cast<const char*>(&key), sizeof(key))
+                .write(reinterpret_cast<const char*>(&scalar), sizeof(scalar));
         }
         if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
             file.write(reinterpret_cast<const char*>(&mesh_registers), sizeof(mesh_registers))
@@ -656,12 +678,20 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(
                                                            return ReadTrapGuardConstant(bank, offset);
                                                        })))
         throw Shader::Ampere::TrapGuardError{};
+    // NVN2 only. The environment opts in for the first attempt and leaves the
+    // source unset on a clean Maxwell retry. Both attempts verify the traps.
+    if (!gpu_memory && NativeFrontendMode() == NativeFrontend::DirectFirst) {
+        if (auto direct = RescueNativeCode(native, native_header_size, verified_traps, {})) {
+            return direct;
+        }
+    }
     const auto tessellation_stage = stage == Shader::Stage::TessellationControl
                                        ? Shader::Ampere::TessellationStage::Control
                                    : stage == Shader::Stage::TessellationEval
                                        ? Shader::Ampere::TessellationStage::Evaluation
                                        : Shader::Ampere::TessellationStage::None;
     const NativeLoweringInputs inputs{.geometry = geometry_stage,
+                                      .compute = stage == Shader::Stage::Compute,
                                       .tessellation_stage = tessellation_stage,
                                       .native_code_address = program_base + native_header_size};
     Shader::Ampere::LoweredProgram lowered = LowerNativeProgram(native, inputs);
@@ -705,6 +735,11 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(
                     LOG_ERROR(Shader, "Cannot write native shader header {}", header_path.string());
                 }
             }
+        }
+    }
+    if (!lowered && NativeFrontendMode() == NativeFrontend::Rescue) {
+        if (auto rescued = RescueNativeCode(native, native_header_size, verified_traps, lowered.error)) {
+            return rescued;
         }
     }
     if (!lowered) {
@@ -1175,19 +1210,35 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
         file.read(reinterpret_cast<char*>(&num_storage_pointer_types),
                   sizeof(num_storage_pointer_types));
         for (size_t i = 0; i < num_storage_pointer_types; ++i) {
-            u64 key;
-            u8 value;
+            u64 key{};
+            u8 value{};
             file.read(reinterpret_cast<char*>(&key), sizeof(key))
                 .read(reinterpret_cast<char*>(&value), sizeof(value));
-            storage_pointer_types.emplace(key, value);
+            if ((key & ~u64{0xffffffff}) == BufferFetchTag) {
+                if (!file || (stage != Shader::Stage::Compute && stage != Shader::Stage::Mesh) ||
+                    value > static_cast<u8>(Shader::TexelScalar::Sint)) {
+                    throw Shader::RuntimeError("Invalid NVN2 buffer fetch record");
+                }
+                nvn2_buffer_fetches.emplace(static_cast<u32>(key), static_cast<Shader::TexelScalar>(value));
+            } else {
+                storage_pointer_types.emplace(key, value);
+            }
         }
         if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
             file.read(reinterpret_cast<char*>(&mesh_registers), sizeof(mesh_registers))
                 .read(reinterpret_cast<char*>(&mesh_primitive_header),
                       sizeof(mesh_primitive_header));
         }
+        // Only Switch 2 recipes can contain a direct Ampere program.
+        if (Shader::Ampere::HasDirectContainer(code)) {
+            auto kept = Shader::Ampere::Parse(code);
+            if (kept) {
+                direct_code = std::move(kept.Value().program.code);
+            }
+            direct_unreadable = !kept || direct_code.empty();
+        }
     }
-    const bool native = Shader::Ampere::HasNativeAddressMap(code);
+    const bool native = IsNativeProgram();
     if (stage == Shader::Stage::Compute && native) {
         initial_offset = sizeof(sph);
     }
@@ -1207,7 +1258,15 @@ u32 FileEnvironment::TranslateProgramAddress(u32 address) const {
 }
 
 bool FileEnvironment::IsNativeProgram() const {
-    return Shader::Ampere::HasNativeAddressMap(code);
+    return Shader::Ampere::HasNativeAddressMap(code) || IsDirectNativeProgram();
+}
+
+bool FileEnvironment::IsDirectNativeProgram() const {
+    return !direct_code.empty() || direct_unreadable;
+}
+
+std::span<const Shader::Ampere::Instruction> FileEnvironment::NativeInstructions() const {
+    return direct_code;
 }
 
 std::vector<std::pair<u32, u32>> FileEnvironment::NullStoragePointerSlots() const {
@@ -1221,7 +1280,7 @@ std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
 /// Recorded classification of the constant buffer word at `index`/`offset` as a storage buffer
 /// pointer. Without a record, throws.
 bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
-    if (!Shader::Ampere::HasNativeAddressMap(code)) {
+    if (!IsNativeProgram()) {
         return true;
     }
     const auto it = storage_pointer_types.find(MakeCbufKey(index, offset));
@@ -1233,7 +1292,7 @@ bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
 
 /// Same as IsCbufStorageBufferPointer for a pointer read through an indirect table.
 bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) {
-    if (!Shader::Ampere::HasNativeAddressMap(code)) {
+    if (!IsNativeProgram()) {
         return true;
     }
     const auto it = storage_pointer_types.find(MakeIndirectCbufKey(index, offset, indirect));
@@ -1259,10 +1318,40 @@ u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     return it->second;
 }
 
+// NVN2 records can predate a change in where the translator obtains the
+// sampler. As in eden_q_texture, only the texture ID selects the view.
+// Keep the exact match fast path and reject ambiguous historical records.
+template <typename T>
+static std::optional<T> Nvn2TextureMetadata(const ::Common::unordered_map<u32, T>& entries,
+                                            u32 handle, T unbound) {
+    constexpr u32 texture_mask = 0xfffff;
+    const u32 id = handle & texture_mask;
+    if (id == 0) {
+        return unbound;
+    }
+    std::optional<T> found;
+    for (const auto& [key, value] : entries) {
+        if ((key & texture_mask) != id) {
+            continue;
+        }
+        if (found && *found != value) {
+            return std::nullopt;
+        }
+        found = value;
+    }
+    return found;
+}
+
 /// Recorded texture type of `handle`. Without a record, throws.
 Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
     const auto it{texture_types.find(handle)};
     if (it == texture_types.end()) {
+        if (IsNativeProgram()) {
+            if (const auto value = Nvn2TextureMetadata(
+                    texture_types, handle, Shader::TextureType::Color2D)) {
+                return *value;
+            }
+        }
         throw Shader::LogicError("Uncached read texture type");
     }
     return it->second;
@@ -1272,6 +1361,12 @@ Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
 Shader::TexturePixelFormat FileEnvironment::ReadTexturePixelFormat(u32 handle) {
     const auto it{texture_pixel_formats.find(handle)};
     if (it == texture_pixel_formats.end()) {
+        if (IsNativeProgram()) {
+            if (const auto value = Nvn2TextureMetadata(
+                    texture_pixel_formats, handle, Shader::TexturePixelFormat::A8B8G8R8_UNORM)) {
+                return *value;
+            }
+        }
         throw Shader::LogicError("Uncached read texture pixel format");
     }
     return it->second;

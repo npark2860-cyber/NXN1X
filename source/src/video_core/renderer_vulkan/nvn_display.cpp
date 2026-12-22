@@ -23,6 +23,7 @@
 #include "common/dlss_fg_setting.h"
 #include "video_core/renderer_vulkan/dlss_nr_status.h"
 #include "video_core/renderer_vulkan/nvn_dlss_nr.h"
+#include "video_core/renderer_vulkan/nvn_streamline.h"
 #endif
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -44,6 +45,7 @@ struct State {
     vk::Image image;
     vk::ImageView view;
     VkImage active_image{};
+    bool super_resolved{};
     VkImageView active_view{};
     u32 width{};
     u32 height{};
@@ -144,10 +146,14 @@ void MakeImage(const Device& device, MemoryAllocator& allocator, u32 width, u32 
     LOG_INFO(Render_Vulkan, "NVN output: copy image {}x{}, VkFormat {}", width, height, static_cast<u32>(format));
 }
 
+thread_local const FramebufferTextureInfo* tl_override{};   // mkhl (OverrideFrame)
 } // namespace
 
 std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocator& allocator, Scheduler& scheduler,
                                             const Tegra::FramebufferConfig& config) {
+    if (tl_override) {
+        return *tl_override;
+    }
     g.device = &device;
     g.scheduler = &scheduler;
     if (!g.thread.joinable()) {
@@ -173,11 +179,12 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
         VkImageView shown_view = *g.view;
         u32 shown_width = g.width;
         u32 shown_height = g.height;
+        u64 source_tick{};
         bool handled_by_dlss_nr = false;
 #if defined(_WIN32) && defined(ARCHITECTURE_arm64)
         handled_by_dlss_nr = NvnDlssNr::ProcessDisplayFrame(
             device, scheduler, src, *g.image, *g.view, g.width, g.height, g.format, g.fresh,
-            config.nvn_ticket, shown_image, shown_view, shown_width, shown_height);
+            config.nvn_ticket, shown_image, shown_view, shown_width, shown_height, source_tick);
 #endif
         if (!handled_by_dlss_nr) {
             scheduler.Record([src, dst = *g.image, width = g.width, height = g.height,
@@ -241,7 +248,12 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
         g.active_width = shown_width;
         g.active_height = shown_height;
         g.copied_ticket = config.nvn_ticket;
-        g.copied_now.push_back({scheduler.CurrentTick(), config.nvn_ticket});
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+        g.super_resolved = Settings::CurrentProgramIsSwitch2() &&
+                           NvnStreamline::SuperResolved(config.nvn_ticket);
+#endif
+        g.copied_now.push_back(
+            {source_tick ? source_tick : scheduler.CurrentTick(), config.nvn_ticket});
         ++g.copies;
     } else if (g.image) {
 #if defined(_WIN32) && defined(ARCHITECTURE_arm64)
@@ -255,6 +267,12 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
         }
 #endif
     }
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    // The applet pass acquires the picture before the display pass selects its pipeline.
+    const bool dlss = g.super_resolved || (g.active_image && g.active_image != *g.image);
+    VideoCommon::DlssDisplay::processed_ticket.store(
+        dlss && Settings::CurrentProgramIsSwitch2() ? config.nvn_ticket : 0, std::memory_order_relaxed);
+#endif
     g.last_use_tick = scheduler.CurrentTick();
     return FramebufferTextureInfo{
         .image = g.active_image ? g.active_image : *g.image,
@@ -267,6 +285,16 @@ std::optional<FramebufferTextureInfo> Frame(const Device& device, MemoryAllocato
 }
 
 void Finish(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    // Applet capture can record a copy before the window is hidden or the
+    // present manager stops. In that case there was no present to flush it.
+    // Queue the signal on the GPU thread before publishing its tick to the
+    // release thread. One submission covers all copies in the current batch.
+    // A split copy may already have signalled while the composite still needs a flush.
+    if (!g.copied_now.empty() && (g.copied_now.back().tick == g.scheduler->CurrentTick() ||
+                                  g.last_use_tick == g.scheduler->CurrentTick())) {
+        g.scheduler->Flush();
+    }
+
     std::vector<u64> now;
     {
         std::scoped_lock lock{g.mutex};
@@ -293,11 +321,18 @@ void Finish(std::span<const Tegra::FramebufferConfig> framebuffers) {
     }
 }
 
+void OverrideFrame(const FramebufferTextureInfo* info) {
+    tl_override = info;
+}
+
 u64 Generation() {
     return g.generation.load(std::memory_order_relaxed);
 }
 
 void Shutdown() {
+#if defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    VideoCommon::DlssDisplay::processed_ticket.store(0, std::memory_order_relaxed);
+#endif
     if (g.thread.joinable()) {
         g.thread.request_stop();
         g.thread.join();
@@ -307,8 +342,12 @@ void Shutdown() {
         std::scoped_lock lock{g.mutex};
         left.swap(g.releases);
     }
-    // The renderer drains pending copies before this on a composite failure.
-    // Do not allocate a second queue or return tickets before GPU completion.
+    // If stop won the race with the release thread, Flush may still be queued
+    // on the CPU. Device idle only covers work already submitted to the driver.
+    if (!left.empty()) {
+        g.scheduler->WaitWorker();
+    }
+    // The renderer drains unqueued copies separately on a composite failure.
     if (g.device != nullptr) {
         void(g.device->GetLogical().WaitIdle());
     }

@@ -82,7 +82,7 @@ spv::ImageFormat GetImageFormat(ImageFormat format) {
 }
 
 Id ImageType(EmitContext& ctx, const ImageDescriptor& desc, Id sampled_type) {
-    const spv::ImageFormat format{GetImageFormat(desc.format)};
+    const spv::ImageFormat format{desc.is_atomic64 ? spv::ImageFormat::R64ui : GetImageFormat(desc.format)};
     switch (desc.type) {
     case TextureType::Color1D:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, 2, format);
@@ -719,7 +719,18 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
     }();
     const bool is_sw2 = Settings::CurrentProgramIsSwitch2() ||
                         ((Settings::GetCurrentProgramID() >> 56) == 0x04);
-    local_memory = (is_sw2 && zero_local_cfg)
+    const bool zero_local = is_sw2 && zero_local_cfg;
+    // Track first writes to large NVN2 compute scratch arrays. One bit
+    // per word keeps untouched reads zero without clearing every word.
+    if (zero_local && stage == Stage::Compute && num_elements >= 32) {
+        const Id mask_type{TypeArray(U32[1], Const(Common::DivCeil(num_elements, 32U)))};
+        const Id mask_pointer{TypePointer(spv::StorageClass::Private, mask_type)};
+        local_written = AddGlobalVariable(mask_pointer, spv::StorageClass::Private, ConstantNull(mask_type));
+        if (profile.supported_spirv >= 0x00010400) {
+            interfaces.push_back(local_written);
+        }
+    }
+    local_memory = zero_local && !Sirit::ValidId(local_written)
                        ? AddGlobalVariable(pointer, spv::StorageClass::Private, ConstantNull(type))
                        : AddGlobalVariable(pointer, spv::StorageClass::Private);
     if (profile.supported_spirv >= 0x00010400) {
@@ -1098,7 +1109,65 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     }
     using WordPointer = std::function<Id(u32)>;
     using GmemAccess = std::function<void(const WordPointer&)>;   // ends in a return
-    const auto gmem_lookup{[&](Id addr, const GmemAccess& access_words) {
+    Id find_range{};
+    if (gmem) {
+        const Id table{ssbos[*gmem].U32};
+        const auto word{[&](Id index) {
+            return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, table, zero, index));
+        }};
+        find_range = OpFunction(U32[1], spv::FunctionControlMask::MaskNone, TypeFunction(U32[1], U64));
+        const Id address{OpFunctionParameter(U64)};
+        AddLabel();
+        const Id ptr{TypePointer(spv::StorageClass::Function, U32[1])};
+        const Id begin{AddLocalVariable(ptr, spv::StorageClass::Function)};
+        const Id end{AddLocalVariable(ptr, spv::StorageClass::Function)};
+        const Id count{word(Const(6U))};
+        const Id root{word(Const(7U))};
+        const Id fast{OpLogicalAnd(U1, OpINotEqual(U1, root, zero),
+                                   OpULessThan(U1, address, Constant(U64, u64{1} << 40)))};
+        const Id page{OpUConvert(U32[1], OpShiftRightLogical(U64, address, Const(16U)))};
+        const Id setup{OpLabel()};
+        const Id lookup{OpLabel()};
+        const Id loop{OpLabel()};
+        const Id body{OpLabel()};
+        const Id next{OpLabel()};
+        const Id done{OpLabel()};
+        OpStore(begin, zero);
+        OpStore(end, count);
+        OpSelectionMerge(setup, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(fast, lookup, setup);
+        AddLabel(lookup);
+        const Id top{OpShiftRightLogical(U32[1], page, Const(8U))};
+        const Id leaf{word(OpIAdd(U32[1], root, top))};
+        const Id sub{OpIMul(U32[1], OpBitwiseAnd(U32[1], page, Const(255U)), Const(2U))};
+        const Id slot{OpIAdd(U32[1], leaf, sub)};
+        OpStore(begin, word(slot));
+        OpStore(end, word(OpIAdd(U32[1], slot, Const(1U))));
+        OpBranch(setup);
+        AddLabel(setup);
+        OpBranch(loop);
+        AddLabel(loop);
+        const Id lo{OpLoad(U32[1], begin)};
+        const Id hi{OpLoad(U32[1], end)};
+        const Id more{OpULessThan(U1, OpIAdd(U32[1], lo, Const(1U)), hi)};
+        OpLoopMerge(done, next, spv::LoopControlMask::DontUnroll);
+        OpBranchConditional(more, body, done);
+        AddLabel(body);
+        const Id mid{OpShiftRightLogical(U32[1], OpIAdd(U32[1], lo, hi), Const(1U))};
+        const Id entry{OpIMul(U32[1], mid, Const(8U))};
+        const Id start{OpBitcast(U64, OpCompositeConstruct(U32[2], word(entry),
+                                                word(OpIAdd(U32[1], entry, Const(1U)))))};
+        const Id lower{OpULessThanEqual(U1, start, address)};
+        OpStore(begin, OpSelect(U32[1], lower, mid, lo));
+        OpStore(end, OpSelect(U32[1], lower, hi, mid));
+        OpBranch(next);
+        AddLabel(next);
+        OpBranch(loop);
+        AddLabel(done);
+        OpReturnValue(lo);
+        OpFunctionEnd();
+    }
+    const auto gmem_lookup{[&](Id addr, const GmemAccess& access_words, u32 load_bytes = 0) {
         const Id table{ssbos[*gmem].U32};
         const auto word{[&](Id index) {
             return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, table, zero, index));
@@ -1107,14 +1176,57 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             return OpBitcast(U64, OpCompositeConstruct(U32[2], word(OpIAdd(U32[1], entry, Const(w))),
                                                        word(OpIAdd(U32[1], entry, Const(w + 1)))));
         }};
-        Id index{Const(0U)};   // the last entry whose start is at or below the address (entry 0 starts at 0)
-        for (u32 step = 1U << (GMEM_MAP_ENTRIES_LOG2 - 1); step != 0; step >>= 1) {   // (the table's size: shader_info.h)
-            const Id candidate{OpIAdd(U32[1], index, Const(step))};
-            const Id start{u64_at(OpIMul(U32[1], candidate, Const(8U)), 0)};
-            index = OpSelect(U32[1], OpULessThanEqual(U1, start, addr), candidate, index);
+        // Only map-first Switch 2 read-only compute loads supply load_bytes.
+        // Full pages have a parallel physical base at the same index plus
+        // stride. Other pages, old tables, and misaligned reads use the
+        // existing exact range search and bounded descriptor fallback.
+        if (load_bytes) {
+            const Id stride{word(Const(4U))};
+            const Id root{word(Const(7U))};
+            const Id lookup{OpLabel()};
+            const Id fallback{OpLabel()};
+            const Id direct{OpLabel()};
+            const Id resume{OpLabel()};
+            const Id eligible{OpLogicalAnd(U1, OpINotEqual(U1, stride, zero),
+                                           OpULessThan(U1, addr, Constant(U64, u64{1} << 40)))};
+            OpSelectionMerge(fallback, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(eligible, lookup, fallback);
+            AddLabel(lookup);
+            const Id page{OpUConvert(U32[1], OpShiftRightLogical(U64, addr, Const(16U)))};
+            const Id top{OpShiftRightLogical(U32[1], page, Const(8U))};
+            const Id leaf{word(OpIAdd(U32[1], root, top))};
+            const Id sub{OpIMul(U32[1], OpBitwiseAnd(U32[1], page, Const(255U)), Const(2U))};
+            const Id slot{OpIAdd(U32[1], leaf, sub)};
+            const Id device{u64_at(OpIAdd(U32[1], slot, stride), 0)};
+            const Id low{OpBitwiseAnd(U32[1], OpUConvert(U32[1], addr), Const(load_bytes - 1))};
+            const Id mapped{OpINotEqual(U1, device, Constant(U64, u64{0}))};
+            const Id valid{OpLogicalAnd(U1, mapped, OpIEqual(U1, low, zero))};
+            OpSelectionMerge(resume, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(valid, direct, resume);
+            AddLabel(direct);
+            const Id offset{OpBitwiseAnd(U64, addr, Constant(U64, u64{65535}))};
+            const Id pointer{OpIAdd(U64, device, offset)};
+            const Id value_type{U32[load_bytes / 4]};
+            const Id pointer_type{load_bytes == 4 ? psb_u32 :
+                TypePointer(spv::StorageClass::PhysicalStorageBuffer, value_type)};
+            OpReturnValue(OpLoad(value_type, OpConvertUToPtr(pointer_type, pointer),
+                                 spv::MemoryAccessMask::Aligned, load_bytes));
+            AddLabel(resume);
+            OpBranch(fallback);
+            AddLabel(fallback);
         }
+        const Id index{OpFunctionCall(U32[1], find_range, addr)};
         const Id entry{OpIMul(U32[1], index, Const(8U))};
-        const Id in_pool{OpULessThan(U1, addr, u64_at(entry, 2))};
+        const Id lower{OpULessThanEqual(U1, u64_at(entry, 0), addr)};
+        const Id end{u64_at(entry, 2)};
+        Id in_pool{OpLogicalAnd(U1, lower, OpULessThan(U1, addr, end))};
+        if (load_bytes) {
+            // A direct physical load must fit wholly in one contiguous mapping.
+            // Defer partial and unaligned records to the bounded descriptor path.
+            const Id low{OpBitwiseAnd(U32[1], OpUConvert(U32[1], addr), Const(load_bytes - 1))};
+            const Id fits{OpUGreaterThanEqual(U1, OpISub(U64, end, addr), Constant(U64, u64{load_bytes}))};
+            in_pool = OpLogicalAnd(U1, in_pool, OpLogicalAnd(U1, fits, OpIEqual(U1, low, zero)));
+        }
         const Id host{OpIAdd(U64, addr, u64_at(entry, 4))};
         const Id then_label{OpLabel()};
         const Id merge_label{OpLabel()};
@@ -1132,11 +1244,23 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     const auto psb_store{[&](Id pointer, Id value) {
         OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 4U);
     }};
+    const bool is_sw2 = Settings::CurrentProgramIsSwitch2() ||
+                        ((Settings::GetCurrentProgramID() >> 56) == 0x04);
+    // Global reads in a read-only NVN2 compute program denote guest
+    // addresses. The pool table resolves them directly, including sparse
+    // aliases. Keep the bound views as a fallback for unmapped addresses.
+    const bool read_only_map = is_sw2 && gmem && !info.native_global_bounds &&
+        stage == Stage::Compute &&
+        !info.stores_global_memory && !info.requires_coherent_global_memory &&
+        std::ranges::none_of(info.storage_buffers_descriptors, [](const auto& desc) {
+            return desc.is_written || desc.is_atomic || desc.indirect_offset != ~0U;
+        });
     const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,
-                               auto&& callback, const GmemAccess& gmem_access) {
+                               auto&& callback, const GmemAccess& gmem_access, u32 load_bytes = 0) {
         AddLabel();
-        if (gmem && gmem_access && info.native_global_bounds) {
-            gmem_lookup(addr, gmem_access);
+        const bool map_first = load_bytes && read_only_map;
+        if (gmem && gmem_access && (info.native_global_bounds || map_first)) {
+            gmem_lookup(addr, gmem_access, map_first ? load_bytes : 0);
         }
         const auto& descriptors = info.storage_buffers_descriptors;
         const size_t num_buffers = descriptors.size() - (!descriptors.empty() && descriptors.back().cbuf_index == MESH_DRAW_CBUF_INDEX);
@@ -1252,7 +1376,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                            OpULessThan(U1, addr, ssbo_end))};
                 access(index, ssbo_addr, cond);
             }
-            if (gmem_access) {
+            if (gmem_access && !map_first) {
                 gmem_lookup(addr, gmem_access);
             }
             return;
@@ -1272,29 +1396,35 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             access(index, ssbo_addr, cond);
         }
     }};
-    const bool is_sw2 = Settings::CurrentProgramIsSwitch2() ||
-                        ((Settings::GetCurrentProgramID() >> 56) == 0x04);
     static const bool gm_inline_cfg = [] {
         const char* const value = std::getenv("EDEN_NX2_GM_INLINE");
         return value == nullptr || value[0] != '0';
     }();
+    // A native fragment can read hundreds of material words. Keep the
+    // pool-table search shared instead of specializing it at every call.
+    const bool mapped_fragment = gmem && stage == Stage::Fragment;
     const auto load_ctrl = [&]() -> spv::FunctionControlMask {
         if (!is_sw2 || !gm_inline_cfg) {
             return spv::FunctionControlMask::MaskNone;
         }
-        if (stage == Stage::Task || stage == Stage::Mesh) {
+        // Specializing a split NVN2 range adds a pool lookup at every access.
+        // Sharing these searches avoids duplicating them in the driver's compiler.
+        if (gmem && stage == Stage::Compute && program.has_mapped_compute_range) {
+            return spv::FunctionControlMask::DontInline;
+        }
+        if (stage == Stage::Task || stage == Stage::Mesh || (gmem && stage == Stage::Compute)) {
             return spv::FunctionControlMask::Inline;
         }
         // RE4: inlined into every global access of a graphics stage, the helpers made its UI
         // pipelines take seconds or hang in the driver's compiler (re4_ui_shader.h)
-        if (stage == Stage::Compute || Shader::Re4UiShaderPathOn()) {
+        if (stage == Stage::Compute || mapped_fragment || Shader::Re4UiShaderPathOn()) {
             return spv::FunctionControlMask::DontInline;
         }
         return spv::FunctionControlMask::MaskNone;
     };
     const spv::FunctionControlMask non_load_ctrl =
         (is_sw2 && gm_inline_cfg && stage != Stage::Task && stage != Stage::Mesh &&
-         (stage == Stage::Compute || Shader::Re4UiShaderPathOn()))
+         (stage == Stage::Compute || mapped_fragment || Shader::Re4UiShaderPathOn()))
             ? spv::FunctionControlMask::DontInline
             : spv::FunctionControlMask::MaskNone;
     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
@@ -1339,13 +1469,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                             }
                             OpReturnValue(
                                 OpCompositeConstruct(type, std::span{words}.first(count)));
-                        }, gmem_load);
+                        }, gmem_load, load_words * 4);
             OpReturnValue(ConstantNull(type));
             OpFunctionEnd();
             return func_id;
         }
         define_body(ssbo_member, addr, element_pointer, shift,
-                    [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); }, gmem_load);
+                    [&](Id ssbo_pointer, Id, Id) { OpReturnValue(OpLoad(type, ssbo_pointer)); }, gmem_load, load_words * 4);
         OpReturnValue(ConstantNull(type));
         OpFunctionEnd();
         return func_id;
@@ -2012,11 +2142,16 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
         return;
     }
     const spv::ImageFormat format{spv::ImageFormat::Unknown};
-    image_buffer_type = TypeImage(F32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
-
-    const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
+    std::array<Id, 3> types{};
     texture_buffers.reserve(info.texture_buffer_descriptors.size());
     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
+        Id& image_buffer_type = types.at(static_cast<size_t>(desc.scalar));
+        if (!Sirit::ValidId(image_buffer_type)) {
+            const Id component = desc.scalar == TexelScalar::Uint ? U32[1]
+                           : desc.scalar == TexelScalar::Sint ? S32[1] : F32[1];
+            image_buffer_type = TypeImage(component, spv::Dim::Buffer, 0U, false, false, 1, format);
+        }
+        const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
         const Id desc_type{DescType(*this, image_buffer_type, type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
@@ -2026,6 +2161,8 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
             .id = id,
             .pointer_type = type,
             .count = desc.count,
+            .image_type = image_buffer_type,
+            .scalar = desc.scalar,
         });
         if (profile.supported_spirv >= 0x00010400) {
             interfaces.push_back(id);
@@ -2067,20 +2204,22 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
 void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_index) {
     textures.reserve(info.texture_descriptors.size());
     for (const TextureDescriptor& desc : info.texture_descriptors) {
+        const bool pool = desc.UsesNvn2Pool();
+        const u32 count = pool ? TextureDescriptor::NVN2_POOL_SIZE : desc.count;
         const Id image_type{ImageType(*this, desc)};
         const Id sampled_type{TypeSampledImage(image_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, sampled_type)};
-        const Id desc_type{DescType(*this, sampled_type, pointer_type, desc.count)};
+        const Id desc_type{DescType(*this, sampled_type, pointer_type, count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding);
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        Decorate(id, spv::Decoration::Binding, pool ? 0U : binding);
+        Decorate(id, spv::Decoration::DescriptorSet, pool ? (desc.cbuf_index == 0 ? 2U : 1U) : 0U);
         Name(id, NameOf(stage, desc, "tex"));
         textures.push_back({
             .id = id,
             .sampled_type = sampled_type,
             .pointer_type = pointer_type,
             .image_type = image_type,
-            .count = desc.count,
+            .count = count,
             .is_multisample = desc.is_multisample,
             .is_integer = desc.is_integer,
         });
@@ -2098,7 +2237,14 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
 void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index) {
     images.reserve(info.image_descriptors.size());
     for (const ImageDescriptor& desc : info.image_descriptors) {
-        const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
+        const bool wide{desc.is_atomic64};
+        if (wide) {
+            AddExtension("SPV_EXT_shader_image_int64");
+            AddCapability(spv::Capability::Int64);
+            AddCapability(spv::Capability::Int64Atomics);
+            AddCapability(spv::Capability::Int64ImageEXT);
+        }
+        const Id sampled_type{wide ? U64 : desc.is_integer ? U32[1] : F32[1]};
         const Id image_type{ImageType(*this, desc, sampled_type)};
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
         const Id desc_type{DescType(*this, image_type, pointer_type, desc.count)};
@@ -2465,10 +2611,17 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     mesh_map = DefineVariable(*this, TypeArray(U32[1], Const(mesh_map_bytes)), std::nullopt,
                               spv::StorageClass::Workgroup);
     Name(mesh_map, "isbe_map");
-    mesh_primitive_count =
-        DefineVariable(*this, U32[1], std::nullopt, spv::StorageClass::Workgroup);
-    Name(mesh_primitive_count, "isbe_primitive_count");
 
+    u32 clip_count{};
+    for (const u32 line : mesh_info.vertex_lines) {
+        const u32 index{line - static_cast<u32>(IR::Attribute::ClipDistance0)};
+        if (index < 8) {
+            clip_count = (std::max)(clip_count, index + 1);
+        }
+    }
+    if (clip_count && (as_compute || clip_count > profile.max_user_clip_distances)) {
+        throw NotImplementedException("Mesh clip distances unavailable on this profile");
+    }
     if (as_compute) {
         return; // the output buffer: DefineMeshEmulationOutput, after the storage buffers
     }
@@ -2497,6 +2650,12 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         }
         return MeshLineTarget{variable, ~0U, false};
     };
+    if (clip_count) {
+        AddCapability(spv::Capability::ClipDistance);
+        const Id distances{TypeArray(F32[1], Const(clip_count))};
+        clip_distances = DefineVariable(*this, TypeArray(distances, vertex_count),
+                                        spv::BuiltIn::ClipDistance, spv::StorageClass::Output);
+    }
     const auto target = [&](u32 line, bool per_primitive) -> MeshLineTarget {
         const IR::Attribute attribute{line};
         if (IR::IsGeneric(attribute)) {
@@ -2524,6 +2683,9 @@ void EmitContext::DefineMesh(const IR::Program& program) {
             default:
                 return {};
             }
+        }
+        if (attribute >= IR::Attribute::ClipDistance0 && attribute <= IR::Attribute::ClipDistance7) {
+            return {clip_distances, line - static_cast<u32>(IR::Attribute::ClipDistance0), true};
         }
         switch (attribute) {
         case IR::Attribute::PositionX:

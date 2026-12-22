@@ -8,6 +8,10 @@
 #include <string_view>   // NVN2
 
 #include "common/logging.h"
+#include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ampere/native_program.h"
+#include "shader_recompiler/frontend/ampere/trap_guards.h"
+#include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "video_core/nvn/nvn_shader_env.h"
 #include "video_core/nvn/nvn_vertex_ab.h"
 #include "video_core/surface.h"
@@ -169,6 +173,16 @@ bool UsesLocalMemoryLowered(std::span<const u64> code) {
 // InitializeNativeCode(lowered, 0, false) and start_address = sizeof(sph)), so the lowered code and its hash (NativeShaderHash) are the same as there.
 void NvnEnvironment::InitNvn2(const NvnShaderSource& source, std::shared_ptr<const LoweredNativeCode> lowered) {
     host_program = source.code;   // the whole code area from program_base 0
+    // amp rescue: the lowering (InitializeNativeCode below) hands a program it refuses to RescueNativeCode
+    struct ClearOnExit {
+        const NvnShaderSource*& source;
+        ~ClearOnExit() {
+            source = nullptr;
+        }
+    } clear_rescue_source{rescue_source};
+    if (NativeFrontendMode() == NativeFrontend::Rescue) {
+        rescue_source = &source;
+    }
     start_address = 0;
     texture_bound = 2;   // replaced by the lowering's when the program names one (InitializeNativeCode)
     is_proprietary_driver = true;
@@ -210,7 +224,9 @@ void NvnEnvironment::InitNvn2(const NvnShaderSource& source, std::shared_ptr<con
             const long v = e ? std::strtol(e, nullptr, 0) : 0;
             return v > 0 ? static_cast<u32>(v) : 0x1000u;
         }();
-        local_memory_size = UsesLocalMemoryLowered(code) ? cs_local : 0;
+        const bool uses_local = IsDirectNativeProgram() ? UsesNativeLocalMemory(NativeInstructions())
+                                                        : UsesLocalMemoryLowered(code);
+        local_memory_size = uses_local ? cs_local : 0;
         if (local_memory_size != 0) {
             LOG_WARNING(Shader, "NVN2 compute shader uses local memory: size {:#x} assumed (host_nx2's default; the control section's field is not known; NXN1X_NVN2_CS_LOCAL)", cs_local);
             static bool noted = false;
@@ -248,14 +264,18 @@ void NvnEnvironment::InitNvn2(const NvnShaderSource& source, std::shared_ptr<con
     const bool geometry = stage == Shader::Stage::Geometry && geometry_enabled;
     InitializeNativeCode(std::move(lowered), Control2::GRAPHICS_HEADER, geometry);
     local_memory_size = static_cast<u32>(sph.LocalMemorySize()) + sph.common3.shader_local_memory_crs_size;
-    early_fragment = false;   // where NVN2 keeps the early fragment test flag is not located (NVN: control +0x718)
+    early_fragment = source.Nvn2EarlyFragmentTests();
 }
 
 NvnEnvironment::NvnEnvironment(const NvnShaderSource& source, const nvn_eden_query* query_,
-                               std::shared_ptr<const LoweredNativeCode> lowered)
+                               std::shared_ptr<const LoweredNativeCode> lowered,
+                               bool try_direct_first)
     : query{query_}, nvn_stage{source.nvn_stage} {
     nvn2_draw_parameters = source.nvn2;
     if (source.nvn2) {
+        if (try_direct_first && NativeFrontendMode() == NativeFrontend::DirectFirst) {
+            rescue_source = &source;
+        }
         const auto c1_bytes = source.C1();
         c1.assign(c1_bytes.begin(), c1_bytes.end());
         InitNvn2(source, std::move(lowered));
@@ -446,6 +466,132 @@ std::optional<u32> NvnEnvironment::ReadTrapGuardConstant(u32 bank, u32 offset) {
         return value;
     }
     return query->cbuf(query->user, nvn_stage >= 6 ? nvn_stage - 3 : nvn_stage, bank, offset);
+}
+
+// amp rescue: the program as the guest gave it, the code area's header, the captured instructions
+// and c1, for the direct frontend (MakeDirectNativeCode checks its flow graph)
+std::shared_ptr<const LoweredNativeCode> NvnEnvironment::RescueNativeCode(
+    std::span<const Shader::Ampere::Instruction> native, u32 header_size,
+    std::span<const u32> verified_traps, std::string_view lowering_error) {
+    if (rescue_source == nullptr || header_size > rescue_source->code.size()) {
+        return nullptr;
+    }
+    const auto program = MakeNvn2NativeProgram(*rescue_source, native, header_size);
+    if (NativeFrontendMode() == NativeFrontend::DirectFirst) {
+        return MakeDirectNativeCode(program, verified_traps, {}, true);
+    }
+    return KeepForRescue(program, verified_traps, lowering_error);
+}
+
+Shader::Ampere::NativeProgram MakeNvn2NativeProgram(const NvnShaderSource& source,
+                                                    std::span<const Shader::Ampere::Instruction> native,
+                                                    u32 header_size) {
+    const size_t control_size = (std::min<size_t>)(source.control_size, source.control.size());
+    const size_t header = (std::min<size_t>)(header_size, source.code.size());
+    const std::span<const u8> c1_bytes = source.C1();
+    Shader::Ampere::NativeProgram program;
+    program.stage = StageFromNvn(source.nvn_stage);
+    program.control.assign(source.control.begin(), source.control.begin() + control_size);
+    program.header.assign(source.code.begin(), source.code.begin() + header);
+    // The NVN path reads the code area from program_base 0 (InitNvn2), as the lowering does
+    program.base_address = 0;
+    program.code_begin = header_size;
+    program.code.assign(native.begin(), native.end());
+    program.constants_begin = source.ControlWord(Control2::C1_BEGIN);
+    program.constants.assign(c1_bytes.begin(), c1_bytes.end());
+    return program;
+}
+
+namespace {
+std::string_view InterfaceMismatch(const Shader::IR::Program& direct,
+                                   const Shader::IR::Program& legacy) {
+    const auto& a = direct.info;
+    const auto& b = legacy.info;
+    if (direct.stage != legacy.stage || direct.workgroup_size != legacy.workgroup_size ||
+        direct.shared_memory_size != legacy.shared_memory_size ||
+        direct.local_memory_size != legacy.local_memory_size) {
+        return "stage or memory layout";
+    }
+    if (a.loads != b.loads || a.stores != b.stores || a.passthrough != b.passthrough ||
+        a.interpolation != b.interpolation || a.per_vertex_generics != b.per_vertex_generics ||
+        a.stores_frag_color != b.stores_frag_color || a.frag_color_components != b.frag_color_components ||
+        a.stores_sample_mask != b.stores_sample_mask || a.stores_frag_depth != b.stores_frag_depth ||
+        a.requires_layer_emulation != b.requires_layer_emulation ||
+        a.used_clip_distances != b.used_clip_distances) {
+        return "stage interface";
+    }
+    if (a.constant_buffer_mask != b.constant_buffer_mask ||
+        a.constant_buffer_used_sizes != b.constant_buffer_used_sizes ||
+        a.constant_buffer_descriptors != b.constant_buffer_descriptors ||
+        a.storage_buffers_descriptors != b.storage_buffers_descriptors ||
+        a.texture_buffer_descriptors != b.texture_buffer_descriptors ||
+        a.image_buffer_descriptors != b.image_buffer_descriptors ||
+        a.texture_descriptors != b.texture_descriptors || a.image_descriptors != b.image_descriptors ||
+        a.nvn_buffer_base != b.nvn_buffer_base || a.nvn_buffer_count != b.nvn_buffer_count ||
+        a.nvn_buffer_used != b.nvn_buffer_used) {
+        return "resource layout";
+    }
+    if (a.handle_programs != b.handle_programs) {
+        return "draw-time handle program";
+    }
+    return {};
+}
+} // namespace
+
+std::shared_ptr<const LoweredNativeCode> SelectNvn2Frontend(
+    const NvnShaderSource& source, const nvn_eden_query* query,
+    const Shader::HostTranslateInfo& host_info, const Shader::Profile& profile,
+    std::shared_ptr<const LoweredNativeCode> legacy) {
+    if (!source.nvn2 || NativeFrontendMode() != NativeFrontend::DirectFirst) {
+        return legacy;
+    }
+    const auto fallback = [&](std::string_view reason) {
+        if (!legacy) {
+            legacy = NvnEnvironment{source, query}.LoweredNative();
+        }
+        NoteNativeChoice(legacy->native_program_key, false, reason);
+        return legacy;
+    };
+    const auto stage = StageFromNvn(source.nvn_stage);
+    if (stage != Shader::Stage::VertexB && stage != Shader::Stage::Fragment &&
+        stage != Shader::Stage::Compute) {
+        return fallback("unverified stage");
+    }
+    NvnEnvironment candidate{source, query, {}, true};
+    if (!candidate.IsDirectNativeProgram()) {
+        legacy = candidate.LoweredNative();
+        return fallback("capture or texture bank");
+    }
+    if (!candidate.Analyze().value_or(0)) {
+        return fallback("direct program hash");
+    }
+    Shader::ObjectPool<Shader::IR::Inst> inst{8192};
+    Shader::ObjectPool<Shader::IR::Block> blocks{32};
+    Shader::IR::Program direct;
+    try {
+        direct = TranslateDirectNative(inst, blocks, candidate, host_info, profile);
+    } catch (const Shader::Ampere::TrapGuardError&) {
+        throw;
+    } catch (const Shader::Exception& error) {
+        return fallback(error.what());
+    }
+    // Compare the contract against an independent translation once, before
+    // publishing the choice. Never reuse either scratch environment for a draw.
+    NvnEnvironment reference{source, query, legacy};
+    legacy = reference.LoweredNative();
+    if (!reference.Analyze().value_or(0)) {
+        throw Shader::RuntimeError("amp: missing reference shader hash");
+    }
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow{32};
+    const u32 start = static_cast<u32>(reference.StartAddress() +
+                                      (stage == Shader::Stage::Compute ? 0 : sizeof(Shader::ProgramHeader)));
+    Shader::Maxwell::Flow::CFG cfg{reference, flow, start, false};
+    const auto baseline = Shader::Maxwell::TranslateProgram(inst, blocks, reference, cfg, host_info);
+    if (const auto reason = InterfaceMismatch(direct, baseline); !reason.empty()) {
+        return fallback(reason);
+    }
+    NoteNativeChoice(candidate.LoweredNative()->native_program_key, true, "verified");
+    return candidate.LoweredNative();
 }
 
 } // namespace VideoCommon::Nvn

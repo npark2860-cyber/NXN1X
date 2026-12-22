@@ -156,6 +156,19 @@ private:
     VkExtent2D flow_extent{};
     VkFormat flow_format{};
     s64 PresentOpticalFrames(Frame* original, const Layout::FramebufferLayout& layout);
+    // mkhl: the picture without the HUD composited as the frame (a layer pass of its own, made at first use), an image for each frame slot,
+    // and fallback views keyed by image handle + format/size when the module does not supply its own view
+    struct HudlessViewEntry {
+        u64 image{};
+        u32 format{};
+        u32 width{};
+        u32 height{};
+        vk::ImageView view;
+    };
+    std::unique_ptr<BlitScreen> blit_hudless;
+    std::array<Frame, 8> hudless_frames{};
+    std::array<HudlessViewEntry, 8> hudless_views{};
+    void DrawHudless(Frame* frame, const Tegra::FramebufferConfig& fb, const Layout::FramebufferLayout& layout);
 #endif
 #ifdef HAS_NXN1X_LSFG_ARM64
     std::unique_ptr<Arm64Lsfg> arm64_lsfg;

@@ -55,6 +55,10 @@ public:
 
     [[nodiscard]] bool IsNativeProgram() const override;
 
+    [[nodiscard]] bool IsDirectNativeProgram() const override;
+
+    [[nodiscard]] std::span<const Shader::Ampere::Instruction> NativeInstructions() const override;
+
     [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
 
     [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
@@ -63,6 +67,10 @@ public:
     [[nodiscard]] std::vector<std::pair<u32, u32>> NullStoragePointerSlots() const override;
 
     [[nodiscard]] std::vector<u64> MappedStoragePointerKeys() const override;
+
+    [[nodiscard]] const auto& StoragePointerTypes() const noexcept {
+        return storage_pointer_types;
+    }
 
     /// Answers the classification of these keys (see MappedStoragePointerKeys) as storage buffer
     /// pointers, whatever the slots hold now; called before the program is translated
@@ -110,6 +118,12 @@ public:
 protected:
     std::optional<u64> TryFindSize();
     virtual std::optional<u32> ReadTrapGuardConstant(u32, u32) { return std::nullopt; }
+    /// NVN2 direct capture before lowering in direct-first mode or after a refusal in rescue mode.
+    virtual std::shared_ptr<const LoweredNativeCode> RescueNativeCode(
+        std::span<const Shader::Ampere::Instruction>, u32, std::span<const u32>,
+        std::string_view) {
+        return nullptr;
+    }
 
     /// Adopts an already lowered native program, or captures and lowers it when there is none.
     void InitializeNativeCode(std::shared_ptr<const LoweredNativeCode> lowered,
@@ -238,6 +252,10 @@ public:
 
     [[nodiscard]] bool IsNativeProgram() const override;
 
+    [[nodiscard]] bool IsDirectNativeProgram() const override;
+
+    [[nodiscard]] std::span<const Shader::Ampere::Instruction> NativeInstructions() const override;
+
     [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
 
     [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
@@ -246,6 +264,10 @@ public:
     [[nodiscard]] std::vector<std::pair<u32, u32>> NullStoragePointerSlots() const override;
 
     [[nodiscard]] std::vector<u64> MappedStoragePointerKeys() const override;
+
+    [[nodiscard]] const auto& StoragePointerTypes() const noexcept {
+        return storage_pointer_types;
+    }
 
     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
 
@@ -277,6 +299,10 @@ public:
 
 private:
     std::vector<u64> code;
+    /// amp rescue: the instructions of a program kept as a direct container (`code`)
+    std::vector<Shader::Ampere::Instruction> direct_code;
+    /// amp rescue: `code` is a direct container this build cannot read
+    bool direct_unreadable{};
     ::Common::unordered_map<u32, Shader::TextureType> texture_types;
     ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
     ::Common::unordered_map<u64, u32> cbuf_values;

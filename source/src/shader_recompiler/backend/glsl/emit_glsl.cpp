@@ -71,6 +71,14 @@ void Invoke(EmitContext& ctx, IR::Inst* inst) {
     }
 }
 
+void EmitBoundImageAtomicUMax64(EmitContext&) {
+    throw NotImplementedException("NVN2 64-bit image reduction requires Vulkan");
+}
+
+void EmitImageAtomicUMax64(EmitContext&) {
+    throw NotImplementedException("NVN2 64-bit image reduction requires Vulkan");
+}
+
 void EmitInst(EmitContext& ctx, IR::Inst* inst) {
     switch (inst->GetOpcode()) {
 #define OPCODE(name, result_type, ...)                                                             \

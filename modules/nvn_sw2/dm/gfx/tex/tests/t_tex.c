@@ -165,6 +165,17 @@ int main(void) {
         CHECK(got == B2[i].want, "B2 (%u,%u) got %llu expected %llu", B2[i].x, B2[i].y, (unsigned long long)got, (unsigned long long)B2[i].want);
         printf("  B2 (%u,%u) → %llu %s (the X1's order: %llu)\n", B2[i].x, B2[i].y, (unsigned long long)got, got == B2[i].want ? "✓" : "✗", (unsigned long long)B2[i].x1);
     }
+    // Native sector order, including four-row batches, odd row counts and padded output.
+    {
+        const uint64_t saved = rng;
+        nvn_texdesc volume = {2, 0x25, 0, 0, 96, 19, 5, 3, 0, 0};
+        nvn_texdesc bc = {1, 0x44, 0x20, 0, 1024, 1019, 1, 5, 0, 0};
+        nvn_texdesc tail = {1, 0x25, 0, 0, 97, 11, 1, 1, 0, 0};
+        differential(&tail, 0, 0);
+        for (unsigned l = 0; l < volume.levels; ++l) differential(&volume, l, 0);
+        for (unsigned l = 0; l < bc.levels; ++l) differential(&bc, l, 0);
+        rng = saved;
+    }
     nvn_gob_switch2 = nvn_device_uses_native_gobs(1, 0x10100);
     for (unsigned i = 0; i < sizeof B2 / sizeof *B2; i++)
         CHECK(nvn_bl_offset(B2[i].x, B2[i].y, 0, 128, 32, 1, 0) == B2[i].x1, "B2 (%u,%u) in the X1's order expected %llu", B2[i].x, B2[i].y, (unsigned long long)B2[i].x1);

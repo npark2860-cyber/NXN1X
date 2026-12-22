@@ -7,9 +7,11 @@
 
 #include <array>
 #include <functional>
+#include <span>
 #include <vector>
 
 #include "common/common_types.h"
+#include "shader_recompiler/frontend/ampere/native_program.h"
 #include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/shader_environment.h"
 #include "video_core/surface.h"
@@ -43,6 +45,7 @@ constexpr u32 KEY_SIZE = 0x48;
 constexpr u32 C1_BEGIN = 0x40;
 constexpr u32 CODE_SIZE = 0x44;
 constexpr u32 STAGE = 0x56;              // byte
+constexpr u32 EARLY_FRAGMENT = 0x5b;    // fragment only, one byte overlapping compute workgroup X
 constexpr u32 WORKGROUP = 0x58;          // compute: x, y, z
 constexpr u32 SHARED_MEMORY = 0x64;      // compute
 constexpr u32 PUSH_WORDS = 0xa9;         // compute: push constant words, byte (dmsh_build.py:590-593, Ryujinx InstEmitAmpere.cs:260-276 AMapC0)
@@ -70,6 +73,10 @@ struct NvnShaderSource {
     bool nvn2{};            // an NVN2 control section (Control2): Ampere code, lowered as the Maxwell path lowers it
 
     [[nodiscard]] u32 ControlWord(u32 offset) const;
+    [[nodiscard]] bool Nvn2EarlyFragmentTests() const noexcept {
+        return nvn2 && nvn_stage == 1 && control_size > Control2::EARLY_FRAGMENT &&
+               control[Control2::EARLY_FRAGMENT] != 0;
+    }
     [[nodiscard]] u32 ProgramStart() const;
     [[nodiscard]] std::span<const u8> C1() const;
     [[nodiscard]] std::optional<MergedVertexABResult> MergedVertexAB() const;
@@ -77,13 +84,20 @@ struct NvnShaderSource {
 
 [[nodiscard]] Shader::Stage StageFromNvn(int nvn_stage);
 
+/// amp: an NVN2 program as the direct frontend keeps it, `native` being its captured instructions
+/// after the first `header_size` bytes of the code area. Rescue and the tests build it the same way.
+[[nodiscard]] Shader::Ampere::NativeProgram MakeNvn2NativeProgram(
+    const NvnShaderSource& source, std::span<const Shader::Ampere::Instruction> native,
+    u32 header_size);
+
 class NvnEnvironment final : public GenericEnvironment {
 public:
     // query may be null (a pre-built recipe, or no draw yet): constant and texture reads then
     // answer 0 / Color2D / A8B8G8R8_UNORM, as for an unregistered ID (S4 §3.3).
     // NVN2: lowered is the shader's earlier lowering (LoweredNative() of an environment made before), or null to lower it here
     explicit NvnEnvironment(const NvnShaderSource& source, const nvn_eden_query* query,
-                            std::shared_ptr<const LoweredNativeCode> lowered = {});
+                            std::shared_ptr<const LoweredNativeCode> lowered = {},
+                            bool try_direct_first = false);
     ~NvnEnvironment() override = default;
 
     // A translation's queries happen only while it runs; the environment then keeps only the
@@ -119,6 +133,9 @@ public:
 
 protected:
     std::optional<u32> ReadTrapGuardConstant(u32 bank, u32 offset) override;
+    std::shared_ptr<const LoweredNativeCode> RescueNativeCode(
+        std::span<const Shader::Ampere::Instruction> native, u32 header_size,
+        std::span<const u32> verified_traps, std::string_view lowering_error) override;
 
 private:
     bool QueryTexture(u32 handle, int& target, int& vk_format) const;
@@ -126,11 +143,20 @@ private:
 
     const nvn_eden_query* query{};
     std::vector<u8> c1;
+    /// Borrowed only during InitNvn2 for a direct attempt or rescue.
+    const NvnShaderSource* rescue_source{};
     int nvn_stage{};
     u32 nvn2_cs_ssbo_base{0x310u};
     u32 nvn2_cs_ssbo_count{16u};
     bool nvn2_draw_parameters{};
     bool early_fragment{};
 };
+
+/// Decide once per immutable NVN2 shader. Scratch environments used to validate
+/// the interface must not contribute queries to the published pipeline record.
+[[nodiscard]] std::shared_ptr<const LoweredNativeCode> SelectNvn2Frontend(
+    const NvnShaderSource& source, const nvn_eden_query* query,
+    const Shader::HostTranslateInfo& host_info, const Shader::Profile& profile,
+    std::shared_ptr<const LoweredNativeCode> legacy = {});
 
 } // namespace VideoCommon::Nvn

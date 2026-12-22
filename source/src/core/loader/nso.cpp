@@ -20,6 +20,7 @@
 
 #include "common/cityhash.h"
 #include "common/common_funcs.h"
+#include "common/dlss_fg_setting.h"
 #include "common/game_presets.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
@@ -399,8 +400,13 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         const char* const e = std::getenv("NXN1X_MKW_HOLD");
         return e == nullptr || e[0] != '0';
     }();
-    const bool mkw_hold_now = mkw_hold && !mkw_dynamic && !Settings::values.mkw_30fps.GetValue();
-    if ((mkw_dynamic || Settings::values.mkw_30fps.GetValue() || mkw_hold_now) && name == "main" &&
+    // mkwfg30 (NPARK 12-07: "slow video" with frame generation): the held 60 mode advances the race 1/60 s a frame, and frame generation's
+    // 30 originals (fghold) then ran the game at half speed; generated frames add no game time. With DLSS frame generation on and a fixed
+    // target, the game's own 30 FPS mode (2/60 s a frame) is used, as the mkw_30fps setting
+    const bool mkw_fg30 = Settings::dlss_frame_generation.GetValue() && Settings::dlss_target_fps.GetValue() != 0;
+    const bool mkw_30 = Settings::values.mkw_30fps.GetValue() || (mkw_hold && !mkw_dynamic && mkw_fg30);
+    const bool mkw_hold_now = mkw_hold && !mkw_dynamic && !mkw_30;
+    if ((mkw_dynamic || mkw_30 || mkw_hold_now) && name == "main" &&
         program_id == Settings::MarioKartWorldProgramId) {
         constexpr u32 ModeLoadInsn = 0xB9421268; // ldr w8, [x19, #0x210]
         const u32 mode = mkw_dynamic ? 0U : mkw_hold_now ? 1U : 2U;
@@ -470,7 +476,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                 mkw_dynamic_fps_patch_applied = true;
             }
             if (load_into_process) LOG_INFO(Loader, "Mario Kart World: {} FPS mode enabled (main+{:#x}){}",
-                     mkw_dynamic ? "dynamic" : mkw_hold_now ? "60 (held)" : "30",
+                     mkw_dynamic ? "dynamic" : mkw_hold_now ? "60 (held)" : Settings::values.mkw_30fps.GetValue() ? "30" : "30 (DLSS frame generation on: mkwfg30)",
                      text.location + mode_site * sizeof(u32), mkw_hold_now ? ", NXN1X_MKW_HOLD=0 for the game's own choice" : "");
         } else if (load_into_process) {
             LOG_WARNING(Loader,

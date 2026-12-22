@@ -803,6 +803,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicUMin32:
     case IR::Opcode::BoundImageAtomicSMax32:
     case IR::Opcode::BoundImageAtomicUMax32:
+    case IR::Opcode::BoundImageAtomicUMax64:
     case IR::Opcode::BoundImageAtomicInc32:
     case IR::Opcode::BoundImageAtomicDec32:
     case IR::Opcode::BoundImageAtomicAnd32:
@@ -814,6 +815,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::ImageAtomicUMin32:
     case IR::Opcode::ImageAtomicSMax32:
     case IR::Opcode::ImageAtomicUMax32:
+    case IR::Opcode::ImageAtomicUMax64:
     case IR::Opcode::ImageAtomicInc32:
     case IR::Opcode::ImageAtomicDec32:
     case IR::Opcode::ImageAtomicAnd32:
@@ -919,7 +921,51 @@ void Visit(Info& info, IR::Inst& inst) {
     VisitCbufs(info, inst);
 }
 
-void GatherInfoFromHeader(Environment& env, Info& info) {
+// Indexed attribute addresses are byte offsets. Bits 2 and 3 select a component
+// even when the vector index is dynamic. Unknown low bits require the full IMAP.
+constexpr u32 ALL_COMPONENTS = 0xf;
+
+u32 IndexedComponentMask(IR::Value address) {
+    u32 offset{};
+    if (const auto* add = address.TryInstRecursive();
+        add && add->GetOpcode() == IR::Opcode::IAdd32) {
+        const size_t constant = add->Arg(0).IsImmediate() ? 0 : 1;
+        if (!add->Arg(constant).IsImmediate()) {
+            return ALL_COMPONENTS;
+        }
+        offset = add->Arg(constant).U32();
+        address = add->Arg(1 - constant);
+    }
+    if (address.IsImmediate()) {
+        offset += address.U32();
+    } else {
+        const auto* const shift = address.InstRecursive();
+        if (shift->GetOpcode() != IR::Opcode::ShiftLeftLogical32 ||
+            !shift->Arg(1).IsImmediate() || shift->Arg(1).U32() < 4 ||
+            shift->Arg(1).U32() >= 32) {
+            return ALL_COMPONENTS;
+        }
+    }
+    return 1u << ((offset >> 2) & 3);
+}
+
+u32 IndexedFragmentComponents(const IR::Program& program) {
+    u32 components{};
+    for (IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::GetAttributeIndexed) {
+                components |= IndexedComponentMask(inst.Arg(0));
+                if (components == ALL_COMPONENTS) {
+                    return components;
+                }
+            }
+        }
+    }
+    return components ? components : ALL_COMPONENTS;
+}
+
+void GatherInfoFromHeader(Environment& env, IR::Program& program) {
+    Info& info = program.info;
     Stage stage{env.ShaderStage()};
     if (stage == Stage::Compute) {
         return;
@@ -929,13 +975,16 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
         if (!info.loads_indexed_attributes) {
             return;
         }
+        const u32 indexed = env.IsNativeProgram() ? IndexedFragmentComponents(program)
+                                                 : ALL_COMPONENTS;
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
             const size_t offset{static_cast<size_t>(IR::Attribute::Generic0X) + index * 4};
-            const auto vector{header.ps.imap_generic_vector[index]};
-            info.loads.mask[offset + 0] = vector.x != PixelImap::Unused;
-            info.loads.mask[offset + 1] = vector.y != PixelImap::Unused;
-            info.loads.mask[offset + 2] = vector.z != PixelImap::Unused;
-            info.loads.mask[offset + 3] = vector.w != PixelImap::Unused;
+            const auto map = header.ps.GenericInputMap(static_cast<u32>(index));
+            for (size_t c = 0; c < map.size(); ++c) {
+                // VisitUsages already recorded fixed float and integer reads.
+                info.loads.mask[offset + c] = map[c] != PixelImap::Unused &&
+                                              (info.loads.mask[offset + c] || (indexed & (1u << c)));
+            }
         }
         return;
     }
@@ -1048,7 +1097,7 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
             Visit(info, inst);
         }
     }
-    GatherInfoFromHeader(env, info);
+    GatherInfoFromHeader(env, program);
 }
 
 } // namespace Shader::Optimization

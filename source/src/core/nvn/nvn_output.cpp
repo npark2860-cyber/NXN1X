@@ -56,8 +56,16 @@ void CollectDone(std::vector<u64>& out) {
     }
 }
 
+std::atomic<void (*)(u64)> g_external_done{nullptr};   // Switch 2 Vulkan bypass: its presents go back here
+
 void GiveBack(const std::vector<u64>& tickets) {
     for (const u64 ticket : tickets) {
+        if ((ticket & ExternalTicketBit) != 0) {
+            if (auto* const done = g_external_done.load(std::memory_order_acquire)) {
+                done(ticket);
+            }
+            continue;
+        }
         nvnh_present_done(ticket);
     }
 }
@@ -85,38 +93,37 @@ OutputFrame MakeFrame(const nvnh_frame* f) {
 }
 
 // NVN2 output: no game layer to take the present, so it goes to the compositor here, at once (the host paces at acquire, as for Switch 1)
-void PushNx2(const nvnh_frame* f) {
+void PushNx2Frame(const OutputFrame& frame) {
     std::vector<u64> done;
     std::function<void(const OutputFrame&)> compose;
-    const OutputFrame frame = MakeFrame(f);
     bool first = false;
     bool dropped_first = false;
     {
         std::scoped_lock lock{g_mu};
         if (!g_active.load(std::memory_order_acquire)) {
-            g_flight.push_back({f->n, true});
+            g_flight.push_back({frame.ticket, true});
             CollectDone(done);
         } else {
             ++g_presents;
             Core::Sv1::NotePresent();   // sv1: the watchdog's present count
-            if (f->image != 0 && g_nx2_compose) {
+            if (frame.image != 0 && g_nx2_compose) {
                 compose = g_nx2_compose;
-                g_flight.push_back({f->n, false});   // in flight until the renderer's copy is done (OutputDone)
+                g_flight.push_back({frame.ticket, false});   // in flight until the renderer's copy is done (OutputDone)
                 first = ++g_taken == 1;
             } else {
-                if (f->image == 0) {
+                if (frame.image == 0) {
                     ++g_empty;
                 } else {
                     dropped_first = ++g_nx2_dropped == 1;
                 }
-                g_flight.push_back({f->n, true});
+                g_flight.push_back({frame.ticket, true});
             }
             CollectDone(done);
         }
     }
     GiveBack(done);
     if (dropped_first) {
-        LOG_WARNING(Core, "NVN2 output: present {} came before the nx2:vi2 session; given back without being shown", f->n);
+        LOG_WARNING(Core, "NVN2 output: present {:#x} came before the nx2:vi2 session; given back without being shown", frame.ticket);
     }
     if (compose) {
         if (first) {
@@ -129,7 +136,7 @@ void PushNx2(const nvnh_frame* f) {
 
 void Push(const nvnh_frame* f) {
     if (g_nx2) {
-        PushNx2(f);
+        PushNx2Frame(MakeFrame(f));
         return;
     }
     std::vector<u64> done;
@@ -198,6 +205,14 @@ void ClearNx2Compose(u64 owner) {
         g_nx2_compose = nullptr;
         g_nx2_compose_owner = 0;
     }
+}
+
+void SetExternalOutputDone(void (*done)(u64 ticket)) {
+    g_external_done.store(done, std::memory_order_release);
+}
+
+void PushExternalFrame(const OutputFrame& frame) {
+    PushNx2Frame(frame);
 }
 
 namespace {
@@ -407,6 +422,14 @@ u64 SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup)
 
 void ClearNx2NativeImages(u64 owner) {
     (void)owner;
+}
+
+void SetExternalOutputDone(void (*done)(u64 ticket)) {
+    (void)done;
+}
+
+void PushExternalFrame(const OutputFrame& frame) {
+    (void)frame;
 }
 
 #endif

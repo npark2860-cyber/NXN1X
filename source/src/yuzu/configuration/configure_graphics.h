@@ -60,6 +60,7 @@ public:
     ~ConfigureGraphics() override;
 
     void ApplyConfiguration() override;
+    void AddSwitch2DockedScale();
     void SetConfiguration() override;
     void BindGraphicsPath(ConfigureCpu& cpu, ConfigureGraphicsAdvanced& advanced, QWidget& extensions);
 

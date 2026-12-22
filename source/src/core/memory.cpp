@@ -85,6 +85,13 @@ struct Memory::Impl {
                  Common::PageType::Memory);
 
         if (current_page_table->fastmem_arena) {
+#ifdef _WIN32
+            // Only Switch 2 physical heap mappings opt in to placeholder suffix reuse.
+            if (separate_heap) {
+                const auto* process = system.ApplicationProcess();
+                separate_heap = process && process->IsSwitch2() && &page_table == current_page_table;
+            }
+#endif
             host_buffer->Map(GetInteger(base), GetInteger(target) - DramMemoryMap::Base, size, perms, separate_heap);
             if (True(perms & Common::MemoryPermission::Write)) HostProtectWritable(0, GetInteger(base), size);   // vfix
         }

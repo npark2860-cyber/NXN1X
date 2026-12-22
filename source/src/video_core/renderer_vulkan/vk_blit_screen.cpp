@@ -10,6 +10,7 @@
 #include <vulkan/vulkan_core.h>
 #include "video_core/framebuffer_config.h"
 #include "video_core/present.h"
+#include "video_core/renderer_vulkan/dlss_nr_status.h"
 #include "video_core/renderer_vulkan/present/filters.h"
 #include "video_core/renderer_vulkan/present/layer.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
@@ -32,8 +33,8 @@ BlitScreen::BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory_, const 
 BlitScreen::~BlitScreen() = default;
 
 void BlitScreen::WaitIdle(const Device& device) {
-    present_manager.WaitPresent();
     scheduler.Finish();
+    present_manager.WaitPresent();
     // The imported NVN queue may still be submitting after the compositor has drained.
     std::scoped_lock queue_lock{scheduler.submit_mutex};
     device.GetLogical().WaitIdle();
@@ -152,7 +153,17 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         }
     }
 
-    window_adapt->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout, frame);
+    auto* pass = window_adapt.get();
+    if (framebuffers.size() == 1 && framebuffers.front().nvn_image &&
+        VideoCommon::DlssDisplay::Processed(framebuffers.front().nvn_ticket)) {
+        // FSR and SGSR already use the linear final pass after Layer::ConfigureDraw.
+        using Filter = Settings::ScalingFilter;
+        if (scaling_filter != Filter::Bilinear && scaling_filter != Filter::Fsr &&
+            scaling_filter != Filter::Sgsr && scaling_filter != Filter::SgsrEdge) {
+            pass = &window_adapt->Linear(device, swapchain_view_format);
+        }
+    }
+    pass->Draw(device, rasterizer, scheduler, image_index, layers, framebuffers, layout, frame);
 
     if (++image_index >= image_count) {
         image_index = 0;

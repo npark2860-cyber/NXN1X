@@ -65,9 +65,15 @@ std::pair<IR::Value, bool> Condition(IR::Value value) {
     return {value.Resolve(), negated};
 }
 
-IR::Value ResolveConditionalPhi(IR::Value value, const IR::Block* block) {
+using NativeGuard = std::pair<IR::Value, bool>;
+NativeGuard NativeHandleCondition(IR::Value value);
+bool SameNativeHandleCondition(NativeGuard lhs, NativeGuard rhs);
+
+IR::Value ResolveConditionalPhi(IR::Value value, const IR::Block* block,
+                                bool native_address = false) {
     if (!value.Resolve().IsPhi() || !(block = ConditionalHeader(block))) return value;
-    const auto [condition, negated]{Condition(block->back().Arg(0))};
+    const auto predicate = block->back().Arg(0);
+    const auto [condition, negated]{Condition(predicate)};
     boost::container::small_vector<const IR::Block*, 16> visited;
     while (value.Resolve().IsPhi() && std::ranges::find(visited, block) == visited.end()) {
         visited.push_back(block);
@@ -86,13 +92,267 @@ IR::Value ResolveConditionalPhi(IR::Value value, const IR::Block* block) {
             if (header != predecessors[0]) break;
         }
         const auto [other_condition, other_negated]{Condition(header->back().Arg(0))};
-        if (condition == other_condition && (phi->PhiBlock(0) == header || phi->PhiBlock(0) == body)) {
-            const IR::Block* const incoming{negated == other_negated ? body : header};
+        // NVN2 can save and restore the fetch predicate around R2UR. The same
+        // guard also selects the address words and carry of the table load.
+        // A pre-write register here would select an unrelated descriptor.
+        const bool restored = native_address && condition != other_condition &&
+                              SameNativeHandleCondition(NativeHandleCondition(predicate),
+                                                        NativeHandleCondition(header->back().Arg(0)));
+        if ((condition == other_condition || restored) &&
+            (phi->PhiBlock(0) == header || phi->PhiBlock(0) == body)) {
+            const IR::Block* const incoming{restored || negated == other_negated ? body : header};
             value = phi->Arg(phi->PhiBlock(0) == incoming ? 0 : 1);
         }
         block = header;
     }
     return value;
+}
+
+const IR::Inst* AsInstruction(IR::Value value, IR::Opcode opcode) {
+    const IR::Inst* const inst{value.TryInstRecursive()};
+    return inst && inst->GetOpcode() == opcode ? inst : nullptr;
+}
+
+// Before constant propagation, predicate packing still contains ORs with zero
+// and a register copy can be lowered as (0 << shift) + value.
+IR::Value StripZeroOperands(IR::Value value) {
+    const auto zero = [](IR::Value operand) {
+        if (const auto* shift = AsInstruction(operand, IR::Opcode::ShiftLeftLogical32)) {
+            operand = shift->Arg(0);
+        }
+        return operand.Resolve() == IR::Value{0U};
+    };
+    while (const auto* inst = value.TryInstRecursive()) {
+        if (inst->GetOpcode() != IR::Opcode::BitwiseOr32 &&
+            inst->GetOpcode() != IR::Opcode::IAdd32) {
+            break;
+        }
+        if (zero(inst->Arg(0))) {
+            value = inst->Arg(1);
+        } else if (zero(inst->Arg(1))) {
+            value = inst->Arg(0);
+        } else {
+            break;
+        }
+    }
+    return value.Resolve();
+}
+
+const IR::Inst* ZeroTestedBit(IR::Value value) {
+    const auto* zero = AsInstruction(value, IR::Opcode::GetZeroFromOp);
+    const auto* extract = zero ? AsInstruction(zero->Arg(0), IR::Opcode::BitFieldUExtract) : nullptr;
+    if (!extract || !extract->Arg(1).IsImmediate() || extract->Arg(1).U32() >= 32 ||
+        extract->Arg(2).Resolve() != IR::Value{1U}) {
+        return nullptr;
+    }
+    return extract;
+}
+
+// P2R updates a single bit in an existing packed predicate register.
+// Follow only the contribution to that bit. A dynamic mask or two possible
+// writers cannot prove which predicate R2P will restore.
+const IR::Inst* SavedPredicateBit(IR::Value value, u32 bit) {
+    const auto cleared = [bit](IR::Value operand) {
+        if (const auto* mask = AsInstruction(operand, IR::Opcode::BitwiseAnd32)) {
+            for (size_t i = 0; i < 2; ++i) {
+                const auto imm = mask->Arg(i).Resolve();
+                if (imm.IsImmediate() && (imm.U32() & bit) == 0) {
+                    return true;
+                }
+            }
+        }
+        if (const auto* select = AsInstruction(operand, IR::Opcode::SelectU32)) {
+            const auto a = select->Arg(1).Resolve();
+            const auto b = select->Arg(2).Resolve();
+            return a.IsImmediate() && b.IsImmediate() && ((a.U32() | b.U32()) & bit) == 0;
+        }
+        return false;
+    };
+    value = StripZeroOperands(value);
+    for (;;) {
+        if (const auto* mask = AsInstruction(value, IR::Opcode::BitwiseAnd32)) {
+            const auto imm = mask->Arg(1).Resolve();
+            if (!imm.IsImmediate() || (imm.U32() & bit) == 0) {
+                return nullptr;
+            }
+            value = StripZeroOperands(mask->Arg(0));
+            continue;
+        }
+        const auto* combine = AsInstruction(value, IR::Opcode::BitwiseOr32);
+        if (!combine) {
+            break;
+        }
+        const auto a = StripZeroOperands(combine->Arg(0));
+        const auto b = StripZeroOperands(combine->Arg(1));
+        if (cleared(a)) {
+            value = b;
+        } else if (cleared(b)) {
+            value = a;
+        } else {
+            return nullptr;
+        }
+    }
+    return AsInstruction(value, IR::Opcode::SelectU32);
+}
+
+// A lowered R2UR saves a scratch predicate, uses it for the vote, then
+// restores it. R2P also writes a masked select for each untouched predicate.
+// Compare the actual SSA conditions, including their polarity, across those
+// copies. A dynamic mask or a different saved bit proves no equivalence.
+std::pair<IR::Value, bool> UnpackNativePredicate(IR::Value value, bool packed = false) {
+    auto [condition, negated] = Condition(value);
+    while (const auto* select = AsInstruction(condition, IR::Opcode::SelectU1)) {
+        const auto* mask = ZeroTestedBit(select->Arg(0));
+        if (!mask || !mask->Arg(0).IsImmediate()) {
+            break;
+        }
+        const u32 bit{1U << mask->Arg(1).U32()};
+        IR::Value source{select->Arg(1)};
+        if ((mask->Arg(0).U32() & bit) != 0) {
+            const auto [test, inverted] = Condition(select->Arg(2));
+            const auto* extract = ZeroTestedBit(test);
+            if (!inverted || !extract || extract->Arg(1).U32() != mask->Arg(1).U32()) {
+                break;
+            }
+            const auto* saved = packed ? SavedPredicateBit(extract->Arg(0), bit)
+                                       : AsInstruction(StripZeroOperands(extract->Arg(0)),
+                                                       IR::Opcode::SelectU32);
+            if (!saved || saved->Arg(1).Resolve() != IR::Value{bit} ||
+                saved->Arg(2).Resolve() != IR::Value{0U}) {
+                break;
+            }
+            source = saved->Arg(0);
+        }
+        const auto [next, inverted] = Condition(source);
+        condition = next;
+        negated ^= inverted;
+    }
+    return {condition, negated};
+}
+
+// A predicate can be saved as an integer and tested again, or restored
+// on just one arm of a branch. Keep its polarity through both forms.
+// Walk one layer at a time so a loop or a shared graph cannot recurse.
+NativeGuard NativeHandleCondition(IR::Value value) {
+    auto guard = UnpackNativePredicate(value);
+    boost::container::small_vector<const IR::Inst*, 4> visited;
+    while (const auto* inst = guard.first.TryInstRecursive()) {
+        if (std::ranges::find(visited, inst) != visited.end()) {
+            break;
+        }
+        visited.push_back(inst);
+        NativeGuard incoming;
+        if (inst->GetOpcode() == IR::Opcode::Phi && inst->NumArgs() != 0) {
+            incoming = UnpackNativePredicate(inst->Arg(0));
+            for (size_t i = 1; i < inst->NumArgs(); ++i) {
+                if (UnpackNativePredicate(inst->Arg(i)) != incoming) {
+                    return guard;
+                }
+            }
+        } else if (inst->GetOpcode() == IR::Opcode::INotEqual &&
+                   inst->Arg(1).Resolve() == IR::Value{0U}) {
+            // select(P, nonzero literal, 0) != 0 is exactly P.
+            const auto* saved = AsInstruction(StripZeroOperands(inst->Arg(0)),
+                                              IR::Opcode::SelectU32);
+            if (!saved || !saved->Arg(1).Resolve().IsImmediate() ||
+                saved->Arg(1).Resolve().U32() == 0 || saved->Arg(2).Resolve() != IR::Value{0U}) {
+                break;
+            }
+            incoming = UnpackNativePredicate(saved->Arg(0));
+        } else {
+            break;
+        }
+        guard.first = incoming.first;
+        guard.second ^= incoming.second;
+    }
+    return guard;
+}
+
+// Repeated bounds checks can have distinct SSA results. Only match the
+// same unsigned test of the same value against the same fixed cbuf word.
+bool SameNativeHandleCondition(NativeGuard lhs, NativeGuard rhs) {
+    if (lhs == rhs) {
+        return true;
+    }
+    if (lhs.second != rhs.second) {
+        return false;
+    }
+    const auto* a = AsInstruction(lhs.first, IR::Opcode::UGreaterThanEqual);
+    const auto* b = AsInstruction(rhs.first, IR::Opcode::UGreaterThanEqual);
+    if (!a || !b || a->Arg(0).Resolve() != b->Arg(0).Resolve()) {
+        return false;
+    }
+    const auto* x = AsInstruction(a->Arg(1), IR::Opcode::GetCbufU32);
+    const auto* y = AsInstruction(b->Arg(1), IR::Opcode::GetCbufU32);
+    return x && y && x->Arg(0).Resolve().IsImmediate() && x->Arg(1).Resolve().IsImmediate() &&
+           x->Arg(0).Resolve() == y->Arg(0).Resolve() && x->Arg(1).Resolve() == y->Arg(1).Resolve();
+}
+
+// Verify that the shuffle broadcasts the first lane in the vote's ballot.
+// An arbitrary shuffle or an opposite predicate can read a different lane.
+bool BroadcastsFirstVoter(const IR::Inst& shuffle, IR::Value predicate) {
+    if (shuffle.Arg(2).Resolve() != IR::Value{31U} || shuffle.Arg(3).Resolve() != IR::Value{0U}) {
+        return false;
+    }
+    const auto* index = AsInstruction(shuffle.Arg(1), IR::Opcode::FindUMsb32);
+    const auto* low_bit = index ? AsInstruction(index->Arg(0), IR::Opcode::BitwiseAnd32) : nullptr;
+    if (!low_bit) {
+        return false;
+    }
+    const auto* ballot = AsInstruction(low_bit->Arg(0), IR::Opcode::SubgroupBallot);
+    const auto* negative = AsInstruction(low_bit->Arg(1), IR::Opcode::INeg32);
+    return ballot && negative && negative->Arg(0).Resolve() == low_bit->Arg(0).Resolve() &&
+           ballot->Arg(0).Resolve() == predicate.Resolve();
+}
+
+// For a texture use guarded by P, at least one lane voted for P. The old
+// uniform register in select(any(P), broadcast(P, word), old) is unreachable
+// here. Follow matching guarded definitions before searching for a cbuf:
+// otherwise even a coordinate used to compute P can look like the handle.
+IR::Value NativeHandleSource(IR::Value original, const IR::Block* block) {
+    const auto* header = ConditionalHeader(block);
+    if (!header) {
+        return original;
+    }
+    const auto guard = NativeHandleCondition(header->back().Arg(0));
+    IR::Value value{original};
+    boost::container::small_vector<const IR::Inst*, 4> visited;
+    bool matched_guard{};
+    while (const auto* inst = value.TryInstRecursive()) {
+        if (inst->GetOpcode() == IR::Opcode::Phi && inst->NumArgs() == 2) {
+            if (std::ranges::find(visited, inst) != visited.end()) {
+                break;
+            }
+            visited.push_back(inst);
+            size_t body = 0;
+            const auto* branch = ConditionalHeader(inst->PhiBlock(body));
+            if (branch != inst->PhiBlock(1)) {
+                body = 1;
+                branch = ConditionalHeader(inst->PhiBlock(body));
+            }
+            if (!branch || branch != inst->PhiBlock(1 - body) ||
+                !SameNativeHandleCondition(NativeHandleCondition(branch->back().Arg(0)), guard)) {
+                break;
+            }
+            value = inst->Arg(body);
+        } else if (inst->GetOpcode() == IR::Opcode::SelectU32) {
+            const auto* vote = AsInstruction(inst->Arg(0), IR::Opcode::VoteAny);
+            const auto* shuffle = AsInstruction(inst->Arg(1), IR::Opcode::ShuffleIndex);
+            if (!vote || !shuffle ||
+                !SameNativeHandleCondition(NativeHandleCondition(vote->Arg(0)), guard) ||
+                !BroadcastsFirstVoter(*shuffle, vote->Arg(0))) {
+                break;
+            }
+            value = StripZeroOperands(shuffle->Arg(0));
+        } else {
+            if (matched_guard && inst->GetOpcode() == IR::Opcode::LoadStorage32) {
+                return value.Resolve();
+            }
+            break;
+        }
+        matched_guard = true;
+    }
+    return original;
 }
 
 constexpr u32 DESCRIPTOR_SIZE = 8;
@@ -315,6 +575,8 @@ IR::Opcode IndexedInstruction(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicSMax32:
     case IR::Opcode::BindlessImageAtomicSMax32:
         return IR::Opcode::ImageAtomicSMax32;
+    case IR::Opcode::BoundImageAtomicUMax64:
+        return IR::Opcode::ImageAtomicUMax64;
     case IR::Opcode::BoundImageAtomicUMax32:
     case IR::Opcode::BindlessImageAtomicUMax32:
         return IR::Opcode::ImageAtomicUMax32;
@@ -349,6 +611,7 @@ bool IsStorageImageOpcode(IR::Opcode opcode) {
     case IR::Opcode::ImageAtomicUMin32:
     case IR::Opcode::ImageAtomicSMax32:
     case IR::Opcode::ImageAtomicUMax32:
+    case IR::Opcode::ImageAtomicUMax64:
     case IR::Opcode::ImageAtomicInc32:
     case IR::Opcode::ImageAtomicDec32:
     case IR::Opcode::ImageAtomicAnd32:
@@ -456,6 +719,7 @@ bool IsBindless(const IR::Inst& inst) {
     case IR::Opcode::BoundImageAtomicUMin32:
     case IR::Opcode::BoundImageAtomicSMax32:
     case IR::Opcode::BoundImageAtomicUMax32:
+    case IR::Opcode::BoundImageAtomicUMax64:
     case IR::Opcode::BoundImageAtomicInc32:
     case IR::Opcode::BoundImageAtomicDec32:
     case IR::Opcode::BoundImageAtomicAnd32:
@@ -482,6 +746,10 @@ static inline u32 ReadCbufCached(Environment& env, u32 index, u32 offset) {
     return v;
 }
 
+// NVN2 separate texture with the sampler encoded directly in the shader.
+// The secondary source is a literal, not an address (see eden_handle).
+constexpr u32 NVN2_LITERAL_SAMPLER = ~0U;
+
 static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr& cbuf) {
     // Must all be uniquely different variables
     // If has secondary, then it will be cbuf.secondary_{index|offset}, else its 0.
@@ -492,8 +760,13 @@ static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr
         return it->second;
     const u32 sec_idx = cbuf.has_secondary ? cbuf.secondary_index  : cbuf.index;
     const u32 sec_off = cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset;
+    if (sec_idx == TextureDescriptor::NVN2_POOL_SAMPLER) {
+        return 0;
+    }
     const u32 lhs = ReadCbufCached(env, cbuf.index, cbuf.offset) << cbuf.shift_left;
-    const u32 rhs = ReadCbufCached(env, sec_idx, sec_off) << cbuf.secondary_shift_left;
+    const u32 rhs = sec_idx == NVN2_LITERAL_SAMPLER
+                        ? sec_off
+                        : ReadCbufCached(env, sec_idx, sec_off) << cbuf.secondary_shift_left;
     const u32 handle = lhs | rhs;
     env.handle_cache.emplace(hk, handle);
     return handle;
@@ -517,20 +790,58 @@ static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
     if (cbuf.handle_program != ~0U) return false;
     return env.IsTexturePixelFormatInteger(GetTextureHandleCached(env, cbuf));
 }
-
-
-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
-static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
-    if (const IR::Inst* key = v.TryInstRecursive()) {
-        if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
-        auto found = Track(v, env, host_info, block);
-        if (found) env.track_cache.emplace(key, *found);
-        return found;
-    }
-    return Track(v, env, host_info, block);
+// A format the instruction names (SUST.D, SUATOM, SURED) is an integer one, and SPIR-V needs the
+// image's sampled type to match it whatever is bound. NXN1X_IMG_TYPED_INT=0 keeps the bound format.
+static bool IsTypedIntegerImage(ImageFormat format) {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("NXN1X_IMG_TYPED_INT");
+        return !(value && *value == '0');
+    }();
+    return enabled && format != ImageFormat::Typeless;
 }
 
-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
+
+// ResolveConditionalPhi depends on the use block. Keep search state local to that block.
+struct HandleSearch {
+    enum class Mode { Resolve, CheckSources };
+
+    Environment& env;
+    const HostTranslateInfo& host_info;
+    IR::Block* block;
+    std::unordered_set<const IR::Inst*> active;
+    std::unordered_set<const IR::Inst*> exhausted;
+
+    std::optional<ConstBufferAddr> TrackCached(const IR::Value& value);
+    std::optional<ConstBufferAddr> Track(const IR::Value& value, Mode mode = Mode::Resolve);
+    std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst);
+};
+
+std::optional<ConstBufferAddr> HandleSearch::TrackCached(const IR::Value& value) {
+    const IR::Inst* const key = value.TryInstRecursive();
+    if (!key) {
+        return Track(value);
+    }
+    if (const auto it = env.track_cache.find(key); it != env.track_cache.end()) {
+        return it->second;
+    }
+    if (exhausted.contains(key)) {
+        return std::nullopt;
+    }
+    if (!active.insert(key).second) {
+        // A back edge alone does not prove a miss. Check the whole reachable graph
+        // without recursively combining operands before ruling out a cyclic expression.
+        if (env.IsNativeProgram()) {
+            Track(value, Mode::CheckSources);
+        }
+        return std::nullopt;
+    }
+    const auto found = Track(value);
+    active.erase(key);
+    if (found) {
+        env.track_cache.emplace(key, *found);
+    }
+    return found;
+}
 
 bool IsMemoryLoad(IR::Opcode opcode) {
     switch (opcode) {
@@ -598,7 +909,63 @@ bool ReadsCbufAtDynamicOffset(const IR::Value& value) {
     return inst->GetOpcode() == IR::Opcode::GetCbufU32 && !inst->Arg(1).Resolve().IsImmediate();
 }
 
-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
+// A native handle can combine a draw-wide sampler with a texture word
+// broadcast from another lane. Neither operand alone identifies the texture.
+const IR::Inst* NativeHandleBroadcast(const IR::Inst* inst) {
+    if (!inst || inst->GetOpcode() != IR::Opcode::BitwiseOr32) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto* shuffle = AsInstruction(StripZeroOperands(inst->Arg(i)), IR::Opcode::ShuffleIndex);
+        const auto* sampler = AsInstruction(inst->Arg(1 - i), IR::Opcode::GetCbufU32);
+        if (shuffle && sampler && sampler->Arg(1).Resolve().IsImmediate() &&
+            AsInstruction(shuffle->Arg(0), IR::Opcode::LoadStorage32)) {
+            return shuffle;
+        }
+    }
+    return nullptr;
+}
+
+// A bounded native constant-buffer read is lowered to zero on the
+// bypass edge and a global word in the taken block.
+const IR::Inst* NativeBoundedWord(const IR::Inst* inst, IR::Value& guard) {
+    if (inst->GetOpcode() != IR::Opcode::Phi || inst->NumArgs() != 2) return nullptr;
+    for (size_t i = 0; i < 2; ++i) {
+        const auto* word = AsInstruction(inst->Arg(i), IR::Opcode::LoadGlobal32);
+        if (!word || inst->Arg(1 - i).Resolve() != IR::Value{0U}) continue;
+        const auto* header = ConditionalHeader(inst->PhiBlock(i));
+        if (!header || header != inst->PhiBlock(1 - i)) continue;
+        guard = header->back().Arg(0);
+        return word;
+    }
+    return nullptr;
+}
+
+bool UsesNativeWord(const IR::Inst* root) {
+    std::vector<const IR::Inst*> pending{root};
+    std::unordered_set<const IR::Inst*> seen;
+    while (!pending.empty()) {
+        const auto* node = pending.back();
+        pending.pop_back();
+        if (!seen.insert(node).second) continue;
+        IR::Value guard;
+        if (NativeBoundedWord(node, guard)) return true;
+        if (IsMemoryLoad(node->GetOpcode()) || IsTextureInstruction(*node) ||
+            IsFloatValue(*node)) continue;
+        for (size_t i = 0; i < node->NumArgs(); ++i) {
+            if (const auto* arg = node->Arg(i).TryInstRecursive()) pending.push_back(arg);
+        }
+    }
+    return false;
+}
+
+bool CombinesStorageHandle(const IR::Inst* inst) {
+    return inst && inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
+           (AsInstruction(inst->Arg(0), IR::Opcode::LoadStorage32) ||
+            AsInstruction(inst->Arg(1), IR::Opcode::LoadStorage32));
+}
+
+std::optional<ConstBufferAddr> HandleSearch::Track(const IR::Value& value, Mode mode) {
     // A value loaded from memory is not a constant buffer word, whatever its address is built
     // from: the search does not look into a load's operands (a handle read from a storage
     // buffer would otherwise be taken from the buffer's address in the constant buffer).
@@ -613,13 +980,22 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
     while (!queue.empty()) {
         const IR::Inst* const inst{queue.front()};
         queue.pop();
-        if (const std::optional result = TryGetConstBuffer(inst, env, host_info, block)) {
-            return result;
-        }
-        // table[dynamic] | word: the word alone is not the handle.
-        if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
-            (ReadsCbufAtDynamicOffset(inst->Arg(0)) || ReadsCbufAtDynamicOffset(inst->Arg(1)))) {
-            return std::nullopt;
+        if (mode == Mode::Resolve || inst->GetOpcode() == IR::Opcode::GetCbufU32 ||
+            inst->GetOpcode() == IR::Opcode::GetCbufU32x2) {
+            if (const std::optional result = TryGetConstBuffer(inst)) {
+                return result;
+            }
+            // The uniform operand may hold only the sampler bits. Let
+            // the handle program evaluate the entire expression per element.
+            if (env.HasNativeInstructions() &&
+                (CombinesStorageHandle(inst) || NativeHandleBroadcast(inst))) {
+                return std::nullopt;
+            }
+            // table[dynamic] | word: the word alone is not the handle.
+            if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
+                (ReadsCbufAtDynamicOffset(inst->Arg(0)) || ReadsCbufAtDynamicOffset(inst->Arg(1)))) {
+                return std::nullopt;
+            }
         }
         if (IsMemoryLoad(inst->GetOpcode())) {
             continue;
@@ -640,6 +1016,11 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
                 queue.push(arg_inst);
             }
         }
+    }
+    // Every composite handle needs at least one resolvable GetCbuf word. Only
+    // exhaustion of this queue proves its absence, including in shared subgraphs.
+    if (env.IsNativeProgram()) {
+        exhausted.insert(visited.begin(), visited.end());
     }
     return std::nullopt;
 }
@@ -673,14 +1054,14 @@ thread_local int g_handle_load_depth{};
 thread_local int g_handle_scaled{};
 
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
-                     const IR::Block* block);
+                     const HandleSearch& search);
 std::optional<IR::Value> SpilledWord(const IR::Inst& load);
 
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
-                        const IR::Block* block) {
+                        const HandleSearch& search) {
     using Op = HandleOp;
     if (value.IsImmediate()) {
-        return BuildHandleNode(value, code, budget, block);
+        return BuildHandleNode(value, code, budget, search);
     }
     const bool outermost = g_handle_depth++ == 0;
     if (outermost) {
@@ -712,7 +1093,7 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
         const size_t start = code.size();
         const u32 first_slot = g_handle_slot_count;
         const IR::Value index_before{g_handle_index};
-        result = BuildHandleNode(value, code, budget, block);
+        result = BuildHandleNode(value, code, budget, search);
         g_handle_slots.erase(inst);
         if (!result) {
             // The Tee of every value the dropped code kept goes with it: a later use of one of
@@ -736,7 +1117,7 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
 }
 
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
-                     const IR::Block* block) {
+                     const HandleSearch& search) {
     if (--budget < 0) {
         return false;
     }
@@ -748,7 +1129,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return true;
     }
     const IR::Inst* const inst{value.InstRecursive()};
-    const auto build = [&](size_t arg) { return BuildHandleProgram(inst->Arg(arg), code, budget, block); };
+    const auto build = [&](size_t arg) { return BuildHandleProgram(inst->Arg(arg), code, budget, search); };
     const auto binary = [&](Op op) {
         if (!build(0) || !build(1)) return false;
         emit(op);
@@ -776,7 +1157,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             g_handle_index_allowed = allowed && g_handle_load_depth == 0;
             g_handle_scaled = 0;
             ++g_handle_load_depth;
-            const bool built{BuildHandleProgram(offset, code, budget, block)};
+            const bool built{BuildHandleProgram(offset, code, budget, search)};
             --g_handle_load_depth;
             g_handle_scaled = scaled;
             g_handle_index_allowed = allowed;
@@ -847,11 +1228,28 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return load_word(inst->Arg(0).InstRecursive(), element.U32() * 4);
     }
     case IR::Opcode::Phi: {
+        if (search.env.IsNativeProgram() && search.env.ShaderStage() == Stage::Fragment) {
+            IR::Value guard;
+            if (const auto* word = NativeBoundedWord(inst, guard)) {
+                const auto* pack = AsInstruction(word->Arg(0), IR::Opcode::PackUint2x32);
+                const auto* pair = pack ? AsInstruction(pack->Arg(0), IR::Opcode::CompositeConstructU32x2)
+                                        : nullptr;
+                if (!pair) return false;
+                ++g_handle_load_depth;
+                const bool ok = BuildHandleProgram(guard, code, budget, search) &&
+                                BuildHandleProgram(pair->Arg(0), code, budget, search) &&
+                                BuildHandleProgram(pair->Arg(1), code, budget, search);
+                --g_handle_load_depth;
+                if (ok) emit(Op::NativeWord);
+                return ok;
+            }
+        }
         // Keep the incoming value that is defined; of two, the one made uniform (the
         // register-to-uniform move a conditional block makes for the handle).
-        const IR::Value resolved{ResolveConditionalPhi(value, block)};
+        const bool native_address = g_handle_load_depth > 0 && search.env.IsNativeProgram();
+        const IR::Value resolved{ResolveConditionalPhi(value, search.block, native_address)};
         if (resolved.IsImmediate() || resolved.InstRecursive() != inst) {
-            return BuildHandleProgram(resolved, code, budget, block);
+            return BuildHandleProgram(resolved, code, budget, search);
         }
         std::optional<size_t> chosen;
         for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
@@ -969,8 +1367,8 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             return false;
         }
         const IR::Inst* const add{op.InstRecursive()};
-        if (!BuildHandleProgram(op, code, budget, block) ||
-            !BuildHandleProgram(add->Arg(0), code, budget, block)) {
+        if (!BuildHandleProgram(op, code, budget, search) ||
+            !BuildHandleProgram(add->Arg(0), code, budget, search)) {
             return false;
         }
         emit(Op::ULt);
@@ -1054,6 +1452,15 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return true;
     }
     case IR::Opcode::SelectU1:
+        if (search.env.IsNativeProgram() && search.env.ShaderStage() == Stage::Fragment) {
+            const auto [pred, inverted] = UnpackNativePredicate(value);
+            if (pred.TryInstRecursive() != inst) {
+                if (!BuildHandleProgram(pred, code, budget, search)) return false;
+                if (inverted) emit(Op::LNot);
+                return true;
+            }
+        }
+        [[fallthrough]];
     case IR::Opcode::SelectU32:
         if (!build(0) || !build(1) || !build(2)) return false;
         emit(Op::Select);
@@ -1061,7 +1468,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
     case IR::Opcode::LoadSharedU32:
         if (g_handle_load_depth > 0) {
             if (const std::optional word{SpilledWord(*inst)}) {
-                return BuildHandleProgram(*word, code, budget, block);
+                return BuildHandleProgram(*word, code, budget, search);
             }
         }
         g_handle_failure = inst->GetOpcode();
@@ -1111,6 +1518,10 @@ void TrimTrailingTees(std::vector<u32>& code) {
 constexpr u32 HANDLE_TABLE_SIZE = 64;
 // A dispatch's table can reach past that: Kirby Air Riders' light bake indexes over 400 entries.
 constexpr u32 COMPUTE_HANDLE_TABLE_SIZE = 512;
+// A fragment can select a material block and add a texture index within it.
+// Such tables exceed 1024 entries. Bound the reservation, then apply both
+// the physical device limits and the shared payload budget before emission.
+constexpr u32 MATERIAL_HANDLE_TABLE_SIZE = 2048;
 
 // The block of each instruction and the immediate dominator of each block of the program the
 // pass on this thread runs on, built when a handle program first needs them (Cooper, Harvey and
@@ -1154,6 +1565,10 @@ public:
                 }
             }
         }
+    }
+
+    [[nodiscard]] IR::Block* BlockOf(const IR::Inst* inst) const {
+        return order[numbers.at(blocks.at(inst))];
     }
 
     /// Whether def runs before use on every path to use.
@@ -1321,13 +1736,13 @@ std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
     return ReadCbufCached(env, index_number, offset_number);
 }
 
-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
+std::optional<ConstBufferAddr> HandleSearch::TryGetConstBuffer(const IR::Inst* inst) {
     switch (inst->GetOpcode()) {
     default:
         return std::nullopt;
     case IR::Opcode::BitwiseOr32: {
-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
-        std::optional rhs{TrackCached(inst->Arg(1), env, host_info, block)};
+        std::optional lhs{TrackCached(inst->Arg(0))};
+        std::optional rhs{TrackCached(inst->Arg(1))};
         if (!lhs || !rhs) {
             return std::nullopt;
         }
@@ -1359,7 +1774,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         if (!shift.IsImmediate()) {
             return std::nullopt;
         }
-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
+        std::optional lhs{TrackCached(inst->Arg(0))};
         if (lhs) {
             lhs->shift_left = shift.U32();
         }
@@ -1387,7 +1802,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
                 return std::nullopt;
             } while (false);
         }
-        std::optional lhs{TrackCached(op1, env, host_info, block)};
+        std::optional lhs{TrackCached(op1)};
         if (lhs) {
             lhs->shift_left = static_cast<u32>(std::countr_zero(op2.U32()));
         }
@@ -1475,10 +1890,264 @@ std::string HandleTree(const IR::Value& v, int depth, int& nodes, std::unordered
     return s + ')';
 }
 
-TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const HostTranslateInfo& host_info) {
+// TrackCached can recover the c2 operand of an OR, but a literal sampler
+// has no cbuf address. Preserve both parts before the recursive search.
+// When the original lane executes under P, so did the uniform update under
+// any(P). Follow only straight-line conditional writes guarded by that same
+// predicate. A phi across a loop or a different condition stays unresolved.
+bool NativeSamplerGuard(IR::Value value, NativeGuard guard) {
+    const auto test = NativeHandleCondition(value);
+    if (SameNativeHandleCondition(test, guard)) {
+        return true;
+    }
+    const auto* restore = AsInstruction(test.first, IR::Opcode::SelectU1);
+    if (test.second || !restore) {
+        return false;
+    }
+    const auto* mask = ZeroTestedBit(restore->Arg(0));
+    const auto [bit_test, inverted] = Condition(restore->Arg(2));
+    const auto* extract = ZeroTestedBit(bit_test);
+    if (!mask || !mask->Arg(0).IsImmediate() || !inverted || !extract ||
+        mask->Arg(1).Resolve() != extract->Arg(1).Resolve()) {
+        return false;
+    }
+    const u32 bit = 1U << mask->Arg(1).U32();
+    if (!(mask->Arg(0).U32() & bit)) {
+        return false;
+    }
+    const auto* packed = AsInstruction(extract->Arg(0), IR::Opcode::BitwiseOr32);
+    if (!packed) {
+        return false;
+    }
+    // Only the vote writes this bit. The rest of the saved mask is irrelevant.
+    for (size_t i = 0; i < 2; ++i) {
+        const auto* keep = AsInstruction(packed->Arg(i), IR::Opcode::BitwiseAnd32);
+        const auto* saved = AsInstruction(StripZeroOperands(packed->Arg(1 - i)), IR::Opcode::SelectU32);
+        if (!keep || keep->Arg(1).Resolve() != IR::Value{~bit} || !saved ||
+            saved->Arg(1).Resolve() != IR::Value{bit} || saved->Arg(2).Resolve() != IR::Value{0U}) {
+            continue;
+        }
+        const auto* vote = AsInstruction(saved->Arg(0), IR::Opcode::VoteAny);
+        return vote && SameNativeHandleCondition(NativeHandleCondition(vote->Arg(0)), guard);
+    }
+    return false;
+}
+
+IR::Value NativeSamplerOperand(IR::Value value, const IR::Block* header) {
+    if (!header || !AsInstruction(value, IR::Opcode::Phi)) {
+        return value.Resolve();
+    }
+    const auto guard = NativeHandleCondition(header->back().Arg(0));
+    boost::container::small_vector<const IR::Inst*, 4> visited;
+    while (const auto* phi = AsInstruction(value, IR::Opcode::Phi)) {
+        if (phi->NumArgs() != 2 || std::ranges::find(visited, phi) != visited.end()) {
+            break;
+        }
+        visited.push_back(phi);
+        const size_t body = ConditionalHeader(phi->PhiBlock(0)) == phi->PhiBlock(1) ? 0 : 1;
+        const auto* branch = ConditionalHeader(phi->PhiBlock(body));
+        if (!branch || branch != phi->PhiBlock(1 - body) ||
+            !NativeSamplerGuard(branch->back().Arg(0), guard)) {
+            break;
+        }
+        value = phi->Arg(body);
+    }
+    return value.Resolve();
+}
+
+// A loop can forward the same handle through several mutually dependent phis.
+// Follow every incoming edge. Only a single shared OR definition proves that
+// the literal sampler belongs to every path, including the loop entry.
+IR::Value NativeInvariantHandle(IR::Value handle) {
+    const auto* root = AsInstruction(handle, IR::Opcode::Phi);
+    if (!root) {
+        return handle;
+    }
+    std::unordered_set<const IR::Inst*> seen{root};
+    boost::container::small_vector<const IR::Inst*, 8> pending{root};
+    IR::Value source;
+    while (!pending.empty()) {
+        const auto* phi = pending.back();
+        pending.pop_back();
+        if (phi->NumArgs() == 0) {
+            return handle;
+        }
+        for (size_t i = 0; i < phi->NumArgs(); ++i) {
+            const auto value = phi->Arg(i).Resolve();
+            if (const auto* next = AsInstruction(value, IR::Opcode::Phi)) {
+                if (seen.insert(next).second) {
+                    pending.push_back(next);
+                }
+            } else if (!AsInstruction(value, IR::Opcode::BitwiseOr32) ||
+                       (!source.IsEmpty() && source != value)) {
+                return handle;
+            } else {
+                source = value;
+            }
+        }
+    }
+    return source.IsEmpty() ? handle : source;
+}
+
+std::optional<ConstBufferAddr> NativeSeparateTexture(IR::Value handle, const IR::Block* block,
+                                                     bool compute) {
+    const auto* header = compute ? ConditionalHeader(block) : nullptr;
+    handle = NativeSamplerOperand(handle, header);
+    if (compute) {
+        handle = NativeInvariantHandle(handle);
+    }
+    const auto* combine = AsInstruction(handle, IR::Opcode::BitwiseOr32);
+    if (!combine) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto bits = NativeSamplerOperand(combine->Arg(i), header);
+        const auto* word = AsInstruction(combine->Arg(1 - i), IR::Opcode::GetCbufU32);
+        if (!bits.IsImmediate() || !bits.U32() || (bits.U32() & 0xfffffU) || !word ||
+            !word->Arg(0).IsImmediate() || !word->Arg(1).IsImmediate()) {
+            continue;
+        }
+        // c2 holds 128 separate textures at 8-byte intervals, then the samplers.
+        const u32 offset = word->Arg(1).U32();
+        // NVN2 compute packs the same host-numbered texture handles in c0.
+        const u32 bank = word->Arg(0).U32();
+        if ((offset & 7U) == 0 && ((bank == 2 && offset >= 0x168 && offset < 0x568) ||
+                                  (compute && bank == 0))) {
+            return ConstBufferAddr{.index = bank,
+                                   .offset = offset,
+                                   .secondary_index = NVN2_LITERAL_SAMPLER,
+                                   .secondary_offset = bits.U32(),
+                                   .count = 1,
+                                   .has_secondary = true};
+        }
+    }
+    return std::nullopt;
+}
+
+// A selection of the form (x - lo > span) ? fallback : x (unsigned).
+// Preserve the entire SSA value. A read of the sampler alone loses x.
+struct NativePoolSamplers {
+    std::optional<u32> cbuf;
+    std::optional<u32> literal;
+};
+
+std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTranslateInfo& host,
+                                                 NativePoolSamplers& samplers, IR::Block& block,
+                                                 IR::Inst& inst) {
+    if (!host.support_handle_table_arrays) {
+        return std::nullopt;
+    }
+    handle = StripZeroOperands(NativeInvariantHandle(handle));
+    const auto* outer = AsInstruction(handle, IR::Opcode::SelectU32);
+    const auto* combine = AsInstruction(outer ? outer->Arg(2) : handle, IR::Opcode::BitwiseOr32);
+    if (!combine) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto idx = combine->Arg(i).Resolve();
+        const auto* select = outer ? outer : AsInstruction(idx, IR::Opcode::SelectU32);
+        if (!select) {
+            continue;
+        }
+        const auto source = combine->Arg(1 - i).Resolve();
+        const bool literal = source.IsImmediate();
+        // Set 1 holds the cbuf sampler. Set 2 is independent: its literal
+        // sampler need not match the one supplied at draw time.
+        const u32 sets = literal ? 3 : 2;
+        if (std::min({host.max_per_stage_descriptor_sampled_images, host.max_per_stage_resources,
+                      host.max_per_stage_descriptor_samplers, host.max_descriptor_set_samplers,
+                      host.max_descriptor_set_sampled_images}) < sets * TextureDescriptor::NVN2_POOL_SIZE) {
+            continue;
+        }
+        u32 offset;
+        if (literal) {
+            offset = source.U32();
+            if (!offset || (offset & 0xfffffU)) {
+                continue;
+            }
+        } else {
+            const auto* word = AsInstruction(source, IR::Opcode::GetCbufU32);
+            if (outer || !word || word->Arg(0).Resolve() != IR::Value{2U} ||
+                !word->Arg(1).Resolve().IsImmediate()) {
+                continue;
+            }
+            offset = word->Arg(1).Resolve().U32();
+            if (offset < 0x568 || offset >= 0x968 || (offset & 7U)) {
+                continue;
+            }
+        }
+        auto& sampler = literal ? samplers.literal : samplers.cbuf;
+        if (sampler && *sampler != offset) {
+            continue;
+        }
+        const auto [condition, inverted] = UnpackNativePredicate(select->Arg(0), true);
+        if (inverted) {
+            continue;
+        }
+        const auto* check = AsInstruction(condition, IR::Opcode::UGreaterThan);
+        const auto fallback = select->Arg(1).Resolve();
+        if (!check || !check->Arg(1).Resolve().IsImmediate() || !fallback.IsImmediate()) {
+            continue;
+        }
+        const auto* add = AsInstruction(check->Arg(0).Resolve(), IR::Opcode::IAdd32);
+        const auto val = outer ? idx : select->Arg(2).Resolve();
+        if (!add || val.IsImmediate()) {
+            continue;
+        }
+        const size_t j = add->Arg(0).Resolve() == val ? 0 : 1;
+        if (add->Arg(j).Resolve() != val || !add->Arg(1 - j).Resolve().IsImmediate()) {
+            continue;
+        }
+        const u32 lo = 0U - add->Arg(1 - j).Resolve().U32();
+        const u32 span = check->Arg(1).Resolve().U32();
+        // If the OR precedes the select, both arms must carry the same
+        // sampler. XOR leaves any differing high bit outside the pool.
+        const u32 alt = fallback.U32() ^ (outer ? offset : 0U);
+        if (!lo || lo >= TextureDescriptor::NVN2_POOL_SIZE || span >= TextureDescriptor::NVN2_POOL_SIZE - lo ||
+            alt < lo || alt > lo + span) {
+            continue;
+        }
+        IR::U32 index{idx};
+        if (outer) {
+            IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+            index = ir.BitwiseAnd(IR::U32{handle}, ir.Imm32(0xfffff));
+        }
+        sampler = offset;
+        return ConstBufferAddr{.index = literal ? 0U : 2U, .offset = offset,
+                               .secondary_index = TextureDescriptor::NVN2_POOL_SAMPLER,
+                               .secondary_offset = lo,
+                               .dynamic_offset = index, .count = 1, .has_secondary = true};
+    }
+    return std::nullopt;
+}
+
+TextureInst MakeInst(HandleSearch& search, IR::Inst& inst, NativePoolSamplers& samplers) {
+    Environment& env = search.env;
+    const HostTranslateInfo& host_info = search.host_info;
+    IR::Block* const block = search.block;
     ConstBufferAddr addr;
     if (IsBindless(inst)) {
-        const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
+        const IR::Value handle{env.IsNativeProgram() ? NativeHandleSource(inst.Arg(0), block)
+                                                     : inst.Arg(0)};
+        if (env.IsNativeProgram() && !IsStorageImageOpcode(IndexedInstruction(inst)) &&
+            inst.Flags<IR::TextureInstInfo>().type != TextureType::Buffer) {
+            const auto flags = inst.Flags<IR::TextureInstInfo>();
+            if (env.ShaderStage() == Stage::Fragment && flags.type == TextureType::Color2D &&
+                !flags.is_depth &&
+                (IndexedInstruction(inst) != IR::Opcode::ImageFetch || inst.Arg(4).IsEmpty())) {
+                if (auto pool = NativePoolTexture(handle, host_info, samplers, *block, inst)) {
+                    return TextureInst{.cbuf = *pool, .inst = &inst, .block = block};
+                }
+            }
+            const bool compute = env.ShaderStage() == Stage::Compute;
+            if (auto separate = NativeSeparateTexture(handle, block, compute)) {
+                return TextureInst{.cbuf = *separate, .inst = &inst, .block = block};
+            }
+        }
+        const bool native_word = env.IsNativeProgram() && env.ShaderStage() == Stage::Fragment &&
+                                 !handle.IsImmediate() && UsesNativeWord(handle.InstRecursive());
+        const std::optional<ConstBufferAddr> track_addr{
+            native_word ? std::nullopt : search.TrackCached(handle)};
 
         if (track_addr) {
             addr = *track_addr;
@@ -1487,7 +2156,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             std::vector<u32> code;
             int budget = 4096;
             g_handle_failure = IR::Opcode::Void;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block)};
+            bool built{g_handle_programs && BuildHandleProgram(handle, code, budget, search)};
             IR::Value index{};
             // Only sampled textures: an array of storage images would have every element taken
             // as written.
@@ -1500,7 +2169,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 budget = 4096;
                 g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block);
+                built = BuildHandleProgram(handle, code, budget, search);
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
@@ -1509,9 +2178,9 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 // Not computable for a whole draw (a handle that changes in a loop): keep the
                 // earlier search through loads, which at least gives the shader a texture.
                 const IR::Inst* legacy_inst{};
-                const std::optional<ConstBufferAddr> legacy{IR::BreadthFirstSearch(inst.Arg(0),
-                    [&env, &host_info, block, &legacy_inst](const IR::Inst* candidate) {
-                        std::optional found{TryGetConstBuffer(candidate, env, host_info, block)};
+                const std::optional<ConstBufferAddr> legacy{IR::BreadthFirstSearch(handle,
+                    [&search, &legacy_inst](const IR::Inst* candidate) {
+                        std::optional found{search.TryGetConstBuffer(candidate)};
                         if (found) {
                             legacy_inst = candidate;
                         }
@@ -1523,7 +2192,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 }
                 // The word the search found may be the pointer a load reads the handle through
                 // (a light table's address): that binds no texture.
-                const bool pointer_word{!ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
+                const bool pointer_word{!ReachesOutsideLoads(handle, legacy_inst, block)};
                 static std::atomic<int> warnings{};
                 if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
                     LOG_WARNING(Shader, "Bindless {} handle not computable per draw (stopped at {}): "
@@ -1538,7 +2207,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                     int nodes = 0;
                     std::unordered_map<const IR::Inst*, int> ids;
                     LOG_WARNING(Shader, "handletree: stage {} start {:#x} {}: {}", static_cast<int>(env.ShaderStage()), env.StartAddress(),
-                                inst.GetOpcode(), HandleTree(inst.Arg(0), 0, nodes, ids));
+                                inst.GetOpcode(), HandleTree(handle, 0, nodes, ids));
                 }
                 return TextureInst{
                     .cbuf = *legacy, .inst = &inst, .block = block, .pointer_word = pointer_word};
@@ -1559,8 +2228,25 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                     g_dominance.emplace(*g_program);
                 }
                 if (g_dominance->Dominates(index.InstRecursive(), &inst)) {
-                    count = env.ShaderStage() == Stage::Compute ? COMPUTE_HANDLE_TABLE_SIZE
-                                                                : HANDLE_TABLE_SIZE;
+                    if (const auto* shuffle = env.HasNativeInstructions()
+                                                  ? NativeHandleBroadcast(handle.TryInstRecursive())
+                                                  : nullptr) {
+                        // A per-lane descriptor index must follow the same lane
+                        // selection at the original active mask, before divergence.
+                        auto& source = *const_cast<IR::Inst*>(shuffle);
+                        IR::IREmitter ir{*g_dominance->BlockOf(shuffle),
+                                         IR::Block::InstructionList::s_iterator_to(source)};
+                        index = ir.ShuffleIndex(IR::U32{index}, IR::U32{shuffle->Arg(1)},
+                                                IR::U32{shuffle->Arg(2)}, IR::U32{shuffle->Arg(3)});
+                    }
+                    count = HANDLE_TABLE_SIZE;
+                    if (env.ShaderStage() == Stage::Compute) {
+                        count = COMPUTE_HANDLE_TABLE_SIZE;
+                    } else if (env.HasNativeInstructions() && env.ShaderStage() == Stage::Fragment &&
+                               CombinesStorageHandle(handle.TryInstRecursive()) &&
+                               AsInstruction(index, IR::Opcode::IAdd32)) {
+                        count = MATERIAL_HANDLE_TABLE_SIZE;
+                    }
                 }
             }
             addr = ConstBufferAddr{
@@ -1599,9 +2285,14 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
 u32 GetTextureHandle(Environment& env, const ConstBufferAddr& cbuf) {
     const u32 secondary_index{cbuf.has_secondary ? cbuf.secondary_index : cbuf.index};
     const u32 secondary_offset{cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset};
+    if (secondary_index == TextureDescriptor::NVN2_POOL_SAMPLER) {
+        return 0;
+    }
     const u32 lhs_raw{env.ReadCbufValue(cbuf.index, cbuf.offset) << cbuf.shift_left};
-    const u32 rhs_raw{env.ReadCbufValue(secondary_index, secondary_offset)
-                      << cbuf.secondary_shift_left};
+    const u32 rhs_raw{secondary_index == NVN2_LITERAL_SAMPLER
+                          ? secondary_offset
+                          : env.ReadCbufValue(secondary_index, secondary_offset)
+                                << cbuf.secondary_shift_left};
     return lhs_raw | rhs_raw;
 }
 
@@ -1637,7 +2328,7 @@ public:
                    desc.secondary_shift_left == existing.secondary_shift_left &&
                    desc.count == existing.count && desc.size_shift == existing.size_shift &&
                    desc.has_secondary == existing.has_secondary &&
-                   desc.handle_program == existing.handle_program;
+                   desc.handle_program == existing.handle_program && desc.scalar == existing.scalar;
         });
     }
 
@@ -1651,6 +2342,7 @@ public:
         image_buffer_descriptors[index].is_written |= desc.is_written;
         image_buffer_descriptors[index].is_read |= desc.is_read;
         image_buffer_descriptors[index].is_integer |= desc.is_integer;
+        image_buffer_descriptors[index].is_atomic |= desc.is_atomic;
         return index;
     }
 
@@ -1678,6 +2370,7 @@ public:
     u32 Add(const ImageDescriptor& desc) {
         const u32 index{Add(image_descriptors, desc, [&desc](const auto& existing) {
             return desc.type == existing.type && desc.format == existing.format &&
+                   desc.is_atomic64 == existing.is_atomic64 &&
                    desc.cbuf_index == existing.cbuf_index &&
                    desc.cbuf_offset == existing.cbuf_offset && desc.count == existing.count &&
                    desc.size_shift == existing.size_shift &&
@@ -1808,6 +2501,10 @@ TextureType ResolvedTextureType(Environment& env, const TextureInst& texture_ins
         }
         return ReadTextureTypeCached(env, cbuf);
     case IR::Opcode::ImageFetch:
+        if (type == TextureType::Color1D && cbuf.handle_program != ~0U && (cbuf.count == 1 || env.ShaderStage() == Stage::Mesh) &&
+            env.nvn2_buffer_fetches.contains(cbuf.handle_program)) {
+            return TextureType::Buffer;
+        }
         // Replace with the bound texture type only when it's a texture buffer
         // If the instruction is 1D and the bound type is 2D, don't change the code and let
         // the rasterizer robustness handle it
@@ -1836,13 +2533,15 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         g_program = nullptr;
         g_dominance.reset();
     };
+    NativePoolSamplers pool_sampler;
     for (IR::Block* const block : program.post_order_blocks) {
         env.track_cache.clear();
+        HandleSearch search{env, host_info, block};
         for (IR::Inst& inst : block->Instructions()) {
             if (!IsTextureInstruction(inst)) {
                 continue;
             }
-            to_replace.push_back(MakeInst(env, block, inst, host_info));
+            to_replace.push_back(MakeInst(search, inst, pool_sampler));
         }
     }
     // Sort instructions to visit textures by constant buffer index, then by offset
@@ -1861,6 +2560,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     u32 last_cbuf_offset{};
     bool last_is_integer{false};
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
+        if (cbuf_addr.has_secondary && cbuf_addr.secondary_index == TextureDescriptor::NVN2_POOL_SAMPLER) {
+            return false;
+        }
         if (cbuf_addr.handle_program != ~0U) {
             // Every handle program is at cbuf 0 offset 0: the cache below can't tell them apart.
             return IsTexturePixelFormatIntegerCached(env, cbuf_addr);
@@ -1882,9 +2584,16 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
         if (texture_inst.cbuf.handle_program != ~0U && opcode != IR::Opcode::ImageQueryDimensions &&
             !IsStorageImageOpcode(opcode)) {
-            handle_program_types.try_emplace(
-                texture_inst.cbuf.handle_program,
-                texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
+            // Size queries must use the very same descriptor type as the fetch.
+            const auto type = texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value();
+            const auto handle = texture_inst.cbuf.handle_program;
+            if (opcode == IR::Opcode::ImageFetch && type == TextureType::Color1D &&
+                (texture_inst.cbuf.count == 1 || env.ShaderStage() == Stage::Mesh) &&
+                env.nvn2_buffer_fetches.contains(handle)) {
+                handle_program_types.insert_or_assign(handle, TextureType::Buffer);
+            } else {
+                handle_program_types.try_emplace(handle, type);
+            }
         }
     }
     const u32 sampled_dynamic_cap = DynamicSampledTextureCap(
@@ -1935,6 +2644,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         case IR::Opcode::ImageAtomicUMin32:
         case IR::Opcode::ImageAtomicSMax32:
         case IR::Opcode::ImageAtomicUMax32:
+        case IR::Opcode::ImageAtomicUMax64:
         case IR::Opcode::ImageAtomicInc32:
         case IR::Opcode::ImageAtomicDec32:
         case IR::Opcode::ImageAtomicAnd32:
@@ -1976,8 +2686,11 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 const IR::U32 y{ir.CompositeExtract(coords, 1)};
                 inst->SetArg(1, ir.CompositeConstruct(ir.ShiftRightArithmetic(x, ir.Imm32(2)), y));
             }
-            const bool is_integer{flags.image_byte_address != 0 ||
-                                  is_texture_pixel_format_integer(cbuf)};
+            // R64_UINT does not fit TextureInstInfo's packed 3-bit format field.
+            const bool wide_max{inst->GetOpcode() == IR::Opcode::ImageAtomicUMax64};
+            const bool is_integer{wide_max || flags.image_byte_address != 0 ||
+                                  is_texture_pixel_format_integer(cbuf) ||
+                                  (env.IsNativeProgram() && IsTypedIntegerImage(flags.image_format))};
             if (flags.type == TextureType::Buffer) {
                 index = descriptors.Add(ImageBufferDescriptor{
                     .format = flags.image_format,
@@ -1989,11 +2702,12 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .count = count,
                     .size_shift = size_shift,
                     .handle_program = cbuf.handle_program,
+                    .is_atomic = is_written && is_read,
                 });
             } else {
                 index = descriptors.Add(ImageDescriptor{
                     .type = flags.type,
-                    .format = flags.image_format,
+                    .format = wide_max ? ImageFormat::R32G32_UINT : flags.image_format.Value(),
                     .is_written = is_written,
                     .is_read = is_read,
                     .is_integer = is_integer,
@@ -2002,6 +2716,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .count = count,
                     .size_shift = size_shift,
                     .is_byte_addressed = flags.image_byte_address != 0,
+                    .is_atomic64 = wide_max,
                     .handle_program = cbuf.handle_program,
                 });
             }
@@ -2009,6 +2724,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         }
         default:
             if (flags.type == TextureType::Buffer) {
+                const auto scalar = env.nvn2_buffer_fetches.find(cbuf.handle_program);
                 index = descriptors.Add(TextureBufferDescriptor{
                     .has_secondary = cbuf.has_secondary,
                     .cbuf_index = cbuf.index,
@@ -2020,6 +2736,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .count = count,
                     .size_shift = size_shift,
                     .handle_program = cbuf.handle_program,
+                    .scalar = scalar == env.nvn2_buffer_fetches.end() ? TexelScalar::Float
+                                                                     : scalar->second,
                 });
             } else {
                 count = std::min(count, sampled_dynamic_cap);
@@ -2061,7 +2779,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         flags.descriptor_index.Assign(index);
         inst->SetFlags(flags);
 
-        if (count > 1) {
+        if (cbuf.has_secondary && cbuf.secondary_index == TextureDescriptor::NVN2_POOL_SAMPLER) {
+            inst->SetArg(0, cbuf.dynamic_offset);
+        } else if (count > 1) {
             const auto insert_point{IR::Block::InstructionList::s_iterator_to(*inst)};
             IR::IREmitter ir{*texture_inst.block, insert_point};
             const IR::U32 element{size_shift != 0

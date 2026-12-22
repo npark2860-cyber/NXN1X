@@ -27,6 +27,8 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/nxn1x_go.h"
+#include "common/nx2_graphics_scale.h"
+#include "common/nx2_shader_setting.h"
 #include "common/npu_fg_settings.h"
 #include "common/time_zone.h"
 
@@ -120,6 +122,14 @@ SwitchableSetting<u32, true> npu_fg_target_fps{
     values.linkage,         60,   30,   120, "npu_fg_target_fps", Category::RendererAdvanced,
     Specialization::Paired, true, false};
 NpuResolutionSetting npu_processing_resolution{values.linkage};
+
+SwitchableSetting<bool> nx2_direct_shaders{
+    values.linkage, false, "nx2_direct_shaders", Category::RendererAdvanced,
+    Specialization::Default, true, false};
+
+SwitchableSetting<u32, true> nx2_docked_graphics_scale{
+    values.linkage, 0, 0, 2, "nx2_docked_graphics_scale", Category::Renderer,
+    Specialization::Paired, true, false};
 
 std::string GetTimeZoneString(TimeZone time_zone) {
     const auto time_zone_index = static_cast<std::size_t>(time_zone);

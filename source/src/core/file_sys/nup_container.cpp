@@ -26,6 +26,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/swap.h"
+#include "core/file_sys/control_metadata.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
 namespace FileSys {
@@ -142,6 +143,7 @@ static_assert(sizeof(TlvHeader) == TlvHeaderSize);
 
 enum MetaType : u16 {
     MetaNpdm = 0x0001,
+    MetaNacp = 0x0002,
     MetaIcon = 0x0003,
     MetaDisplayVersion = 0x0004,
     MetaTitleName = 0x0005,
@@ -785,6 +787,15 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
         switch (header.type) {
         case MetaNpdm:
             package.npdm.assign(payload, payload + header.size);
+            break;
+        case MetaNacp:
+            // Localized titles may be sparse. Only the control record declares support.
+            if ((package.title_id >> 56) == 4 && header.size == sizeof(RawNACP)) {
+                u32_le languages{};
+                std::memcpy(&languages, payload + offsetof(RawNACP, supported_languages),
+                            sizeof(languages));
+                package.supported_languages = languages;
+            }
             break;
         case MetaIcon:
             package.icon.assign(payload, payload + header.size);

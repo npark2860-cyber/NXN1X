@@ -33,6 +33,13 @@ Result OutputDebugString(Core::System& system, u64 address, u64 len) {
     // Only start the thread the very first time this function is called
     if (!flusher_data.thread) {
         flusher_data.thread.emplace([](std::stop_token stop_token) {
+            // A stop request alone cannot wake an idle condition_variable.
+            // Take the waiter's mutex so the notification cannot fall between
+            // the predicate check and the start of either wait.
+            std::stop_callback wake_on_stop{stop_token, [] {
+                std::lock_guard lock{flusher_data.msg_mutex};
+                flusher_data.msg_cv.notify_all();
+            }};
             while (!stop_token.stop_requested()) {
                 std::unique_lock lock(flusher_data.msg_mutex);
                 flusher_data.msg_cv.wait(lock, [&stop_token] {

@@ -17,6 +17,26 @@ inline u64 NativeRegisterCopy(u32 destination_bank, u32 destination, u32 source_
     return 0x5c98000000070000ULL | (u64{10} << 44) | destination | (u64{destination_bank} << 8) |
            (u64{source_bank} << 10) | (u64{source} << 20);
 }
+struct TextureSources {
+    u32 coordinates, handle_slot, count, in_a;
+    bool has_lod;
+};
+// The pressure pass and TEX lowering must agree on the full Ra/Rb spans.
+// The 0x361 handle follows the coordinates. Packed lists of up to four
+// scalars split evenly (rounding Ra up); longer TEX.B lists keep all
+// coordinates in Ra. Unpacked TEX.B and tex_split use that boundary too.
+inline TextureSources GetTextureSources(const Instruction& insn, bool tex_split) {
+    constexpr std::array<u32, 8> coordinate_count{1, 2, 3, 3, 2, 3, 0, 4};
+    const u32 coordinates = coordinate_count[insn.Bits(61, 3)];
+    const u32 lod = insn.Bits(87, 3);
+    const bool has_lod = lod == 2 || lod == 3 || lod == 6 || lod == 7;
+    const bool tex_b = insn.Bits(0, 12) == 0x361;
+    const u32 handle_slot = tex_b ? 1 : 0;
+    const u32 count = coordinates + handle_slot + has_lod + insn.Bits(76, 1) + insn.Bits(78, 1);
+    const bool unpacked = !insn.Bits(60, 1) && (tex_b || tex_split);
+    const u32 in_a = unpacked ? coordinates : count <= 4 ? (count + 1) / 2 : tex_b ? coordinates : 4;
+    return {coordinates, handle_slot, count, in_a, has_lod};
+}
 // Preserve high guest registers in SSA while borrowing aligned low quartets
 // for one native instruction. The expanded instruction owns its temporary bank.
 inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 reserved) {
@@ -38,6 +58,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0xb07:
     case 0xb08:
     case 0xd08:
+    case 0x907: // FRND.F16 immediate
     case 0x908:
     case 0x919:
     case 0x925:
@@ -45,6 +66,37 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0xa45:
         operand(16);
         break;
+    case 0x364: { // TLD4.B 2D, with an optional packed offset after the handle
+        if (input.Bits(61, 3) != 1 || input.Bits(77, 4)) {
+            result.valid = false;
+            return result;
+        }
+        operand(24, 2);
+        operand(32, 1 + input.Bits(76, 1));
+        const u32 taps = static_cast<u32>(std::popcount(input.Bits(72, 4)));
+        const u32 first = input.Bits(64, 8) == 255 ? taps : std::min(taps, 2U);
+        operand(16, first);
+        if (taps > first) operand(64, taps - first);
+        break;
+    }
+    case 0x361: { // TEX.B
+        const auto sources = GetTextureSources(input, false);
+        operand(24, sources.in_a);
+        operand(32, sources.count - sources.in_a);
+        const u32 components = std::popcount(input.Bits(72, 4));
+        const bool half = input.Bits(79, 1);
+        const u32 registers = half ? (components + 1) / 2 : components;
+        const bool split = input.Bits(64, 8) != 255;
+        const u32 first = split ? std::min(registers, half ? 1U : 2U) : registers;
+        if (!sources.coordinates || !components) {
+            result.valid = false;
+            return result;
+        }
+        operand(16, first);
+        if (registers > first)
+            operand(64, registers - first);
+        break;
+    }
     case 0x582: {
         const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
         operand(16, count);
@@ -67,10 +119,13 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x807:
     case 0xa07:
     case 0x808:
+    case 0x809:
+    case 0x80a:
     case 0xa08:
     case 0xa09:
     case 0xa0a:
     case 0xa17:
+    case 0xf89: // SHFL with immediate lane and clamp
     case 0x923:
     case 0x820:
     case 0xa20:
@@ -86,6 +141,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0x220:
     case 0x221:
     case 0x209:
+    case 0x20a:
         operand(16);
         operand(24);
         operand(32);
@@ -98,6 +154,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(16);
         operand(24);
         break;
+    case 0x619: // SHF with a constant high word and a register shift
     case 0xa19:
     case 0xa24:
     case 0xa27:
@@ -138,9 +195,36 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(24);
         operand(32);
         break;
+    case 0x3a9: // ATOMG.CAS: 64-bit address, compare and replacement.
+        operand(16);
+        operand(24, 2);
+        operand(32);
+        operand(64);
+        break;
     case 0x9a8: // ATOMG: result in Rd, data operand at bit 32.
         operand(16);
         operand(32);
+        break;
+    case 0x589: // SHFL with register lane and immediate clamp
+        operand(16);
+        operand(24);
+        operand(32);
+        break;
+    case 0x816: // PRMT with an immediate selector
+    case 0x822: // FSWZADD, bits 32-39 encode the swizzle pattern
+        operand(16);
+        operand(24);
+        operand(64);
+        break;
+    case 0x3a1: // MATCH
+        operand(16);
+        operand(24, input.Bits(73, 1) ? 2 : 1);
+        break;
+    case 0x36d: // TXD.B: handle followed by the two coordinates
+        operand(16, std::min(2U, static_cast<u32>(std::popcount(input.Bits(72, 4)))));
+        operand(24, 3);
+        operand(32, 4);
+        if (const auto n = std::popcount(input.Bits(72, 4)); n > 2) operand(64, n - 2);
         break;
     case 0xb6c:
     case 0xf6c: // TXD: results in Rd/Rd+1 and the second pair, coordinates in Ra (Ra+2 is the layer
@@ -186,8 +270,8 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(16);
         break;
     case 0x59f:
-        operand(24, input.Bits(61, 3) == 1 ? 1 : input.Bits(61, 3) == 5 ? 3 : 2);
-        operand(32);
+        operand(24, input.Bits(61, 3) == 1 ? 1 : input.Bits(61, 3) >= 4 ? 3 : 2);
+        operand(32, input.Bits(73, 3) == 2 ? 2 : 1);
         break;
     case 0x98e:
         operand(24, input.Bits(72, 1) ? 2 : 1);

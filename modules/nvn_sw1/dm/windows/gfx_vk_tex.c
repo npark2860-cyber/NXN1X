@@ -206,7 +206,10 @@ void vk_rdi_log(void) {
 // (alias_link) is written by the GPU, and ovw_sweep drops the marked ones not looked up for EVICT_KEEP presents. DM_VK_KEPT_OVERWRITE_DROP=0 turns it off
 static int g_ovw_pending; static uint64_t g_ovw_dropped, g_ovw_bytes;
 static int ovw_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_KEPT_OVERWRITE_DROP"); on = !e || atoi(e) != 0; } return on; }
+extern int g_vk_dlm;   // dlssmap (gfx_vk_dlssmap.inc, NXN1X_DLSSMAP, log only): it counts an image's writes itself
+void vk_dlm_image_write(vkimg_t *im, int upload);
 static void note_image_write(vkimg_t *im) {
+    if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_image_write(im, 0);
     rdi_use(im, 1);   // slot12 replaydiag
     if (im && dm_sdk_ounce()) image_version_advance(im);
     if (im && im->novl && ovw_on()) for (int i = 0; i < im->novl; i++) { vkimg_t *o = im->ovl[i]; if (o->keep_gw && !o->ovw) { o->ovw = 1; g_ovw_pending = 1; } }   // relovl
@@ -250,6 +253,7 @@ void vk_tex_content_changed(vkimg_t *im) {
     note_image_write(im);
 }
 static void content_cpu_upload(vkimg_t *im) {
+    if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_image_write(im, 1);   // dlssmap (log only)
     clrdiag_upload(im);   // clrorder (diagnostic)
     if (im) im->scaled_valid = 0;
     if (im && dm_sdk_ounce()) image_version_advance(im);

@@ -4,11 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>   // S1c (parallel recording): nvn_eden_shader::has_code
+#include <cstdlib>   // failed shader dump switch
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>   // amp corpus key
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
@@ -23,7 +27,11 @@
 #include "common/fs/path_util.h"   // NVN2 compute control dump
 #include "common/logging.h"
 #include "common/settings.h"   // NVN2
+#include "shader_recompiler/frontend/ampere/decode.h"
+#include "shader_recompiler/frontend/ampere/operands.h"
+#include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "video_core/nvn/nvn_shader_bridge.h"
+#include "video_core/nvn/nvn_direct_first.h"
 #include "video_core/nvn/nvn_pipeline_key.h"
 #include "video_core/nvn/nvn_shader_env.h"
 #include "video_core/shader_handle_program.h"
@@ -56,14 +64,19 @@ struct nvn_eden_shader {
     NvnShaderSource source;
     std::atomic<bool> has_code{};
     bool detect_stage{};
+    std::optional<bool> storage_read_only; // immutable code, guarded by lower_mutex
     std::mutex lower_mutex;   // NVN2: the lowering, made once by the first environment
     std::shared_ptr<const VideoCommon::LoweredNativeCode> lowered;
+    // Direct-first decisions are independent of the legacy hash (also used by
+    // diagnostics). A pipeline retry can always retrieve the original lowering.
+    std::shared_ptr<const VideoCommon::LoweredNativeCode> selected;
     size_t analyzed_size{};
     std::optional<u64> hash;   // computed once, from the code copy
 };
 
 namespace {
 constexpr u32 MAX_CODE = 1u << 24;   // as the host's keys_hash
+constexpr std::string_view CORPUS_PROFILE_TAG = "AMPPROF1";
 
 // Call only from an NXN1X.exe exception handler. Records out-of-memory conditions
 // on the native session latch while allowing NXN1X.exe's catch block to finish
@@ -144,6 +157,90 @@ int DetectStage(const NvnShaderSource& src) {
     }
 }
 
+// The translation profile and host limits the shader path uses for this title, as the raw structs behind a tag, their
+// sizes and the title's id (profile_<title>.bin), so the tests translate with the product's values. Written again when
+// a value changes: the title's settings arrive after the device's. The caller holds the collection mutex.
+void CollectCorpusProfile(const std::filesystem::path& folder) {
+    static_assert(std::is_trivially_copyable_v<Shader::Profile>);
+    static_assert(std::is_trivially_copyable_v<Shader::HostTranslateInfo>);
+    const Vulkan::PipelineCache* const cache = Vulkan::NvnBridge::GetPipelineCache();
+    if (cache == nullptr) {
+        return;
+    }
+    const Shader::Profile& profile = cache->NvnProfile();
+    const Shader::HostTranslateInfo& host_info = cache->NvnHostInfo();
+    const std::array<u32, 2> sizes{static_cast<u32>(sizeof(profile)), static_cast<u32>(sizeof(host_info))};
+    const u64 program_id = Vulkan::NvnBridge::GetProgramId();
+    std::vector<u8> blob;
+    const auto append = [&blob](const void* data, size_t size) {
+        const u8* const bytes = static_cast<const u8*>(data);
+        blob.insert(blob.end(), bytes, bytes + size);
+    };
+    append(CORPUS_PROFILE_TAG.data(), CORPUS_PROFILE_TAG.size());
+    append(sizes.data(), sizeof(sizes));
+    append(&program_id, sizeof(program_id));
+    append(&profile, sizeof(profile));
+    append(&host_info, sizeof(host_info));
+    static std::vector<u8> written;
+    if (blob == written) {
+        return;
+    }
+    const auto path = folder / fmt::format("profile_{:016x}.bin", program_id);
+    std::FILE* const f = std::fopen(path.string().c_str(), "wb");
+    if (f == nullptr) {
+        LOG_ERROR(Render_Vulkan, "amp corpus: cannot open {}", path.string());
+        return;
+    }
+    const bool complete = std::fwrite(blob.data(), 1, blob.size(), f) == blob.size();
+    std::fclose(f);
+    if (!complete) {
+        LOG_ERROR(Render_Vulkan, "amp corpus: short write to {}", path.string());
+        return;
+    }
+    written = std::move(blob);
+}
+
+// Diagnostic, off by default (NXN1X_AMP_CORPUS=1): every Switch 2 shader the game hands over is written once to
+// <log dir>/amp_corpus/<stage>_<code hash>_<control hash>.bin in the failed shader dump's layout (control section, then
+// code area), so tools/ampere can count the programs a title uses, not only the ones the lowering refused.
+void CollectCorpusShader(const NvnShaderSource& source) {
+    static const bool enabled = [] {
+        const char* const e = std::getenv("NXN1X_AMP_CORPUS");
+        return e != nullptr && *e == '1';
+    }();
+    if (!enabled || !source.nvn2) {
+        return;
+    }
+    const u32 control_size = std::min<u32>(source.control_size, static_cast<u32>(source.control.size()));
+    const u64 code_hash = Common::CityHash64(reinterpret_cast<const char*>(source.code.data()), source.code.size());
+    const u64 control_hash = Common::CityHash64(reinterpret_cast<const char*>(source.control.data()), control_size);
+    static std::mutex mu;
+    static std::set<std::pair<u64, u64>> done;
+    std::scoped_lock lock{mu};
+    if (!done.emplace(code_hash, control_hash).second) {
+        return;
+    }
+    const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "amp_corpus";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    CollectCorpusProfile(folder);
+    const auto path = folder / fmt::format("{}_{:016x}_{:08x}.bin", source.nvn_stage, code_hash, static_cast<u32>(control_hash));
+    if (std::filesystem::exists(path, ec)) {
+        return;
+    }
+    std::FILE* const f = std::fopen(path.string().c_str(), "wb");
+    if (f == nullptr) {
+        LOG_ERROR(Render_Vulkan, "amp corpus: cannot open {}", path.string());
+        return;
+    }
+    const bool written = std::fwrite(source.control.data(), 1, control_size, f) == control_size &&
+                         std::fwrite(source.code.data(), 1, source.code.size(), f) == source.code.size();
+    std::fclose(f);
+    if (!written) {
+        LOG_ERROR(Render_Vulkan, "amp corpus: short write to {}", path.string());
+    }
+}
+
 bool CopyCode(nvn_eden_shader& s, const void* code, u32 code_size) {
     if (!code || code_size == 0 || code_size >= MAX_CODE) {
         return false;
@@ -163,6 +260,7 @@ bool CopyCode(nvn_eden_shader& s, const void* code, u32 code_size) {
         s.source.nvn_stage = DetectStage(s.source);
     }
     s.has_code.store(true, std::memory_order_release);   // S1c: last, after the code and its stage (was before the stage was detected)
+    CollectCorpusShader(s.source);
     return true;
 }
 // NVN2: one lowering per shader, shared by its environments (the Maxwell path keeps it in ShaderInfo::lowered_native)
@@ -175,13 +273,37 @@ std::shared_ptr<const VideoCommon::LoweredNativeCode> Lowered(nvn_eden_shader& s
 }
 
 void KeepLowered(nvn_eden_shader& s, const NvnEnvironment& env) {
-    if (!s.source.nvn2) {
+    if (!s.source.nvn2 || (env.IsDirectNativeProgram() &&
+                          VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst)) {
         return;
     }
     std::scoped_lock lock{s.lower_mutex};
     if (!s.lowered) {
         s.lowered = env.LoweredNative();
     }
+}
+
+std::shared_ptr<const VideoCommon::LoweredNativeCode> PipelineCode(
+    nvn_eden_shader& shader, const nvn_eden_query* query, const Vulkan::PipelineCache& cache,
+    bool retry) {
+    if (retry || !shader.source.nvn2 ||
+        VideoCommon::NativeFrontendMode() != VideoCommon::NativeFrontend::DirectFirst) {
+        return Lowered(shader);
+    }
+    {
+        std::scoped_lock lock{shader.lower_mutex};
+        if (shader.selected) {
+            return shader.selected;
+        }
+    }
+    // Translation calls guest query callbacks. Do not hold the shader mutex across them.
+    auto selected = VideoCommon::Nvn::SelectNvn2Frontend(
+        shader.source, query, cache.NvnHostInfo(), cache.NvnProfile(), Lowered(shader));
+    std::scoped_lock lock{shader.lower_mutex};
+    if (!shader.selected) {
+        shader.selected = std::move(selected);
+    }
+    return shader.selected;
 }
 // shadertime (NPARK 11-27: stalls of 1-58 s in play): a single shader call on the replay over 50 ms (a translation, a graphics or compute pipeline asked of
 // Eden's cache, a wait for a pipeline still building) is logged in red with its kind and key, so a stall names its path
@@ -216,6 +338,10 @@ void ShaderTimeNoteNs(ShaderTimeKind kind, u64 ns, s64 now, u64 key) {
 // program. Keep the scan result on the shader, but give each environment its
 // own code window and descriptor queries, just as on a cold build.
 u64 PrepareProgram(nvn_eden_shader& shader, NvnEnvironment& env) {
+    if (shader.source.nvn2 && env.IsDirectNativeProgram() &&
+        VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst) {
+        return env.Analyze().value_or(0);
+    }
     size_t size;
     u64 hash;
     {
@@ -314,6 +440,56 @@ int nvn_eden_shader_stage(const nvn_eden_shader* s) {
     return s && s->has_code ? s->source.nvn_stage : -1;
 }
 
+// At the first dry pass there is no descriptor layout yet. Inspect exactly the
+// instruction range used by GenericEnvironment::LowerNativeCode, including
+// branches. Image loads are serial too (eden_pipe_sw). Never infer safety
+// from a missing opcode, a truncated capture, or the header flag alone.
+int nvn_eden_shader_storage_read_only(nvn_eden_shader* s) {
+    using namespace Shader::Ampere;
+    if (!s || !s->has_code || !s->source.nvn2 ||
+        (s->source.nvn_stage != 0 && s->source.nvn_stage != 1)) {
+        return 0;
+    }
+    std::scoped_lock lock{s->lower_mutex};
+    if (!s->storage_read_only.has_value()) {
+        s->storage_read_only = [&] {
+            const auto& code = s->source.code;
+            constexpr auto header = VideoCommon::Nvn::Control2::GRAPHICS_HEADER;
+            if (code.size() < header) {
+                return false;
+            }
+            u32 flags;
+            std::memcpy(&flags, code.data(), sizeof(flags));
+            if (flags & (1U << 16)) { // SPH does_global_store
+                return false;
+            }
+            ProgramCaptureState capture;
+            for (u32 i = 0; i < ProgramCaptureState::MaximumInstructions; ++i) {
+                const size_t offset = header + i * sizeof(Instruction);
+                if (offset + sizeof(Instruction) > code.size()) {
+                    return false;
+                }
+                Instruction inst;
+                std::memcpy(&inst, code.data() + offset, sizeof(inst));
+                if (!FindForm(inst)) {
+                    return false;
+                }
+                const auto effects = EffectsOf(inst);
+                if (effects.memory == MemoryClass::Image ||
+                    (effects.memory == MemoryClass::Global && effects.access != MemoryAccess::Load)) {
+                    return false;
+                }
+                const auto status = capture.Observe(inst, i);
+                if (status != ProgramCaptureState::Result::Continue) {
+                    return status == ProgramCaptureState::Result::Complete;
+                }
+            }
+            return false;
+        }();
+    }
+    return *s->storage_read_only;
+}
+
 void nvn_eden_shader_free(nvn_eden_shader* s) {
     delete s;
 }
@@ -354,12 +530,20 @@ uint64_t nvn_eden_shader_hash(nvn_eden_shader* s) {
 }
 
 int nvn_eden_shader_nvn2_c0(const nvn_eden_shader* s, uint32_t out[8]) {
+    return nvn_eden_shader_nvn2_c0_blocks(s, out, nullptr);
+}
+
+int nvn_eden_shader_nvn2_c0_blocks(const nvn_eden_shader* s, uint32_t out[8],
+                                  uint32_t* second_push_bytes) {
     namespace C2 = VideoCommon::Nvn::Control2;
     if (!s || !s->has_code || !s->source.nvn2 || s->source.nvn_stage != 5 || s->source.control_size < C2::READ_SIZE) {
         return 0;
     }
     const auto& c = s->source.control;
     out[0] = u32{c[C2::PUSH_WORDS]} * 4;
+    if (second_push_bytes) {
+        *second_push_bytes = u32{c[C2::PUSH_WORDS + 1]} * 4;
+    }
     out[1] = c[C2::C0_UBOS];
     out[2] = c[C2::C0_SSBOS];
     out[3] = c[C2::C0_TEXTURES];
@@ -367,6 +551,19 @@ int nvn_eden_shader_nvn2_c0(const nvn_eden_shader* s, uint32_t out[8]) {
     out[5] = c[C2::C0_SEP_SAMPLERS];
     out[6] = c[C2::C0_IMAGES];
     out[7] = u32{c[C2::C0_SIZE]} | (u32{c[C2::C0_SIZE + 1]} << 8);
+    return 1;
+}
+
+int nvn_eden_shader_nvn2_c0_layout(const nvn_eden_shader* s, uint32_t out[8],
+                                  uint32_t push_bytes[8]) {
+    namespace C2 = VideoCommon::Nvn::Control2;
+    if (!nvn_eden_shader_nvn2_c0(s, out)) {
+        return 0;
+    }
+    static_assert(C2::PUSH_WORDS + 8 == C2::C0_UBOS);
+    for (u32 i = 0; i < 8; ++i) {
+        push_bytes[i] = u32{s->source.control[C2::PUSH_WORDS + i]} * 4;
+    }
     return 1;
 }
 
@@ -489,9 +686,13 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
         push({.kind = NVN_EB_UBO, .count = d.count, .cbuf = d.index});
     }
     for (const auto& d : info.storage_buffers_descriptors) {
-        push({.kind = NVN_EB_SSBO, .is_written = d.is_written, .count = d.count,
+        const bool raw_store = d.cbuf_index == Shader::GMEM_MAP_CBUF_INDEX &&
+                               info.stores_global_memory;
+        push({.kind = NVN_EB_SSBO, .is_written = d.is_written || raw_store, .count = d.count,
               .cbuf = d.cbuf_index, .offset = d.cbuf_offset, .indirect_offset = d.indirect_offset,
-              .is_atomic = d.is_atomic, .ssbo_desc = &d});
+              .is_atomic = d.is_atomic, .ssbo_desc = &d,
+              .raw_banks = static_cast<u16>(raw_store ? d.raw_banks : 0),
+              .raw_stride_log2 = d.raw_stride_log2, .raw_count_offset = d.raw_count_offset});
     }
     for (const auto& d : info.texture_buffer_descriptors) {
         push({.kind = NVN_EB_TBUF, .count = d.count, .cbuf = d.cbuf_index, .offset = d.cbuf_offset,
@@ -504,7 +705,8 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
     for (const auto& d : info.image_buffer_descriptors) {
         push({.kind = NVN_EB_IMG_TBUF, .is_written = d.is_written, .is_integer = d.is_integer,
               .count = d.count, .cbuf = d.cbuf_index, .offset = d.cbuf_offset,
-              .size_shift = d.size_shift, .handle_info = d.handle_program == ~0U ? nullptr : &info, .handle_program = d.handle_program});
+              .size_shift = d.size_shift, .handle_info = d.handle_program == ~0U ? nullptr : &info, .handle_program = d.handle_program,
+              .is_atomic = d.is_atomic});
     }
     for (const auto& d : info.texture_descriptors) {
         const bool is_ptr = d.handle_is_pointer_word ||
@@ -526,6 +728,9 @@ void AddStage(const Shader::Info& info, int nvn_stage, std::vector<nvn_eden_bind
                         .count = d.count, .cbuf = d.cbuf_index, .offset = d.cbuf_offset,
                         .size_shift = d.size_shift, .handle_info = d.handle_program == ~0U ? nullptr : &info, .handle_program = d.handle_program,
                         .img_format = static_cast<uint8_t>(d.format)};
+        if (d.is_atomic64) {
+            b.img_format |= NVN_EDEN_IMAGE_ATOMIC64;
+        }
         Dim(d.type, b);
         push(b);
     }
@@ -608,15 +813,58 @@ uint32_t nvn_eden_eval_handle(const nvn_eden_bind* bind, uint32_t element, const
             base &= ~(std::max<u64>(1, alignment) - 1);
             return base && base <= UINT64_MAX - offset ? read_word(base + offset) : 0;
         };
-        return Shader::EvaluateHandleProgram(info.handle_programs[bind->handle_program], cbuf, storage, element).value_or(0);
+        return Shader::EvaluateHandleProgram(info.handle_programs[bind->handle_program], cbuf, storage, element,
+                                             read_word).value_or(0);
     } catch (...) {
         return 0;
     }
 }
 
+// Diagnostic, off by default (NXN1X_FAILED_SHADER_DUMP=1): a shader whose pipeline failed to
+// translate is written once to <log dir>/failed_shaders/<stage>_<hash>.bin as its control
+// section followed by its code area, so the unsupported instruction can be read offline.
+static void DumpFailedShader(const nvn_eden_shader* shader) {
+    static const bool enabled = [] {
+        const char* const e = std::getenv("NXN1X_FAILED_SHADER_DUMP");
+        return e != nullptr && *e == '1';
+    }();
+    if (!enabled || shader == nullptr || !shader->has_code) {
+        return;
+    }
+    const NvnShaderSource& source = shader->source;
+    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(source.code.data()), source.code.size());
+    static std::mutex mu;
+    static std::set<u64> done;
+    std::scoped_lock lock{mu};
+    if (!done.insert(hash).second) {
+        return;
+    }
+    const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "failed_shaders";
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const auto path = folder / fmt::format("{}_{:016x}.bin", source.nvn_stage, hash);
+    std::FILE* const f = std::fopen(path.string().c_str(), "wb");
+    if (f == nullptr) {
+        LOG_ERROR(Render_Vulkan, "failed shader dump: cannot open {}", path.string());
+        return;
+    }
+    const u32 control_size = std::min<u32>(source.control_size, static_cast<u32>(source.control.size()));
+    std::fwrite(source.control.data(), 1, control_size, f);
+    std::fwrite(source.code.data(), 1, source.code.size(), f);
+    std::fclose(f);
+    LOG_INFO(Render_Vulkan, "failed shader dump: stage {} control {} code {} bytes -> {}", source.nvn_stage,
+             control_size, source.code.size(), path.string());
+}
+
 nvn_eden_pipeline* nvn_eden_graphics_pipeline(nvn_eden_shader* const shaders[5],
                                               const nvn_eden_draw_state* draw,
                                               const nvn_eden_query* query) {
+    return nvn_eden_mesh_pipeline_buffers(shaders, draw, query, nullptr, 0);
+}
+
+nvn_eden_pipeline* nvn_eden_mesh_pipeline_buffers(nvn_eden_shader* const shaders[5],
+    const nvn_eden_draw_state* draw, const nvn_eden_query* query,
+    const nvn_eden_buffer_fetch* fetches, uint32_t count) {
     nvnh_guard_check();
     bool check_guard = false;
     nvn_eden_pipeline* out_pipeline = nullptr;
@@ -640,59 +888,86 @@ nvn_eden_pipeline* nvn_eden_graphics_pipeline(nvn_eden_shader* const shaders[5],
             LOG_ERROR(Render_Vulkan, "NVN draw: depth VkFormat {} has no Maxwell format", draw->depth_format);
             return nullptr;
         }
-        // the fragment program's early fragment tests are the NVN driver's (control +0x718), whatever
-        // the replay put in the draw state
+        // Use the driver's fragment control section even when the replay supplied a different flag.
         nvn_eden_draw_state state = *draw;
-        state.early_fragment = shaders[1] && shaders[1]->has_code
-                                   ? (shaders[1]->source.ControlWord(VideoCommon::Nvn::Control::EARLY_FRAGMENT) != 0)
-                                   : 0;
+        state.early_fragment = 0;
+        if (shaders[1] && shaders[1]->has_code) {
+            const auto& source = shaders[1]->source;
+            state.early_fragment = source.nvn2
+                                       ? source.Nvn2EarlyFragmentTests()
+                                       : source.ControlWord(VideoCommon::Nvn::Control::EARLY_FRAGMENT) != 0;
+        }
         draw = &state;
-        Vulkan::GraphicsPipelineCacheKey key;
-        std::memset(&key, 0, sizeof(key));   // unique object representation: no stray bytes in the key
+        const auto build = [&](bool retry, bool& direct) -> nvn_eden_pipeline* {
+            Vulkan::GraphicsPipelineCacheKey key;
+            std::memset(&key, 0, sizeof(key));   // unique object representation: no stray bytes in the key
 
-        // environments in program order (VertexB, TCS, TES, GS, FS), as CreateGraphicsPipeline takes them
-        std::array<std::optional<NvnEnvironment>, 6> envs;
-        for (int st = 0; st < 5; ++st) {
-            nvn_eden_shader* const s = shaders[st];
-            if (!s || !s->has_code) {
-                continue;
+            // environments in program order (VertexB, TCS, TES, GS, FS), as CreateGraphicsPipeline takes them
+            std::array<std::optional<NvnEnvironment>, 6> envs;
+            for (int st = 0; st < 5; ++st) {
+                nvn_eden_shader* const s = shaders[st];
+                if (!s || !s->has_code) {
+                    continue;
+                }
+                auto& env = envs[PROGRAM_OF_NVN[st]].emplace(s->source, query, PipelineCode(*s, query, *cache, retry));
+                KeepLowered(*s, env);
+                direct |= s->source.nvn2 && env.IsDirectNativeProgram() &&
+                          VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst;
+                const s64 translate_start = ShaderTimeNow();
+                u64 hash = PrepareProgram(*s, env);
+                ShaderTimeNote(ST_TRANSLATE, translate_start, hash);
+                if (hash == 0) {
+                    return nullptr;
+                }
+                // Match the translation to the bound mesh fetch types, including
+                // cache hits when another draw used a 1D texture for this program.
+                if (count && s->source.nvn2 && s->source.nvn_stage == 7) {
+                    if (!fetches) return nullptr;
+                    for (u32 i = 0; i < count; ++i) {
+                        const auto [program, scalar] = fetches[i];
+                        if (scalar > NVN_TEXEL_SINT || program == ~0U ||
+                            !env.nvn2_buffer_fetches.emplace(program, static_cast<Shader::TexelScalar>(scalar)).second) {
+                            return nullptr;
+                        }
+                    }
+                    hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(fetches),
+                                                      sizeof(*fetches) * count, hash);
+                }
+                key.unique_hashes[PROGRAM_OF_NVN[st]] = hash;
             }
-            auto& env = envs[PROGRAM_OF_NVN[st]].emplace(s->source, query, Lowered(*s));
-            KeepLowered(*s, env);
-            const s64 translate_start = ShaderTimeNow();
-            const u64 hash = PrepareProgram(*s, env);
-            ShaderTimeNote(ST_TRANSLATE, translate_start, hash);
-            if (hash == 0) {
-                return nullptr;
-            }
-            key.unique_hashes[PROGRAM_OF_NVN[st]] = hash;
-        }
-        static thread_local VideoCommon::Nvn::Maxwell regs;
-        VideoCommon::Nvn::FillNvnRegs(regs, *draw);
-        VideoCommon::Nvn::FillNvnGraphicsKey(
-            key.state, regs, static_cast<VideoCommon::Nvn::Maxwell::PrimitiveTopology>(draw->primitive),
-            cache->NvnDynamicFeatures());
-        key.state.vertex_pulling.Assign(draw->vertex_pull ? 1 : 0);   // vtxpull: in the key (and its disk-cache entry), vk_vertex_pulling.h
+            static thread_local VideoCommon::Nvn::Maxwell regs;
+            VideoCommon::Nvn::FillNvnRegs(regs, *draw);
+            VideoCommon::Nvn::FillNvnGraphicsKey(
+                key.state, regs, static_cast<VideoCommon::Nvn::Maxwell::PrimitiveTopology>(draw->primitive),
+                cache->NvnDynamicFeatures());
+            key.state.vertex_pulling.Assign(draw->vertex_pull ? 1 : 0);   // vtxpull: in the key (and its disk-cache entry), vk_vertex_pulling.h
 
-        boost::container::static_vector<VideoCommon::GenericEnvironment*, 6> env_ptrs;
-        for (auto& env : envs) {
-            if (env) {
-                env_ptrs.push_back(&*env);
+            boost::container::static_vector<VideoCommon::GenericEnvironment*, 6> env_ptrs;
+            for (auto& env : envs) {
+                if (env) {
+                    env_ptrs.push_back(&*env);
+                }
             }
-        }
-        const s64 graphics_start = ShaderTimeNow();
-        Vulkan::GraphicsPipeline* const pipeline = cache->NvnGraphicsPipeline(key, env_ptrs);
-        ShaderTimeNote(ST_GRAPHICS, graphics_start, key.unique_hashes[0] ^ key.unique_hashes[4]);
-        for (auto& env : envs) {
-            if (env) {
-                env->SetQuery(nullptr);
+            const s64 graphics_start = ShaderTimeNow();
+            Vulkan::GraphicsPipeline* const pipeline = cache->NvnGraphicsPipeline(key, env_ptrs);
+            ShaderTimeNote(ST_GRAPHICS, graphics_start, key.unique_hashes[0] ^ key.unique_hashes[4]);
+            for (auto& env : envs) {
+                if (env) {
+                    env->SetQuery(nullptr);
+                }
             }
-        }
-        out_pipeline = pipeline ? Record(pipeline, pipeline, nullptr) : nullptr;
+            return pipeline ? Record(pipeline, pipeline, nullptr) : nullptr;
+        };
+        out_pipeline = VideoCommon::Nvn::BuildWithNvn2Fallback(build, [] {
+            return nvnh_guard_enabled() && nvnh_memory_stopped();
+        });
     } catch (const std::exception& e) {
         check_guard = LatchNativeMemoryFailure();
         if (!check_guard) {
             LOG_CRITICAL(Render_Vulkan, "NVN {}: exception: {}", "graphics pipeline", e.what());
+        }
+        for (int st = 0; st < 5; ++st) {
+            DumpFailedShader(shaders[st]);
         }
     } catch (...) {
         check_guard = LatchNativeMemoryFailure();
@@ -740,6 +1015,16 @@ static void DumpNvn2CsControl(u64 hash, const NvnEnvironment& env, const VideoCo
 }
 
 nvn_eden_pipeline* nvn_eden_compute_pipeline(nvn_eden_shader* shader, const nvn_eden_query* query) {
+    return nvn_eden_compute_pipeline_buffers(shader, query, nullptr, 0);
+}
+
+nvn_eden_pipeline* nvn_eden_compute_pipeline_buffers(nvn_eden_shader* shader,
+    const nvn_eden_query* query, const nvn_eden_buffer_fetch* fetches, uint32_t count) {
+    static_assert(NVN_C0_RANGE_TAG == Shader::Environment::NvnC0RangeTag);
+    static_assert(sizeof(nvn_eden_buffer_fetch) == 2 * sizeof(u32));
+    static_assert(static_cast<u32>(Shader::TexelScalar::Float) == NVN_TEXEL_FLOAT &&
+                  static_cast<u32>(Shader::TexelScalar::Uint) == NVN_TEXEL_UINT &&
+                  static_cast<u32>(Shader::TexelScalar::Sint) == NVN_TEXEL_SINT);
     nvnh_guard_check();
     bool check_guard = false;
     nvn_eden_pipeline* out_pipeline = nullptr;
@@ -749,31 +1034,55 @@ nvn_eden_pipeline* nvn_eden_compute_pipeline(nvn_eden_shader* shader, const nvn_
             return nullptr;
         }
         EnsureTables();
-        NvnEnvironment env{shader->source, query, Lowered(*shader)};
-        KeepLowered(*shader, env);
-        Vulkan::ComputePipelineCacheKey key;
-        std::memset(&key, 0, sizeof(key));
-        const s64 translate_start = ShaderTimeNow();
-        key.unique_hash = PrepareProgram(*shader, env);
-        ShaderTimeNote(ST_TRANSLATE, translate_start, key.unique_hash);
-        if (key.unique_hash == 0) {
-            return nullptr;
-        }
-        if (shader->source.nvn2 && env.LocalMemorySize() != 0) {
-            DumpNvn2CsControl(key.unique_hash, env, shader->source);
-        }
-        key.shared_memory_size = env.SharedMemorySize();
-        key.workgroup_size = env.WorkgroupSize();
-        const s64 compute_start = ShaderTimeNow();
-        Vulkan::ComputePipeline* const pipeline = cache->NvnComputePipeline(key, env);
-        ShaderTimeNote(ST_COMPUTE, compute_start, key.unique_hash);
-        env.SetQuery(nullptr);
-        out_pipeline = pipeline ? Record(pipeline, nullptr, pipeline, &key.workgroup_size) : nullptr;
+        const auto build = [&](bool retry, bool& direct) -> nvn_eden_pipeline* {
+            NvnEnvironment env{shader->source, query, PipelineCode(*shader, query, *cache, retry)};
+            KeepLowered(*shader, env);
+            direct = shader->source.nvn2 && env.IsDirectNativeProgram() &&
+                     VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst;
+            Vulkan::ComputePipelineCacheKey key;
+            std::memset(&key, 0, sizeof(key));
+            const s64 translate_start = ShaderTimeNow();
+            key.unique_hash = PrepareProgram(*shader, env);
+            ShaderTimeNote(ST_TRANSLATE, translate_start, key.unique_hash);
+            if (key.unique_hash == 0) {
+                return nullptr;
+            }
+            if (count != 0) {
+                if (!shader->source.nvn2 || !fetches) {
+                    return nullptr;
+                }
+                for (u32 i = 0; i < count; ++i) {
+                    const auto [program, scalar] = fetches[i];
+                    if (scalar > NVN_TEXEL_SINT || program == ~0U ||
+                        !env.nvn2_buffer_fetches.emplace(program, static_cast<Shader::TexelScalar>(scalar)).second) {
+                        return nullptr;
+                    }
+                }
+                // Never change the base shader's hash. A table may alternate between real 1D
+                // images, floating-point buffers and integer buffers on consecutive dispatches.
+                key.unique_hash = Common::CityHash64WithSeed(
+                    reinterpret_cast<const char*>(fetches), sizeof(*fetches) * count, key.unique_hash);
+            }
+            if (shader->source.nvn2 && env.LocalMemorySize() != 0) {
+                DumpNvn2CsControl(key.unique_hash, env, shader->source);
+            }
+            key.shared_memory_size = env.SharedMemorySize();
+            key.workgroup_size = env.WorkgroupSize();
+            const s64 compute_start = ShaderTimeNow();
+            Vulkan::ComputePipeline* const pipeline = cache->NvnComputePipeline(key, env);
+            ShaderTimeNote(ST_COMPUTE, compute_start, key.unique_hash);
+            env.SetQuery(nullptr);
+            return pipeline ? Record(pipeline, nullptr, pipeline, &key.workgroup_size) : nullptr;
+        };
+        out_pipeline = VideoCommon::Nvn::BuildWithNvn2Fallback(build, [] {
+            return nvnh_guard_enabled() && nvnh_memory_stopped();
+        });
     } catch (const std::exception& e) {
         check_guard = LatchNativeMemoryFailure();
         if (!check_guard) {
             LOG_CRITICAL(Render_Vulkan, "NVN {}: exception: {}", "compute pipeline", e.what());
         }
+        DumpFailedShader(shader);
     } catch (...) {
         check_guard = LatchNativeMemoryFailure();
         if (!check_guard) {
@@ -812,8 +1121,14 @@ int nvn_eden_dump_ir(nvn_eden_shader* shader, const nvn_eden_query* query, uint6
         // A graphics stage's code follows its 0x50-byte program header, as the pipeline cache translates it (vk_pipeline_cache.cpp); compute starts at its address
         const bool graphics = env.ShaderStage() != Shader::Stage::Compute;
         const u32 start = static_cast<u32>(env.StartAddress() + (graphics ? sizeof(Shader::ProgramHeader) : 0));
-        Shader::Maxwell::Flow::CFG cfg{env, flow, start, false};
-        const Shader::IR::Program program = Shader::Maxwell::TranslateProgram(inst, block, env, cfg, cache->NvnHostInfo());
+        // amp rescue: a program the lowering refused has no Maxwell code to follow
+        std::optional<Shader::Maxwell::Flow::CFG> cfg;
+        if (!env.IsDirectNativeProgram()) {
+            cfg.emplace(env, flow, start, false);
+        }
+        const Shader::IR::Program program = cfg ? Shader::Maxwell::TranslateProgram(inst, block, env, *cfg, cache->NvnHostInfo())
+                                                : VideoCommon::TranslateDirectNative(inst, block, env, cache->NvnHostInfo(),
+                                                                                     cache->NvnProfile());
         env.SetQuery(nullptr);
         char name[64];
         std::snprintf(name, sizeof(name), "nvn2_ir_%016llx.txt", static_cast<unsigned long long>(host_key));
@@ -943,7 +1258,10 @@ int nvn_eden_pipeline_get(nvn_eden_pipeline* p, nvn_eden_pipeline_info* info, in
         if (!built) return 1;
         info->built = 1;
         const auto fill = [&](const auto& pl) {
-            info->pipeline = pl.NvnPipeline();
+            // The Switch 2 worker can still be writing the optimized handle.
+            if (!quick || !Settings::CurrentProgramIsSwitch2()) {
+                info->pipeline = pl.NvnPipeline();
+            }
             info->layout = pl.NvnPipelineLayout();
             info->set_layout = pl.NvnSetLayout();
             info->update_template = pl.NvnUpdateTemplate();

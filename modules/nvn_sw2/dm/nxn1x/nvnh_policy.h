@@ -70,6 +70,11 @@ typedef enum nvnh_opt {
     NVNH_OPT_OOT_JOIN_REPLAY_PRESENT, // Finish recording the current present before the guest starts the next frame
     NVNH_OPT_PKG_LEVEL_UPLOAD,    // NXN1X_PKG_LEVEL_UPLOAD: 1 = s24 uploads again only the mip levels whose storage changed (levels a GPU copy filled keep the image)
     NVNH_OPT_VS_MIRROR,           // NXN1X_VS_MIRROR: 1 = vertex-stage texel buffers and read-only storage buffers in imported pool chunks read from the device-local vertex mirrors (vbmir)
+    NVNH_OPT_MKW_DLAA,            // NXN1X_MKW_DLAA: 1 = Mario Kart World DLAA: DLSS in place of the SMAA blend, jitter and camera motion from its c4 camera block (gfx_vk_mkdl.inc)
+    NVNH_OPT_S28_UNTRACKED_MB,    // DM_VK_S28_UNTRACKED_MB: copied pools up to this many MB are not write-tracked, compared whole at each sync (s28; 0 = all tracked)
+    NVNH_OPT_OCC_KEYED_DEFAULT,   // Use the previous frame's keyed counts when no explicit occlusion mode is requested.
+    NVNH_OPT_DIRECT_FENCE_WAIT,   // Wait for host completion without periodic guest sleeps.
+    NVNH_OPT_REPLAY_25,          // Whole submissions and direct draw preparation as in 2.5.
     NVNH_OPT_COUNT
 } nvnh_opt_t;
 

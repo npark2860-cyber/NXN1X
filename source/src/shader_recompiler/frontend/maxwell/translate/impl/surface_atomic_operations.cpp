@@ -206,6 +206,16 @@ void TranslatorVisitor::SURED(u64 insn) {
         BitField<36, 13, u64> bound_offset; //OK 33 (TidB)
         BitField<39, 8, IR::Reg> bindless_reg; // !is_bound
     } const sured{insn};
+    if (sured.size == Size::U64 && sured.op == AtomicOp::MAX && sured.is_bound != 0 &&
+        sured.type == Type::_2D && sured.clamp == Clamp::IGN && env.IsNativeProgram() &&
+        (env.ShaderStage() == Stage::Compute || env.ShaderStage() == Stage::Fragment)) {
+        IR::TextureInstInfo info{};
+        info.type.Assign(TextureType::Color2D);
+        ir.BoundImageReduceUMax64(ir.Imm32(static_cast<u32>(sured.bound_offset * 4)),
+                                  MakeCoords(*this, sured.coord_reg, Type::_2D),
+                                  L(sured.operand_reg), info);
+        return;
+    }
     ImageAtomOp(*this, IR::Reg::RZ, sured.operand_reg, sured.coord_reg, sured.bindless_reg,
                 sured.op, sured.clamp, sured.size, sured.type, sured.bound_offset,
                 sured.is_bound == 0, false);

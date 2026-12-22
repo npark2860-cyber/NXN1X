@@ -9,6 +9,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nx2_graphics_scale.h"
 #include "common/settings.h"
 #include "common/npu_resolution_setting.h"
 #include "common/settings_common.h"
@@ -1016,6 +1017,12 @@ void Config::WriteSettingGeneric(const Settings::BasicSetting* const setting) {
     std::string key = AdjustKey(setting->GetLabel());
     if (setting->Switchable()) {
         if (!global) {
+            // Do not seed unrelated profiles with a Switch 2 key. An existing override
+            // still needs an explicit true when the user restores inheritance.
+            if (setting == &Settings::nx2_docked_graphics_scale && setting->UsingGlobal() &&
+                ReadBooleanSetting(key + "\\use_global", true)) {
+                return;
+            }
             WriteBooleanSetting(std::string(key).append("\\use_global"), setting->UsingGlobal());
         }
         if (global || !setting->UsingGlobal()) {
@@ -1154,7 +1161,7 @@ void Config::SetArrayIndex(const int index) {
     const int array_index = index + 1;
 
     // You can't exceed the known max size of the array by more than 1
-    ASSERT(array_stack.front().size + 1 >= array_index);
+    ASSERT(array_stack.back().size + 1 >= array_index);
 
     // Change the config array size to the current index since you may want
     // to reduce the number of elements that you read back from the config

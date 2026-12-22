@@ -17,6 +17,16 @@
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
+#if NXN1X_DIAGNOSTICS
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <span>
+#include <string>
+#include <fmt/format.h>
+#include "core/hle/kernel/k_thread.h"
+#include "core/memory.h"
+#endif
 
 namespace Service::Nvidia {
 
@@ -60,6 +70,68 @@ void NVDRV::ServiceError(HLERequestContext& ctx, NvResult result) {
     rb.PushEnum(result);
 }
 
+#if NXN1X_DIAGNOSTICS
+// ioctlfail (diagnostic builds only): ioctl results other than Success are otherwise not logged. Super Mario Galaxy
+// 0400FD8022DAA000's vkCreateDevice tears its channels down right after setting them up; this names the call that failed.
+static void LogFailedIoctl(const char* entry, DeviceFD fd, Ioctl command, NvResult result) {
+    if (result == NvResult::Success) {
+        return;
+    }
+    LOG_ERROR(Service_NVDRV, "ioctlfail {} fd={} ioctl={:08X} group={:02X} cmd={:02X} result={:#x}", entry, fd,
+              command.raw, command.group, command.cmd, static_cast<u32>(result));
+}
+
+// ioctlio (diagnostic builds only, NXN1X_IOCTL_IO=1): every ioctl with its input and output bytes, and at a TSG
+// unbind (C0045402, how Galaxy's driver tears a channel down) the calling guest thread's frame chain.
+static bool IoctlIoOn() {
+    static const bool on = std::getenv("NXN1X_IOCTL_IO") != nullptr;
+    return on;
+}
+
+static std::string IoctlHex(std::span<const u8> bytes) {
+    constexpr size_t MaxBytes = 128;
+    std::string text;
+    const size_t count = std::min(bytes.size(), MaxBytes);
+    for (size_t i = 0; i < count; ++i) {
+        text += fmt::format("{}{:02x}", (i != 0 && i % 4 == 0) ? " " : "", bytes[i]);
+    }
+    if (bytes.size() > MaxBytes) {
+        text += fmt::format(" ..(+{})", bytes.size() - MaxBytes);
+    }
+    return text;
+}
+
+static void LogIoctlIo(HLERequestContext& ctx, const char* entry, DeviceFD fd, Ioctl command, NvResult result,
+                       std::span<const u8> in, std::span<const u8> in_inline, std::span<const u8> out,
+                       std::span<const u8> out_inline) {
+    static std::atomic<u32> logs{0};
+    constexpr u32 MaxLogs = 2000;
+    if (!IoctlIoOn() || logs.fetch_add(1, std::memory_order_relaxed) >= MaxLogs) {
+        return;
+    }
+    LOG_ERROR(Service_NVDRV, "ioctlio {} fd={} ioctl={:08X} result={:#x} in=[{}] in_inline=[{}] out=[{}] out_inline=[{}]",
+              entry, fd, command.raw, static_cast<u32>(result), IoctlHex(in), IoctlHex(in_inline), IoctlHex(out),
+              IoctlHex(out_inline));
+    constexpr u32 TsgUnbindChannel = 0xC0045402;
+    if (command.raw != TsgUnbindChannel) {
+        return;
+    }
+    auto& thread = ctx.GetThread();
+    const auto& guest = thread.GetContext();
+    auto& memory = thread.GetOwnerProcess()->GetMemory();
+    constexpr u64 AddressMask = (1ULL << 40) - 1; // drops the PAC bits of a signed return address
+    constexpr size_t MaxFrames = 32;
+    std::string frames;
+    u64 frame = guest.fp;
+    for (size_t i = 0; i < MaxFrames && frame != 0 && memory.IsValidVirtualAddressRange(frame, 16); ++i) {
+        frames += fmt::format(" {:#x}", memory.Read64(frame + 8) & AddressMask);
+        frame = memory.Read64(frame);
+    }
+    LOG_ERROR(Service_NVDRV, "ioctlio tsg unbind from tid={} pc={:#x} lr={:#x} sp={:#x} fp={:#x} frames:{}",
+              thread.GetThreadId(), guest.pc, guest.lr & AddressMask, guest.sp, guest.fp, frames);
+}
+#endif
+
 void NVDRV::Ioctl1(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const auto fd = rp.Pop<DeviceFD>();
@@ -77,6 +149,10 @@ void NVDRV::Ioctl1(HLERequestContext& ctx) {
     const auto input_buffer = ctx.ReadBuffer(0);
 
     const auto nv_result = nvdrv->Ioctl1(fd, command, input_buffer, output_buffer);
+#if NXN1X_DIAGNOSTICS
+    LogFailedIoctl("Ioctl1", fd, command, nv_result);
+    LogIoctlIo(ctx, "Ioctl1", fd, command, nv_result, input_buffer, {}, output_buffer, {});
+#endif
     if (command.is_out != 0) {
         ctx.WriteBuffer(output_buffer);
     }
@@ -104,6 +180,10 @@ void NVDRV::Ioctl2(HLERequestContext& ctx) {
 
     const auto nv_result =
         nvdrv->Ioctl2(fd, command, input_buffer, input_inlined_buffer, output_buffer);
+#if NXN1X_DIAGNOSTICS
+    LogFailedIoctl("Ioctl2", fd, command, nv_result);
+    LogIoctlIo(ctx, "Ioctl2", fd, command, nv_result, input_buffer, input_inlined_buffer, output_buffer, {});
+#endif
     if (command.is_out != 0) {
         ctx.WriteBuffer(output_buffer);
     }
@@ -131,6 +211,10 @@ void NVDRV::Ioctl3(HLERequestContext& ctx) {
 
     const auto nv_result =
         nvdrv->Ioctl3(fd, command, input_buffer, output_buffer, inline_output_buffer);
+#if NXN1X_DIAGNOSTICS
+    LogFailedIoctl("Ioctl3", fd, command, nv_result);
+    LogIoctlIo(ctx, "Ioctl3", fd, command, nv_result, input_buffer, {}, output_buffer, inline_output_buffer);
+#endif
     if (command.is_out != 0) {
         ctx.WriteBuffer(output_buffer, 0);
         ctx.WriteBuffer(inline_output_buffer, 1);

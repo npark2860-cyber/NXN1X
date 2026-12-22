@@ -649,7 +649,9 @@ std::pair<s32, Errno> BSD::EventFdPoll(std::vector<u8>& write_buffer, std::vecto
                 }
             }
         }
-        if (count > 0 || timeout == 0) {
+        // The socket interrupt cannot wake an eventfd condition variable.
+        // Stop retrying empty polls when shutdown is joining the BSD workers.
+        if (count > 0 || timeout == 0 || Network::SocketOperationsCancelled()) {
             break;
         }
         const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();

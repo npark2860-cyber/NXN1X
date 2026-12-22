@@ -447,14 +447,14 @@ namespace Kernel {
             }
         }
 
-        // Acquire the scheduler lock.
-        KScopedSchedulerLock sl{kernel};
+        {
+            KScopedSchedulerLock sl{kernel};
+            m_signaled = true;
+            KSynchronizationObject::NotifyAvailable(kernel);
+        }
 
-        // Signal.
-        m_signaled = true;
-        KSynchronizationObject::NotifyAvailable(kernel);
-
-        // Close the thread.
+        // The last reference can release a TLS page and block on its page table lock.
+        // Scheduling must resume before the light lock's stack wait queue goes out of scope.
         this->Close(kernel);
     }
 
@@ -772,6 +772,14 @@ namespace Kernel {
 
     void KThread::RequestSuspend(KernelCore& kernel, SuspendType type) {
         KScopedSchedulerLock sl{kernel};
+
+        // Switch 2 may still be draining process exit when the host stops the system.
+        // RequestTerminate only wakes the thread once. Suspending it again here
+        // would strand the termination DPC and the service waiting for its signal.
+        if (type == SuspendType::System && this->IsTerminationRequested() &&
+            kernel.System().IsShuttingDown() && Settings::CurrentProgramIsSwitch2()) {
+            return;
+        }
 
         // Note the request in our flags.
         m_suspend_request_flags |=

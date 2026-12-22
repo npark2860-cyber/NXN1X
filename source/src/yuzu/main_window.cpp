@@ -10,6 +10,7 @@
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
 #include "common/settings.h"
+#include "video_core/renderer_vulkan/dlss_nr_status.h"
 #include "common/dlss_fg_setting.h"   // fgtoggle
 #include "common/nxn1x_go.h"
 #include "yuzu/nxn1x_go_dialog.h"
@@ -1204,9 +1205,11 @@ void MainWindow::InitializeWidgets() {
     filter_status_button->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(filter_status_button, &QPushButton::customContextMenuRequested,
             [this](const QPoint& menu_location) {
+                if (VideoCommon::DlssDisplay::Active()) return;
                 QMenu context_menu;
                 for (auto const& filter_text_pair : ConfigurationShared::scaling_filter_texts_map) {
                     context_menu.addAction(filter_text_pair.second, [this, filter_text_pair] {
+                        if (VideoCommon::DlssDisplay::Active()) return;
                         Settings::values.scaling_filter.SetValue(filter_text_pair.first);
                         UpdateFilterText();
                     });
@@ -3902,6 +3905,7 @@ void MainWindow::OnIncreaseVolume() {
 }
 
 void MainWindow::OnToggleAdaptingFilter() {
+    if (VideoCommon::DlssDisplay::Active()) return;
     auto filter = Settings::values.scaling_filter.GetValue();
     filter = Settings::ScalingFilter(u32(filter) + 1);
     if (u32(filter) > u32(Settings::EnumMetadata<Settings::ScalingFilter>::GetLast()))
@@ -4292,7 +4296,8 @@ void MainWindow::OnEmulatorUpdateAvailable() {
 void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view title_version,
                                    std::string_view gpu_vendor) {
     static const std::string build_id = std::string{Common::g_build_id};
-    static const std::string yuzu_title{Common::g_build_fullname};
+    static const auto yuzu_title =
+        fmt::format("{} {}", Common::g_build_fullname, Common::g_build_version);
 
     const auto override_title =
         fmt::format(fmt::runtime(std::string(Common::g_title_bar_format_idle)), build_id);
@@ -4366,6 +4371,9 @@ void MainWindow::OnTasStateChanged() {
 }
 
 void MainWindow::UpdateStatusBar() {
+    if (filter_status_button->isEnabled() == VideoCommon::DlssDisplay::Active()) {
+        UpdateFilterText();
+    }
     if (QtCommon::emu_thread == nullptr || stopping_async || shutting_down_sync ||
         QtCommon::system->IsShuttingDown() || !QtCommon::system->IsPoweredOn()) {
         status_bar_update_timer.stop();
@@ -4470,6 +4478,12 @@ void MainWindow::UpdateAPIText() {
 }
 
 void MainWindow::UpdateFilterText() {
+    const bool dlss = VideoCommon::DlssDisplay::Active();
+    filter_status_button->setEnabled(!dlss);
+    if (dlss) {
+        filter_status_button->setText(QStringLiteral("DLSS"));
+        return;
+    }
     const auto filter = Settings::values.scaling_filter.GetValue();
     const auto filter_text = ConfigurationShared::scaling_filter_texts_map.find(filter)->second;
     filter_status_button->setText(filter_text.toUpper());

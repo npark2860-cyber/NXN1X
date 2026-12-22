@@ -11,6 +11,8 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QSignalBlocker>
+#include <QTimer>
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
@@ -28,7 +30,9 @@
 #include <vulkan/vulkan_core.h>
 
 #include "common/common_types.h"
+#include "common/nx2_graphics_scale.h"
 #include "common/settings.h"
+#include "video_core/renderer_vulkan/dlss_nr_status.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
 #include "core/nvn/nvn_layer.h"
@@ -238,6 +242,50 @@ ConfigureGraphics::~ConfigureGraphics() = default;
 
 void ConfigureGraphics::SetConfiguration() {}
 
+void ConfigureGraphics::AddSwitch2DockedScale() {
+    const bool global = Settings::IsConfiguringGlobal();
+    const auto& scale = Settings::nx2_docked_graphics_scale;
+    auto* row = new QWidget(ui->graphics_widget);
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto* label = new QLabel(tr("Switch 2 docked graphics scale"), row);
+    auto* choice = new QComboBox(row);
+    label->setBuddy(choice);
+    choice->setObjectName(QStringLiteral("nx2DockedGraphicsScale"));
+    choice->addItem(tr("100% (default)"), 0);
+    choice->addItem(tr("80%"), 1);
+    choice->addItem(tr("Approx. 67%"), 2);
+    if (!global) {
+        const auto inherited = choice->itemText(static_cast<int>(scale.GetValue(true)));
+        choice->insertItem(0, tr("Use global setting (%1)").arg(inherited), -1);
+    }
+    const int value = !global && scale.UsingGlobal() ? -1 : static_cast<int>(scale.GetValue(global));
+    choice->setCurrentIndex(choice->findData(value));
+    row->setToolTip(tr("Applies at launch to Switch 2 games that query the graphics scale in "
+                       "docked mode. The game determines the output resolution."));
+    row->setEnabled(!system.IsPoweredOn());
+    layout->addWidget(label);
+    layout->addStretch();
+    layout->addWidget(choice);
+    ui->graphics_widget->layout()->addWidget(row);
+
+    apply_funcs.push_back([choice, global](bool powered_on) {
+        if (powered_on || choice->currentIndex() < 0) {
+            return;
+        }
+        auto& setting = Settings::nx2_docked_graphics_scale;
+        const int selected = choice->currentData().toInt();
+        const bool was_global = setting.UsingGlobal();
+        setting.SetGlobal(global || selected < 0);
+        if (selected >= 0) {
+            setting.SetValue(static_cast<u32>(selected));
+        }
+        if (global) {
+            setting.SetGlobal(was_global);
+        }
+    });
+}
+
 void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     QLayout* api_layout = ui->api_widget->layout();
     QWidget* api_grid_widget = new QWidget(this);
@@ -395,11 +443,13 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     std::map<u32, QWidget*> hold_graphics;
     std::vector<QWidget*> hold_api;
     QComboBox* filter_choice{};
+    QWidget* filter_row{};
     QWidget* sharpness{};
 
     for (const auto setting : Settings::values.linkage.by_category[Settings::Category::Renderer]) {
         const auto& key = setting->GetLabel();
-        if (key == "nx2_frame_rate_limit" || key == "fps_limit" || key.starts_with("hdr_") ||
+        if (key == "nx2_docked_graphics_scale" || key == "nx2_frame_rate_limit" ||
+            key == "fps_limit" || key.starts_with("hdr_") ||
             key == "dlss_upscale" || key == "dlss_neural_rendering" ||
             key.starts_with("dlss_nr_")) continue;
 #ifdef _WIN32
@@ -425,7 +475,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             widget->deleteLater();
             continue;
         }
-        if (setting == &Settings::values.scaling_filter) filter_choice = widget->combobox;
+        if (setting == &Settings::values.scaling_filter) {
+            filter_choice = widget->combobox;
+            filter_row = widget;
+        }
         if (setting == &Settings::values.fsr_sharpening_slider) sharpness = widget;
 
         if (setting->Id() == Settings::values.renderer_backend.Id()) {
@@ -507,12 +560,19 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     for (const auto& [id, widget] : hold_graphics) {
         graphics_layout.addWidget(widget);
     }
+    if (global) {
+        AddSwitch2DockedScale();
+    }
 
     for (auto widget : hold_api) {
         api_grid_layout->addWidget(widget);
     }
     if (filter_choice && sharpness) {
         const auto update = [this, filter_choice, sharpness] {
+            if (VideoCommon::DlssDisplay::Active()) {
+                sharpness->hide();
+                return;
+            }
             const auto& modes = combobox_translations.at(Settings::EnumMetadata<Settings::ScalingFilter>::Index());
             const int index = filter_choice->currentIndex();
             if (index < 0 || static_cast<size_t>(index) >= modes.size()) { sharpness->hide(); return; }
@@ -522,6 +582,31 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         };
         connect(filter_choice, &QComboBox::currentIndexChanged, this, update);
         update();
+        if (Settings::CurrentProgramIsSwitch2()) {
+            // Keep the stored index and per-game override intact while the display owns scaling.
+            auto* timer = new QTimer(filter_row);
+            auto refresh = [filter_row, filter_choice, update, locked = false,
+                            enabled = false, text = QString{}, index = -1]() mutable {
+                const bool active = VideoCommon::DlssDisplay::Active();
+                if (active == locked) return;
+                const QSignalBlocker block{filter_choice};
+                if (active) {
+                    enabled = !filter_row->testAttribute(Qt::WA_ForceDisabled);
+                    index = filter_choice->currentIndex();
+                    text = filter_choice->currentText();
+                    filter_choice->setItemText(index, QStringLiteral("DLSS"));
+                    filter_row->setEnabled(false);
+                } else {
+                    filter_choice->setItemText(index, text);
+                    filter_row->setEnabled(enabled);
+                }
+                locked = active;
+                update();
+            };
+            refresh();
+            connect(timer, &QTimer::timeout, filter_row, refresh);
+            timer->start(250);
+        }
     }
 
     // Background color is too specific to build into the new system, so we manage it here

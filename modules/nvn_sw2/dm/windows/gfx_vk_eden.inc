@@ -12,7 +12,7 @@ void vk_gpu_wrote(uint64_t a, uint64_t n); void vk_sub_wrote(uint64_t a, uint64_
 void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n);
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);
 
-enum { EDEN_MAXE = 4096 };   // payload entries of one pipeline's set 0 (texture arrays counted element by element). maxe4k (FE Fortune's Weave 11-22: a 1035-entry pipeline had its draws skipped at 1024)
+enum { EDEN_MAXE = NVN_EDEN_PAYLOAD_ENTRIES };   // payload entries of one pipeline's set 0 (texture arrays counted element by element). maxe4k (FE Fortune's Weave 11-22: a 1035-entry pipeline had its draws skipped at 1024)
 typedef union { VkDescriptorImageInfo image; VkDescriptorBufferInfo buffer; VkBufferView texel; struct { VkDeviceAddress address; VkDeviceSize range; VkFormat format; } addr; } eden_entry;
 _Static_assert(sizeof(eden_entry) == 24, "Vulkan::DescriptorUpdateEntry is 24 bytes");
 
@@ -94,7 +94,17 @@ static uint32_t eden_pool_word(uint64_t addr) {
     }
     return word;
 }
+static int eden_pool_sampler(const nvn_eden_bind *b) {
+    return b->kind == NVN_EB_TEX && b->has_secondary && b->secondary_cbuf == UINT32_MAX - 1;
+}
+
 static uint64_t eden_handle(int st, const nvn_eden_bind *b, uint32_t k) {
+    if (eden_pool_sampler(b)) {
+        if (b->cbuf != 0) return c2_handle(st, b->offset);
+        uint64_t sid = b->offset >> 20;
+        if (sid && ubo_pool_on()) sid += (uint64_t)S.samp_base;
+        return sid << 20;
+    }
     uint32_t io = k << b->size_shift; int raw = 0;
     uint64_t h;
     if (b->handle_is_pointer) return 0;
@@ -103,7 +113,15 @@ static uint64_t eden_handle(int st, const nvn_eden_bind *b, uint32_t k) {
         raw = 1;
     } else {
         h = eden_handle_part(st, b->cbuf, b->offset + io, &raw);
-        if (b->has_secondary) h = h << b->shift_left | eden_handle_part(st, b->secondary_cbuf, b->secondary_offset + io, &raw) << b->secondary_shift_left;
+        if (b->has_secondary && b->secondary_cbuf == UINT32_MAX) {
+            // NVN2_LITERAL_SAMPLER: bind_handles already rebased the separate texture.
+            // Only the shader's immediate sampler belongs to the current pool.
+            uint64_t sid = b->secondary_offset >> 20;
+            if (sid && ubo_pool_on()) sid += (uint64_t)S.samp_base;
+            h |= sid << 20;
+        } else if (b->has_secondary) {
+            h = h << b->shift_left | eden_handle_part(st, b->secondary_cbuf, b->secondary_offset + io, &raw) << b->secondary_shift_left;
+        }
     }
     if (raw && ubo_pool_on()) { uint64_t t = h & 0xfffff, s = h >> 20 & 0xfff; if (t) t += (uint64_t)S.tex_base; if (s) s += (uint64_t)S.samp_base; h = s << 20 | t; }
     return h;
@@ -190,7 +208,10 @@ static void eden_fill_state(nvn_eden_draw_state *d, int prim) {
 
 // ---- pipelines: the replay's cache in front of the bridge (whose lookup builds environments and hashes code) ----
 typedef struct { nvn_eden_shader *sh[5]; nvn_eden_draw_state d; } eden_gkey;
-typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full; int cs_first, cs_said; uint64_t cs_left, cs_first_pf, cs_first_ns; } eden_pipe;   // csskip: its first dispatch waited (cs_first), its dispatches left out while it compiled (cs_left), the first at present cs_first_pf, time cs_first_ns; cs_said: its ready line logged   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
+typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full; int cs_first, cs_said; uint64_t cs_left, cs_first_pf, cs_first_ns;
+    uint32_t table_fetches, has_storage_input;
+    struct eden_buffer_variant *buffer_variants;
+} eden_pipe;   // csskip: its first dispatch waited (cs_first), its dispatches left out while it compiled (cs_left), the first at present cs_first_pf, time cs_first_ns; cs_said: its ready line logged   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
 // S1c (parallel recording): ready and s64w are published once with release / read with acquire (eden_ready_w, eden_draw, eden_dispatch_prep); pi is written once, before
 // ready, under g_eden_mu, and read only by those that saw ready; p and k0 are set before the entry is put into the maps (eden_pipe_put, under g_eden_mu)
 static nvn_hmap g_eden_gp = {.klen = sizeof(eden_gkey)}, g_eden_cp = {.klen = sizeof(void *)}; static pthread_mutex_t g_eden_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -212,7 +233,16 @@ typedef struct {
     enum oot_lighting_pass lighting;
     eden_entry pay[EDEN_PSC_MAXE];
 } eden_psc_slot;
+typedef struct {
+    uint64_t addr, bytes;
+    VkBuffer buffer;
+    VkDeviceSize offset;
+} mesh_span;
+
 struct rec_eden {
+    mesh_span spans[EDEN_MAXE];
+    uint64_t span_sub, span_sparse, span_writes;
+    uint32_t span_count, span_verified;
     eden_ring *dring, *uring;   // R3 (parallel recording): this thread's descriptor-buffer and uniform rings (eden_bind_set, eden_addr_copy, the vertex pull table)
     eden_gkey g_eden_lk; eden_pipe *g_eden_lp;   // the last draw's
     struct { uint64_t h; eden_gkey k; eden_pipe *e; } ep_cache[64];   // per-thread graphics pipeline cache (skips g_eden_mu on key switches)
@@ -228,7 +258,7 @@ struct rec_eden {
     struct { uint64_t gen; VkBuffer b; VkDeviceSize o, len; uint32_t stride; } g_eden_vbm[16];
     struct { uint64_t gen, a, n, wver, stale; uint32_t pgen; int var; VkBuffer b; VkDeviceSize o, len; } vlk[16];   // eden_draw's vertex stream lookups (was static there)
     struct { uint64_t a, n, wver, stale; uint32_t pgen; int var; VkBuffer b; VkDeviceSize o, len; } vlk_ht[256];   // 256-entry L1D-resident cross-segment vertex lookup hash cache
-    struct { eden_pipe *ep; const vkshader_t *sh[5]; uint64_t gen, epoch, ubd, tex, samp, wver, list, bg[5], ug[5]; uint32_t pgen, binst; int tb, sb; enum oot_lighting_pass lighting; } pay_memo;
+    struct { eden_pipe *ep; const vkshader_t *sh[5]; uint64_t gen, epoch, ubd, tex, samp, wver, list, sparse, bg[5], ug[5]; uint32_t pgen, binst; int tb, sb; enum oot_lighting_pass lighting; } pay_memo;
     eden_psc_slot psc[4];   // Channel 2 per-stage descriptor payload cache across UBO/program switches
     eden_entry pay_draw[EDEN_MAXE], pay_disp[EDEN_MAXE];   // eden_draw's and eden_dispatch_prep's payloads (were static there)
     uint64_t dbuf_gen; VkDeviceAddress dbuf_bound;   // R1b (parallel recording): eden_bind_set's descriptor buffer memo (were static gen, bound there)
@@ -311,7 +341,7 @@ static int vpull_decide(int prim) {   // 1: ask for the pulling pipeline; g_vpul
     }
     return g_vpull_want = 1;
 }
-static uint64_t g_eden_skip_build, g_eden_wait_ns;
+static uint64_t g_eden_wait_ns;
 // s21: the replay key keeps only what Eden's key keeps (FillNvnGraphicsKey), so draws that differ only in state the Eden pipeline takes
 // dynamically find the same entry. Run 23 (Bayonetta 3 gameplay): with extended dynamic state 1 Eden's key has no vertex strides, but the
 // replay key had all 16 streams' strides (also of streams no attribute reads), so ~1,000 new keys a second came while Eden made almost no
@@ -414,9 +444,6 @@ static void eden_key_diff(const eden_gkey *a, const eden_gkey *b) {   // which f
     }
     VKLOG("s21: replay key %llu reached an Eden pipeline an earlier key made; the keys differ in:%s", (unsigned long long)g_eden_kmiss, s[0] ? s : " (nothing)");
 }
-// lsdefault (NPARK 11-27): every game takes Longshot's rule for a draw whose pipeline is still building, whatever its use_asynchronous_shaders:
-// left out when eden_draw_must_wait says so, else drawn with a quick pipeline (quickpipe) or waited for. Dispatches always wait
-static uint64_t g_eden_wait_kept;   // draws and dispatches whose pipeline was not built and that did not leave it out
 // S1c (parallel recording): once-publication. The info is asked into a local (the bridge's wait for a build may take seconds: no lock is held across it); the first
 // thread with a built pipeline publishes it under g_eden_mu: pi, the set layout's registration, the s21 key rule (g_eden_kdyn), then ready with release. A thread that
 // sees ready (acquire) reads the published pi; two threads that both asked publish once (the second finds ready set under the lock). The counters are atomic
@@ -446,20 +473,20 @@ static VkPipeline eden_live_pipe(eden_pipe *e) {   // quickpipe: the pipeline a 
     }
     return (VkPipeline)full;
 }
-static int eden_ready_w(eden_pipe *e, int wait) {   // wait: 1 wait (or quickpipe), 0 a draw left out if not built, -1 only ask (csskip; not counted)
+// Probes may take a conservative path while a pipeline builds. A real
+// draw, including mesh input preparation, needs its pipeline now. Even
+// an old attachment may have been cleared or be sampled in this frame.
+// The bridge can supply a quick graphics pipeline while the optimized
+// build continues, or wait for that build when no quick one is available.
+enum eden_pipeline_use { EDEN_PROBE, EDEN_REQUIRED };
+static int eden_ready_w(eden_pipe *e, enum eden_pipeline_use use) {
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) return 1;
     uint64_t t0 = tnow();
-    const int skip = wait <= 0;
-    if (wait > 0) __atomic_add_fetch(&g_eden_wait_kept, 1, __ATOMIC_RELAXED);
     nvn_eden_pipeline_info pi; memset(&pi, 0, sizeof pi);
-    const int mode = skip ? 0 : quickpipe_on() ? 2 : 1;   // 2: quickpipe (the bridge makes graphics only)
+    const int mode = use == EDEN_PROBE ? 0 : quickpipe_on() ? 2 : 1;
     if (!nvn_eden_pipeline_get(e->p, &pi, mode)) return 0;
     if (!pi.built) {
-        if (skip && wait < 0) return 0;
-        if (skip) { uint64_t n = __atomic_add_fetch(&g_eden_skip_build, 1, __ATOMIC_RELAXED);
-            if (n <= 4 || !(n & (n - 1))) VKLOG("pipeskip: draws left out while their pipeline builds: %llu; draws and dispatches that took a quick pipeline or waited instead: %llu",
-                                                (unsigned long long)n, (unsigned long long)__atomic_load_n(&g_eden_wait_kept, __ATOMIC_RELAXED)); }
-        else VKRED_ONCE(160, "an Eden pipeline was not built in 10 s: its draws are skipped");
+        if (use == EDEN_REQUIRED) { VKRED_ONCE(160, "an Eden pipeline was not built in 10 s: its draws are skipped"); }
         return 0;
     }
     __atomic_add_fetch(&g_eden_wait_ns, tnow() - t0, __ATOMIC_RELAXED);
@@ -469,12 +496,53 @@ static int eden_ready_w(eden_pipe *e, int wait) {   // wait: 1 wait (or quickpip
     (void)eden_pipe_publish(e, &pi);
     return 1;
 }
+// A scalar 1D fetch and a buffer fetch share an instruction. Only the live
+// table entry distinguishes them. Never guess the target of an array or a sampler.
+static int eden_compute_range(const nvn_eden_bind *b) {
+    return b->kind == NVN_EB_SSBO && b->nvn_stage == 5 && b->cbuf == 0 && b->count == 1 &&
+           b->offset >= 0x10 && !(b->offset & 15) && b->indirect_offset == ~0u && !b->is_atomic;
+}
+
+// A constant buffer may contain adjacent 64-bit pointers instead of
+// NVNbufferRange entries. A nonzero upper word cannot be a supported
+// Vulkan range. Use the pointer-only path, never truncate it to a size.
+static uint32_t eden_storage_size(int st, uint32_t bank, uint32_t off) {
+    uint32_t size = eden_cbuf_word(st, bank, off + 8);
+    return size && dm_sdk_ounce() && eden_cbuf_word(st, bank, off + 12) ? 0 : size;
+}
+
+// A virtual allocation may change its physical backing between dispatches.
+// Only specialize when the first binding cannot cover all its mapped pages.
+static int eden_range_needs_map(uint32_t off) {
+    const uint64_t size = eden_cbuf_word(5, 0, off + 8);
+    const uint64_t va = (uint64_t)eden_cbuf_word(5, 0, off) |
+                        (uint64_t)eden_cbuf_word(5, 0, off + 4) << 32;
+    if (!size || !va || size > V.props.limits.maxStorageBufferRange || size > UINT64_MAX - va) return 0;
+    extern int nvn_in_vpool(uint64_t);
+    if (!nvn_in_vpool(va)) return 0;
+    uint64_t span = 0;
+    const uint64_t pa = nvn_vpool_phys(va, &span);
+    return !pa || span < size || !vk_pool_of(pa, size);
+}
+
+static int eden_table_fetch(const nvn_eden_bind *b) {
+    return b->kind == NVN_EB_TEX && b->handle_info && (b->count == 1 || b->nvn_stage == 4) && b->dim == 0 &&
+           !b->arrayed && !b->is_ms && !b->is_depth;
+}
 // S1c (parallel recording): e's info published once (eden_ready_w); 1: this call published it, 0: another thread had
+static int draw_storage_input(const nvn_eden_bind *b);
 static int eden_pipe_publish(eden_pipe *e, const nvn_eden_pipeline_info *pi) {
     int published = 0;
     pthread_mutex_lock(&g_eden_mu);
     if (!__atomic_load_n(&e->ready, __ATOMIC_RELAXED)) {
         e->pi = *pi; published = 1;
+        for (uint32_t i = 0; i < pi->num_binds; ++i) {
+            const nvn_eden_bind *b = &pi->binds[i];
+            if (!pi->compute && draw_storage_input(b)) e->has_storage_input = 1;
+            if (pi->compute || b->nvn_stage == 4)
+                e->table_fetches += eden_table_fetch(b) ||
+                                    (pi->compute && dm_sdk_ounce() && V.has_bda && eden_compute_range(b));
+        }
         if (e->pi.set_layout && !e->pi.push_descriptor && !e->pi.descriptor_buffer) {   // vk_alloc_set counts what a set takes by its layout
             static const VkDescriptorType ty[6] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
                                                    VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
@@ -493,7 +561,6 @@ static int eden_pipe_publish(eden_pipe *e, const nvn_eden_pipeline_info *pi) {
     pthread_mutex_unlock(&g_eden_mu);
     return published;
 }
-static int eden_ready(eden_pipe *e) { return eden_ready_w(e, 0); }   // (lookups that only ask)
 // csskip (NPARK 11-30 "A+B+C 롱샷 통째로"; Longshot gpu/vk/vk_draw.cpp, a dispatch whose compute pipeline still compiles): only the dispatch that started
 // the build waits, 500 ms at the most (Longshot 50 ms; NPARK 21:45: a one-shot dispatch of a 62 ms build was lost at 50); it and later ones while the pipeline still compiles are left out, not waited for (AoI 11-30: 26 waits, 50 s in all,
 // one of 7.6 s, each the driver's build of a ~1 MB compute shader, the game standing still). A dispatch left out is work not done that frame (Longshot takes
@@ -520,13 +587,13 @@ static void csskip_ready_line(eden_pipe *e, uint64_t key) {
 }
 static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatch's pipeline is built; 0: it is left out
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) { csskip_ready_line(e, key); return 1; }
-    if (!csskip_on()) return eden_ready_w(e, 1);
-    if (eden_ready_w(e, -1)) { csskip_ready_line(e, key); return 1; }
+    if (!csskip_on()) return eden_ready_w(e, EDEN_REQUIRED);
+    if (eden_ready_w(e, EDEN_PROBE)) { csskip_ready_line(e, key); return 1; }
     if (!__atomic_exchange_n(&e->cs_first, 1, __ATOMIC_ACQ_REL)) {   // (the dispatch that started the build: Longshot's fresh)
         const uint64_t t0 = tnow();
         while (tnow() - t0 < CSSKIP_WAIT_NS) {
             usleep(200);
-            if (eden_ready_w(e, -1)) return 1;
+            if (eden_ready_w(e, EDEN_PROBE)) return 1;
         }
     }
     static uint64_t all;
@@ -537,42 +604,6 @@ static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatc
         VKLOG("csskip: dispatch of compute shader %016llx left out while its pipeline compiles (building now): %llu of its dispatches so far, %llu of all (present %llu)",
               (unsigned long long)key, (unsigned long long)mine, (unsigned long long)n, (unsigned long long)g_tex_frame);
     return 0;
-}
-// pipeskip (NPARK 11-27, OoT: 44 waits for pipeline builds, 73.6 s in all in one run, one of 3.2 s, so the game stood still in fights; Longshot, the OoT
-// reference, leaves a new area's draws out for a moment and shows them as their pipelines come in): as Longshot's targets_persistent (gpu/vk/vk_draw.cpp), a draw
-// whose targets all held a picture from an earlier frame (each first rendered before this present) and that writes no memory is left out while its pipeline builds, depth test or not:
-// the next frame draws it again. Any other draw (a target made this frame, a memory write) takes a quick pipeline or waits. DM_VK_PIPE_SKIP=0: every draw waits
-
-static int pipeskip_on(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("DM_VK_PIPE_SKIP");
-        v = !(e && *e == '0');
-        VKLOG("pipeskip: a draw %s while its pipeline builds (DM_VK_PIPE_SKIP)", v ? "on earlier frames' targets that writes no memory and is depth-tested is left out; any other waits (Longshot, Eglantine #785)" : "always waits");
-    }
-    return v;
-}
-static int eden_targets_persistent(void) {   // every attachment of the draw's pass was first rendered before this present
-    extern uint64_t g_tex_frame;
-    int any = 0;
-    for (int i = 0; i < 9; i++) {
-        const vkimg_t *const im = i < 8 ? (i < S.ncol ? P_att[i].im : NULL) : P_att[8].im;
-        if (!im) continue;
-        if (!im->first_rf || im->first_rf > g_tex_frame) return 0;   // (first_rf is 1 + the present: a target first drawn this present is not persistent)
-        any = 1;
-    }
-    return any;
-}
-static int eden_draw_must_wait(const eden_pipe *ep) {   // 1: the draw waits for its pipeline; 0: it is left out while the pipeline builds
-    // Only a depth-tested draw is left out: a draw with no depth test can be one a game makes once and keeps (Star Fox draws each glyph into its
-    // font atlas once, 30 to 672 vertices, no depth: a glyph left out stayed blank for the session; Eglantine PR #785)
-    const int depth_tested = P_att[8].im && S.ds.dt;
-    if (pipeskip_on() && depth_tested) {   // Longshot's rule (vk_draw.cpp: may_skip = targets_persistent && !writes_memory)
-        if (eden_targets_persistent() && !nvn_eden_pipeline_writes(ep->p)) {
-            return 0;
-        }
-    }
-    return 1;
 }
 // s45 (DM_VK_S45 & 1): what the key reads that no record op carries; with it and g_s45_kgen unchanged the last key and draw state stand
 // R1 (parallel recording): s45_ctx (defined above), g_s45_lctx, g_s45_ld, g_s45_kseen, g_s45_dver in struct rec_eden
@@ -640,7 +671,7 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
     vpull_decide(prim);   // vtxpull: before the key (s45_ctx_fill, eden_fill_state read it)
     s45_ctx c45; s45_ctx_fill(&c45, prim); int khit = 0;
     int fast = (g_s45_on & 1) && g_eden_lp && g_s45_kseen == g_s45_kgen && !memcmp(&c45, &g_s45_lctx, sizeof c45);
-    if (fast && !g_s45_verify) { *d = g_s45_ld; g_s45_nk[0]++; return g_eden_lp == (void *)1 ? NULL : g_eden_lp; }
+    if (fast && !g_s45_verify) { if (d) *d = g_s45_ld; g_s45_nk[0]++; return g_eden_lp == (void *)1 ? NULL : g_eden_lp; }
     typeof(g_rec_e->s45_ring[0]) *rs = NULL;
     if ((g_s45_on & 1) && !g_s45_verify && sw2_perf_on()) {
         const uint64_t rh = (((uintptr_t)c45.sh[0] * 0x9E3779B97F4A7C15ull) ^ ((uintptr_t)c45.sh[1] * 0xBF58476D1CE4E5B9ull) ^
@@ -652,11 +683,15 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
                 memcmp(&rs->d, &g_s45_ld, sizeof *d)) {
                 g_s45_ld = rs->d; g_s45_dver++;
             }
-            *d = rs->d; g_s45_lctx = c45; g_s45_kseen = g_s45_kgen; g_eden_lp = rs->ep;
+            if (d) *d = rs->d;
+            g_s45_lctx = c45; g_s45_kseen = g_s45_kgen; g_eden_lp = rs->ep;
             g_s45_nk[0]++;
             return rs->ep == (void *)1 ? NULL : rs->ep;
         }
     }
+    // The storage prepass only needs the pipeline on cache hits.
+    nvn_eden_draw_state scratch;
+    if (!d) d = &scratch;
     eden_gkey k; memset(&k, 0, sizeof k);
     for (int st = 0; st < 5; st++) k.sh[st] = S.sh[st] ? S.sh[st]->eden : NULL;
     if (prim == DM_PRIM_MESH_TASKS) {
@@ -691,6 +726,29 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
     if (rs) { rs->kgen = g_s45_kgen; rs->ctx = c45; rs->ep = e; rs->d = *d; }
     return e == (void *)1 ? NULL : e;
 }
+// NXN1X_IR_DUMP=<key>[,<key>...] (up to 8, log only): the Eden IR of those shaders, graphics or compute, written once each to the log folder's nvn2_ir_<key>.txt
+// (Welcome Tour's vertex shader afe80dc02de844a6 keeps an indirect draw's instance count that drifts negative; Stellar Blade's per-character compute fa7d15f69a982266)
+static uint64_t g_ird_want[8];
+static int g_ird_done[8], g_ird_n;
+static pthread_once_t g_ird_once = PTHREAD_ONCE_INIT;
+static void ir_dump_parse(void) {
+    for (const char *q = getenv("NXN1X_IR_DUMP"); q && *q && g_ird_n < 8;) {
+        char *n;
+        const uint64_t v = strtoull(q, &n, 16);
+        if (n == q) break;
+        g_ird_want[g_ird_n++] = v;
+        q = *n ? n + 1 : n;
+    }
+}
+static void ir_dump_shader(const vkshader_t *sh, int st) {   // st: graphics stage 0-4, 5 compute
+    pthread_once(&g_ird_once, ir_dump_parse);
+    if (!g_ird_n || !sh || !sh->eden) return;
+    for (int i = 0; i < g_ird_n; i++) {
+        if (sh->key != g_ird_want[i] || __atomic_exchange_n(&g_ird_done[i], 1, __ATOMIC_RELAXED)) continue;
+        const int ok = nvn_eden_dump_ir(sh->eden, &g_eden_q, sh->key);
+        VKLOG("ir dump: stage %d shader %016llx: IR %s", st, (unsigned long long)sh->key, ok ? "written to the log folder's nvn2_ir_<key>.txt" : "NOT written");
+    }
+}
 static eden_pipe *eden_compute(vkshader_t *cs) {
     typeof(g_rec_e->ec_cache[0]) *const cslot = &g_rec_e->ec_cache[((uintptr_t)cs->eden * 0x9E3779B97F4A7C15ull) >> 60];
     if (cslot->e && cslot->eden == cs->eden) return cslot->e == (void *)1 ? NULL : cslot->e;
@@ -707,6 +765,7 @@ static eden_pipe *eden_compute(vkshader_t *cs) {
                 LOG("[nvn] [vk] first_store probe: compute shader %016llx (Eden hash %016llx): IR %s", (unsigned long long)cs->key, (unsigned long long)nvn_eden_shader_hash(cs->eden),
                     ok ? "written to the log folder's nvn2_ir_<key>.txt" : "NOT written");
             } }
+        ir_dump_shader(cs, 5);
         uint64_t t80 = tnow(); nvn_eden_pipeline *p = nvn_eden_compute_pipeline(cs->eden, &g_eden_q);
         __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, tnow() - t80, __ATOMIC_RELAXED);
         // S1c (parallel recording): get-or-insert in one hold (as eden_pipe_put): a thread that missed the same shader meanwhile put its entry first, this one takes it
@@ -721,6 +780,73 @@ static eden_pipe *eden_compute(vkshader_t *cs) {
     }
     cslot->eden = cs->eden; cslot->e = e;
     return e == (void *)1 ? NULL : e;
+}
+
+// The base pipeline owns its variants for the same lifetime as g_eden_cp. A
+// cached shader may be used with a different table on the very next dispatch.
+struct eden_buffer_variant {
+    struct eden_buffer_variant *next;
+    eden_pipe pipe;
+    uint32_t count;
+    nvn_eden_buffer_fetch fetches[];
+};
+
+static eden_pipe *eden_table_buffers(vkshader_t *cs, eden_pipe *base, const nvn_eden_draw_state *draw) {
+    const nvn_eden_pipeline_info *pi = &base->pi;
+    if (pi->num_entries > EDEN_MAXE || base->table_fetches > EDEN_MAXE) return NULL;
+    nvn_eden_buffer_fetch fetches[base->table_fetches];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < pi->num_binds; ++i) {
+        const nvn_eden_bind *b = &pi->binds[i];
+        if (cs && dm_sdk_ounce() && V.has_bda && eden_compute_range(b)) {
+            if (eden_range_needs_map(b->offset)) {
+                const uint32_t key = NVN_C0_RANGE_TAG | b->offset;
+                uint32_t j = 0;
+                while (j < n && fetches[j].program != key) ++j;
+                if (j == n) fetches[n++] = (nvn_eden_buffer_fetch){key, NVN_TEXEL_UINT};
+            }
+            continue;
+        }
+        if ((!cs && b->nvn_stage != 4) || !eden_table_fetch(b)) continue;
+        const int tid = (int)(eden_handle(b->nvn_stage, b, 0) & 0xfffff);
+        const view_t *v = NULL;
+        const tex_t *t = NULL;
+        if (!tid || !vk_tex_by_id(tid, &v, &t) || !t || t->d.target != NVN_TEXTURE_TARGET_BUFFER) continue;
+        const vkfmt_t *f = vk_fmt(t->d.format);   // same format as eden_tbuf
+        if (!f) continue;
+        const uint32_t scalar = !f->is_int ? NVN_TEXEL_FLOAT : f->is_sint ? NVN_TEXEL_SINT : NVN_TEXEL_UINT;
+        uint32_t j = 0;
+        while (j < n && fetches[j].program != b->handle_program) ++j;
+        if (j == n) fetches[n++] = (nvn_eden_buffer_fetch){b->handle_program, scalar};
+    }
+    if (!n) return base;
+    const size_t bytes = n * sizeof(*fetches);
+    struct eden_buffer_variant *head = __atomic_load_n(&base->buffer_variants, __ATOMIC_ACQUIRE);
+    for (struct eden_buffer_variant *it = head; it; it = it->next)
+        if (it->count == n && !memcmp(it->fetches, fetches, bytes)) return &it->pipe;
+
+    nvn_eden_pipeline *p = cs ? nvn_eden_compute_pipeline_buffers(cs->eden, &g_eden_q, fetches, n) :
+        nvn_eden_mesh_pipeline_buffers(base->k0.sh, draw, &g_eden_q, fetches, n);
+    if (!p) return NULL;
+    struct eden_buffer_variant *variant = calloc(1, sizeof(*variant) + bytes);
+    if (!variant) return NULL;
+    variant->pipe.p = p;
+    variant->count = n;
+    memcpy(variant->fetches, fetches, bytes);
+    // Compile outside the replay lock. Another recorder may have published the
+    // same variant while the Vulkan cache was building it.
+    pthread_mutex_lock(&g_eden_mu);
+    variant->next = __atomic_load_n(&base->buffer_variants, __ATOMIC_RELAXED);
+    for (struct eden_buffer_variant *it = variant->next; it != head; it = it->next) {
+        if (it->count == n && !memcmp(it->fetches, fetches, bytes)) {
+            pthread_mutex_unlock(&g_eden_mu);
+            free(variant);
+            return &it->pipe;
+        }
+    }
+    __atomic_store_n(&base->buffer_variants, variant, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_eden_mu);
+    return &variant->pipe;
 }
 
 // ---- host-visible rings with device addresses (descriptor buffer pipelines): a chunk is used again once the GPU passed every submission that used it ----
@@ -1027,7 +1153,7 @@ static struct {   // the dispatch being prepared
     int nstart, abort, need_close, nb, nr, held;
     vkshader_t *cs; VkBuffer mark_b; VkDeviceSize mark_u;
     struct { uint64_t lo, hi; } b[HY3_MAXB];                                       // bound to the pages (a later atomic binding over them stays there)
-    struct { eden_entry *e; VkDescriptorBufferInfo bi; int dbuf; } r[HY3_MAXR];    // entries bound to S (back to the pages if the dispatch cannot use the window)
+    struct { eden_entry *e; VkDescriptorBufferInfo bi; int dbuf; int texel; eden_entry original; } r[HY3_MAXR];    // entries bound to S (back to the pages if the dispatch cannot use the window)
 } g_hy3;
 static int g_hy3_hold;   // > 0: the wrappers do not close the window (the staging's own commands, a staged dispatch's own recording)
 static uint64_t g_hy3_disp, g_hy3_bufs, g_hy3_bytes, g_hy3_big, g_hy3_alias, g_hy3_cancel, g_hy3_nomem, g_hy3_redir, g_hy3_windows, g_hy3_merges, g_hy3_why[4];   // why: 0 dispatch, 1 other GPU work, 2 phase 1, 3 test
@@ -1064,7 +1190,12 @@ static void hy3_dispatch_begin(vkshader_t *cs, uint64_t ind) {
     if (ind && hy3_overlap(ind, ind + 12)) g_hy3.abort = g_hy3.need_close = 1;
 }
 static void hy3_cancel(void) {   // this dispatch cannot use the window: its entries on S back to the pages, its new ranges dropped, the window closed before it
-    for (int i = 0; i < g_hy3.nr; i++) { eden_entry *e = g_hy3.r[i].e; if (!g_hy3.r[i].dbuf) e->buffer = g_hy3.r[i].bi; else eden_addr_of(e, &g_hy3.r[i].bi, VK_FORMAT_UNDEFINED); }
+    for (int i = 0; i < g_hy3.nr; i++) {
+        eden_entry *e = g_hy3.r[i].e;
+        if (g_hy3.r[i].texel) *e = g_hy3.r[i].original;
+        else if (!g_hy3.r[i].dbuf) e->buffer = g_hy3.r[i].bi;
+        else eden_addr_of(e, &g_hy3.r[i].bi, VK_FORMAT_UNDEFINED);
+    }
     const int had_new = g_hy3w.ns > g_hy3.nstart;
     if (g_hy3.nr || had_new) g_hy3_cancel++;
     if (had_new) {
@@ -1079,9 +1210,22 @@ static void hy3_cancel(void) {   // this dispatch cannot use the window: its ent
 }
 static void hy3_note(uint64_t lo, uint64_t hi) { if (g_hy3.nb < HY3_MAXB) { g_hy3.b[g_hy3.nb].lo = lo; g_hy3.b[g_hy3.nb].hi = hi; g_hy3.nb++; } else if (!g_hy3.abort) hy3_cancel(); }
 // a binding over guest [lo, hi) the staging cannot rebind (a texel buffer; the raw pool table: lo = 0, hi = ~0): over a staged range, the dispatch cannot use the window
+static void hy3_close(VkCommandBuffer cb, int why);
 static void hy3_other(uint64_t lo, uint64_t hi) {
     if (!hy3_on()) return;
-    if (hy3_overlap(lo, hi)) { hy3_cancel(); return; }
+    if (hy3_overlap(lo, hi)) {
+        // A non-redirectable access of a previous dispatch's results ends its window.
+        // Until this dispatch has redirected a binding, the existing alias list is
+        // complete. Keep it and check later atomic bindings against this access too.
+        if (!g_hy3.abort && !g_hy3.nr && g_hy3.nstart == g_hy3w.ns &&
+            g_hy3w.cb && !g_hy3_hold && g_rec_e == &g_rec_e_main && g_hy3w.cb == vk_cmd()) {
+            hy3_close(g_hy3w.cb, 0);
+            g_hy3.nstart = 0;
+        } else {
+            hy3_cancel();
+            return;
+        }
+    }
     hy3_note(lo, hi);
 }
 // eden_ssbo, a compute storage buffer bound from chunk p as *bi (offset relative to the chunk's buffer): 1 = bound to staging (*bi changed; the entry e recorded)
@@ -1091,7 +1235,7 @@ static int hy3_bind(const nvn_eden_bind *b, const vkpool_t *p, VkDescriptorBuffe
     for (int i = 0; i < g_hy3w.ns; i++) { const hy3_st *s = &g_hy3w.s[i];
         if (lo >= s->lo && hi <= s->hi) {   // inside a staged range: the same bytes in S
             if (g_hy3.nr == HY3_MAXR) { hy3_cancel(); return 0; }
-            g_hy3.r[g_hy3.nr].e = e; g_hy3.r[g_hy3.nr].bi = *bi; g_hy3.r[g_hy3.nr].dbuf = dbuf; g_hy3.nr++;
+            g_hy3.r[g_hy3.nr].e = e; g_hy3.r[g_hy3.nr].bi = *bi; g_hy3.r[g_hy3.nr].dbuf = dbuf; g_hy3.r[g_hy3.nr].texel = 0; g_hy3.nr++;
             bi->buffer = s->sb; bi->offset = s->so + (lo - s->lo); g_hy3_redir++; return 1; }
         if (lo < s->hi && s->lo < hi) { hy3_cancel(); return 0; } }   // across a staged range's edge
     if (!(b->is_written && b->is_atomic) || !p->zero_copy || (g_hy3.cs && g_hy3.cs->hy3_skip)) { hy3_note(lo, hi); return 0; }
@@ -1099,11 +1243,13 @@ static int hy3_bind(const nvn_eden_bind *b, const vkpool_t *p, VkDescriptorBuffe
     for (int i = 0; i < g_hy3.nb; i++) if (lo < g_hy3.b[i].hi && g_hy3.b[i].lo < hi) { g_hy3_alias++; hy3_note(lo, hi); return 0; }   // bound to the pages already
     const VkDeviceSize len = (bi->range + 3) & ~(VkDeviceSize)3;
     if (bi->offset + len > p->hi - p->lo || g_hy3w.ns == HY3_MAXS || g_hy3.nr == HY3_MAXR || g_hy3w.bytes + 2 * len > HY3_WINDOW || !hy3_ready()) { hy3_note(lo, hi); return 0; }
-    const VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 256; VkDeviceSize so, po;
+    VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 256;
+    if (al < V.props.limits.minTexelBufferOffsetAlignment) al = V.props.limits.minTexelBufferOffsetAlignment;
+    VkDeviceSize so, po;
     VkBuffer sb = vk_hy3_mem(len, al, &so), pb = sb ? vk_hy3_mem(len, al, &po) : VK_NULL_HANDLE;
     if (!sb || !pb) { g_hy3_nomem++; hy3_note(lo, hi); return 0; }
     g_hy3w.s[g_hy3w.ns++] = (hy3_st){lo, lo + len, bi->buffer, bi->offset, len, sb, pb, so, po}; g_hy3w.bytes += 2 * len;
-    g_hy3.r[g_hy3.nr].e = e; g_hy3.r[g_hy3.nr].bi = *bi; g_hy3.r[g_hy3.nr].dbuf = dbuf; g_hy3.nr++;
+    g_hy3.r[g_hy3.nr].e = e; g_hy3.r[g_hy3.nr].bi = *bi; g_hy3.r[g_hy3.nr].dbuf = dbuf; g_hy3.r[g_hy3.nr].texel = 0; g_hy3.nr++;
     bi->buffer = sb; bi->offset = so; g_hy3_bufs++; g_hy3_bytes += len; return 1;
 }
 static void hy3_close(VkCommandBuffer cb, int why) {   // the window's changed bytes back into the game's pages, then a barrier before everything after
@@ -1516,7 +1662,133 @@ typedef struct {
 // Only the scope of a recognized compute payload can collect a meter output.
 static _Thread_local eden_meter_binding *g_eden_meter;
 
-static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e, int dbuf) {
+// The raw address table also reaches the physical runs past the bound VkBuffer.
+// Record those writes against their physical pages, including runs after holes.
+static void eden_ssbo_tail(int st, uint64_t va, uint64_t size, uint64_t covered) {
+    if (!va || size <= covered || size > UINT64_MAX - va) return;
+    for (uint64_t at = va + covered, end = va + size; at < end;) {
+        uint64_t span = 0;
+        const uint64_t pa = nvn_vpool_phys(at, &span);
+        if (!pa || !span) {
+            const uint64_t skip = 0x1000 - (at & 0xfff); // vpt_get page
+            if (skip >= end - at) break;
+            at += skip;
+            continue;
+        }
+        if (span > end - at) span = end - at;
+        vk_ssbo_bound(st, pa, span, 1, 0, 0, 0);
+        at += span;
+    }
+}
+
+static const mesh_span *mesh_span_find(uint64_t addr, uint64_t bytes);
+
+static int draw_storage_input(const nvn_eden_bind *b) {
+    return b->kind == NVN_EB_SSBO && b->nvn_stage == 0 && b->cbuf >= 3 && b->cbuf < 0xFE &&
+           !b->is_written && !b->is_atomic && b->indirect_offset == ~0u;
+}
+
+static void eden_raw_destination(uint64_t address, uint64_t reach, uint64_t fence) {
+    do {
+        uint64_t a = address;
+        vkpool_t *p = vk_vbm_raw_pool(&a);
+        if (!p || a < p->lo || a >= p->hi) return;
+        uint64_t n = p->hi - a;
+        if (address != a) {
+            uint64_t available = 0;
+            if (nvn_vpool_phys(address, &available) != a || !available) return;
+            if (n > available) n = available;
+        }
+        if (reach && n > reach) n = reach;
+        if (p->zero_copy && !p->bridge) {
+            const uint64_t unit = vbm_raw_unit(p);
+            const unsigned first = reach ? (unsigned)((a - p->lo) / unit) : 0;
+            const unsigned last = reach ? (unsigned)((a - p->lo + n - 1) / unit) : 255;
+            vbm_wrlock();
+            if (p->vbm_raw_fence != fence) {
+                p->vbm_raw_fence = fence;
+                memset(p->vbm_raw_bits, 0, sizeof p->vbm_raw_bits);
+            }
+            int changed = 0;
+            for (unsigned w = first / 64; w <= last / 64; ++w) {
+                const uint64_t mask = vbm_raw_mask(first, last, w);
+                changed |= (p->vbm_raw_bits[w] & mask) != mask;
+                p->vbm_raw_bits[w] |= mask;
+            }
+            vbm_t *m = changed ? vbm_find_ro(p->serial) : NULL;
+            if (m) {
+                const unsigned begin = (unsigned)(first * unit / VBM_BLK);
+                uint64_t end = (last + 1) * unit / VBM_BLK;
+                if (end > m->nblk) end = m->nblk;
+                for (uint64_t j = begin; j < end; ++j) {
+                    g_vbm_stale += m->valid[j] != 0;
+                    m->valid[j] = 0;
+                }
+                m->vsub = 0;
+            }
+            vbm_wrunlock();
+        }
+        if (reach <= n || address > UINT64_MAX - n) return;
+        reach -= n;
+        address += n;
+    } while (reach);
+}
+
+// A compute shader can index pointer arrays beyond the SSBO candidates known
+// at translation. These are possible writes only, never request copy-back.
+// Without a proven layout retain the broad scan of writable SSBO banks.
+static void eden_raw_mirror_targets(const nvn_eden_pipeline_info *pi, const nvn_eden_bind *raw) {
+    const uint64_t fence = vk_fence_next();
+    uint64_t minimum = 0;
+    const uint32_t one[3] = {1, 1, 1};
+    const int proven = raw->raw_banks && raw->raw_stride_log2 >= 3 && raw->raw_stride_log2 <= 10 &&
+                       (!raw->raw_count_offset || raw->raw_count_offset + 4u <= (1u << raw->raw_stride_log2)) &&
+                       nvn_eden_ssbo_reach(raw, one, &minimum) && minimum;
+    const unsigned stride = proven ? 1u << raw->raw_stride_log2 : 8;
+    unsigned banks = proven ? raw->raw_banks : 0;
+    if (!proven) for (uint32_t i = 0; i < pi->num_binds; ++i) {
+        const nvn_eden_bind *b = &pi->binds[i];
+        if (b->kind == NVN_EB_SSBO && b->is_written && b->nvn_stage == 5 &&
+            b->cbuf >= 3 && b->cbuf < 3 + 16) banks |= 1u << (b->cbuf - 3);
+    }
+    for (unsigned reg = 0; reg < 16; ++reg) {
+        if (!(banks & (1u << reg)) || is_push_bank((int)reg + 3)) continue;
+        const p_bind_buf *u = &S.ubo[5][reg];
+        if (!u->addr || u->size < sizeof(uint64_t)) continue;
+        const uint64_t size = u->size < V.props.limits.maxUniformBufferRange ?
+                              u->size : V.props.limits.maxUniformBufferRange;
+        if (size > UINT64_MAX - u->addr) continue;
+        uint64_t words[128];
+        for (uint64_t off = 0; off < size; off += sizeof words) {
+            const size_t n = size - off < sizeof words ? (size_t)(size - off) : sizeof words;
+            extern int nvn_in_vpool(uint64_t);
+            uint64_t src = u->addr + off;
+            if (!vk_drawdiff_pool(&src, n) && !nvn_in_vpool(u->addr + off)) continue;
+            ubo_read_bound(5, (int)reg, off, n, (uint8_t *)words);
+            for (size_t k = 0; k + 8 <= n; k += stride) {
+                const uint64_t a = words[k / 8];
+                if (!a || (!proven && (a & 3))) continue;
+                uint64_t reach = minimum;
+                if (proven && raw->raw_count_offset) {
+                    // Evaluate the scalar term with record value + 1 in place of
+                    // grid.x (the extent solver uses the largest ID, grid.x - 1).
+                    uint32_t count = UINT32_MAX;
+                    if (k + raw->raw_count_offset + 4 <= n)
+                        memcpy(&count, (uint8_t *)words + k + raw->raw_count_offset, 4);
+                    const uint32_t grid[3] = {count + 1, 1, 1};
+                    if (!grid[0] || !nvn_eden_ssbo_reach(raw, grid, &reach) || reach > UINT32_MAX)
+                        reach = 0;
+                }
+                // The translator proves the high word separately. Do not
+                // narrow the destination if the low word could wrap.
+                if (reach > (1ull << 32) - (uint32_t)a) reach = 0;
+                eden_raw_destination(a, reach, fence);
+            }
+        }
+    }
+}
+
+static void eden_ssbo(const nvn_eden_pipeline_info *pi, int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e, int dbuf) {
     if (b->cbuf == 0xFE) {
         if (dbuf) eden_addr_of(e, &mesh_draw_args, VK_FORMAT_UNDEFINED);
         else e->buffer = mesh_draw_args;
@@ -1525,25 +1797,43 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
     if (b->cbuf == 0xFF) {   // NVN2 raw global memory: the translator's reserved pool table (shader_info.h GMEM_MAP_CBUF_INDEX; gfx_vk_core.c vk_gmem_map). Without one
         // (no buffer device address) the zero buffer: every entry starts and ends at 0, so the lookup finds no pool and the access is dropped, as before
         VkBuffer buf; VkDeviceSize n; VkDescriptorBufferInfo bi = {vk_zero_buffer(), 0, 65536};
+        // A global store may target any virtual input. Invalidate after
+        // this payload, keeping this draw's own prepared views available.
+        if (b->is_written || b->is_atomic) {
+            if (st == 5 && g_vbm_on) eden_raw_mirror_targets(pi, b);
+            rec_e_cur()->span_sub = UINT64_MAX;
+            rec_cur()->gathered_count = 0;
+        }
         if (b->is_atomic) { void vk_hy_raw_unlocated(uint64_t); vk_hy_raw_unlocated(st == 5 ? g_eden_cs_key : S.sh[st] ? S.sh[st]->key : 0); }   // hybrid1: counted (no write log in Eden mode: rule H11)
-        if (st == 5 && (b->is_written || b->is_atomic)) hy3_other(0, ~0ull);   // stage1: raw global write/atomic may touch staged ranges
+        // A raw compute read can also see an earlier dispatch's staged
+        // atomics through the pool table. Merge that window before use.
+        if (st == 5 && (b->is_written || b->is_atomic || g_hy3.nstart)) hy3_other(0, ~0ull);
         if (vk_gmem_map(&buf, &n)) bi = (VkDescriptorBufferInfo){buf, 0, n};
         if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
         return;
     }
     uint32_t off = b->offset + 16 * k;   // [B7: arrays of storage buffers]
     uint64_t a = (uint64_t)eden_cbuf_word(st, b->cbuf, off) | (uint64_t)eden_cbuf_word(st, b->cbuf, off + 4) << 32;
-    uint64_t n = eden_cbuf_word(st, b->cbuf, off + 8);
+    uint64_t n = b->indirect_offset == ~0u ? eden_storage_size(st, b->cbuf, off) : eden_cbuf_word(st, b->cbuf, off + 8);
     if (st == 5 && b->is_written && g_eden_cs_key) cs_written_note(a, n);   // meterfix
     crumb_writer(b->is_written || b->is_atomic ? (st == 5 ? 'C' : 'S') : 'R', st == 5 ? g_eden_cs_key : S.sh[st] ? S.sh[st]->key : 0, a, n);   // DM_VK_CRUMBS writers (R: a read-only binding, to follow a copy back)
+    if (n && draw_storage_input(b) && dm_sdk_ounce() && rec_e_cur()->span_count) {
+        const mesh_span *span = mesh_span_find(a, n);
+        if (span) {
+            VkDescriptorBufferInfo info = {span->buffer, span->offset, n};
+            if (!dbuf) e->buffer = info; else eden_addr_of(e, &info, VK_FORMAT_UNDEFINED);
+            return;
+        }
+    }
+    const uint64_t table = a, table_bytes = n;
     if (b->indirect_offset != ~0u && dm_sdk_ounce()) {
         // NVN2: a storage buffer whose address the shader loads from memory (Eden's indirect_offset): c[cbuf][offset] holds a table's address, the buffer's is the
         // word at table + indirect_offset, read here from the pool memory that holds it, as Eden's buffer cache binds it (Lichii buffer_cache.h BindGraphicsStorageBuffer,
         // StorageBufferBinding). Bound before as the table itself, Donkey Kong Bananza's gsys vertex shader reset its terrain's indirect draw records into the table, and the
-        // terrain drew black (its README, Rendering 7). Size as StorageBufferBinding takes it for a table pointer: a written one 8 MiB, a read-only one to the end of its
+        // terrain drew black (its README, Rendering 7). Fallback size for a table pointer: a written one 8 MiB, a read-only one to the end of its
         // mapping (here the end of its pool chunk, below). A table or pointer that is 0 or outside the pools binds what a null address binds
         static uint64_t ind_n, ind_null; static int ind_logged;
-        const uint64_t table = a; a = 0; n = b->is_written ? 8ull << 20 : 0;
+        a = 0; n = b->is_written ? 8ull << 20 : 0;
         if (table && table <= UINT64_MAX - b->indirect_offset) a = eden_q_read_u64(NULL, table + b->indirect_offset);
         if (!__atomic_load_n(&ind_logged, __ATOMIC_RELAXED) || !a) {
             const uint64_t in = __atomic_add_fetch(&ind_n, 1, __ATOMIC_RELAXED), nn = a ? __atomic_load_n(&ind_null, __ATOMIC_RELAXED) : __atomic_add_fetch(&ind_null, 1, __ATOMIC_RELAXED);
@@ -1553,6 +1843,24 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
         }
     }
     vkpool_t *p = a ? ((n ? vk_pool_of(a, n) : NULL) ?: vk_pool_of(a, 1)) : NULL;
+    const VkDeviceSize al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 16;
+    // A one-byte lookup can select just the first view even when a bridge exists.
+    // An indirect pointer need not carry a size. Only use a complete NVNbufferRange
+    // inside the table to extend coverage, within the same guest pool and limits.
+    if (p && b->indirect_offset != ~0u && p->hi < p->end && dm_sdk_ounce() &&
+        b->indirect_offset % sizeof(NVNbufferRange) == 0 &&
+        (uint64_t)b->indirect_offset + sizeof(NVNbufferRange) <= table_bytes &&
+        table <= UINT64_MAX - b->indirect_offset - sizeof(NVNbufferRange)) {
+        const uint64_t bytes = eden_q_read_u64(NULL, table + b->indirect_offset + offsetof(NVNbufferRange, size));
+        if (bytes > p->hi - a && bytes <= p->end - a && (!n || bytes <= n) &&
+            bytes <= V.props.limits.maxStorageBufferRange) {
+            vkpool_t *full = vk_pool_of(a, bytes);
+            if (full && bytes + (a - full->lo) % al <= V.props.limits.maxStorageBufferRange) {
+                p = full;
+                n = bytes;
+            }
+        }
+    }
     if (!p && a && dm_sdk_ounce()) {
         uint64_t pavail = 0, pa = nvn_vpool_phys(a, &pavail);
         if (pa && pavail) {
@@ -1575,7 +1883,7 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
     if (!p && st == 5) { void crumb_ssbo(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, VkBuffer, VkBuffer, uint32_t);   // DM_VK_CRUMBS (log only)
         crumb_ssbo(a, req, 0, 0, 0, bi.range, 0, VK_NULL_HANDLE, bi.buffer, (b->is_written ? 1u : 0u) | (b->is_atomic ? 2u : 0u) | 4u); }
     if (p) {   // bound from the storage alignment below the address, as Eden's buffer cache binds and its global memory pass offsets
-        VkDeviceSize o = a - p->lo, al = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 16;
+        VkDeviceSize o = a - p->lo;
         if (req && o + req > p->hi - p->lo && dm_sdk_ounce()) eden_ssbo_diag(st, b, k, off, a, req, p->hi - p->lo - o, 0);
         if (!n || o + n > p->hi - p->lo) n = p->hi - p->lo - o;
         bi = (VkDescriptorBufferInfo){p->buf, o - o % al, n + o % al};
@@ -1632,6 +1940,24 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
           vk_ssbo_bound(st, a, n, b->is_written || b->is_atomic, b->indirect_offset != ~0u, hr, reach); }
         { void vk_hy_bind_end(void); vk_hy_bind_end(); }
     }
+    // NVN2 compute's c0 descriptors can also reach pages past the first
+    // physical binding through the raw address table.
+    const int compute_range = eden_compute_range(b);
+    if (b->is_written && !b->is_atomic && b->indirect_offset == ~0u &&
+        (is_push_bank((int)b->cbuf) || compute_range) &&
+        table_bytes && table_bytes <= V.props.limits.maxStorageBufferRange && dm_sdk_ounce() &&
+        ((!p && table) || (a != table && n < table_bytes))) {
+        extern int nvn_in_vpool(uint64_t);
+        for (uint32_t i = 0; i < pi->num_binds; ++i) {
+            const nvn_eden_bind *map = &pi->binds[i];
+            if (map->kind != NVN_EB_SSBO || map->nvn_stage != st || map->cbuf != 0xff) continue;
+            uint64_t reach = 0, bytes = table_bytes;
+            if (st == 5 && nvn_eden_ssbo_reach(b, g_dispatch_ind ? NULL : g_dispatch, &reach) && reach < bytes)
+                bytes = reach;
+            if (p || nvn_in_vpool(table)) eden_ssbo_tail(st, table, bytes, p ? n : 0);
+            break;
+        }
+    }
     if (p && st == 0 && !dbuf && !b->is_written && !b->is_atomic && bi.buffer == p->buf && vsmir_on()) {   // vsmir: a read-only vertex-stage storage buffer from the device-local mirror
         VkBuffer mb; VkDeviceSize mo;
         if (vsmir_bind(1, p->lo + bi.offset, bi.range, &mb, &mo)) { bi.buffer = mb; bi.offset = mo; }
@@ -1640,16 +1966,205 @@ static void eden_ssbo(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
     if (vk_stgimp_want(st)) vk_stgimp_note(st, 1, a, bi.range, p && p->zero_copy && !p->bridge && bi.buffer == p->buf);   // stgimp (log only)
     if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
 }
+// tbufdummy (log only): a storage texel buffer that got no view is bound to the dummy (or null in a descriptor buffer pipeline), so its stores and atomics are lost
+// and its loads read zero. Stellar Blade's morph accumulation (fa7d15f69a982266) and normalization (662b0d4e57ec7a42) pass their expression data only this way
+static void tbuf_dummy_note(int st, uint32_t k, const tex_t *t, int found, int dbuf) {
+    static _Atomic unsigned n;
+    const unsigned i = atomic_fetch_add(&n, 1);
+    if (i >= 64 && (i & (i + 1))) return;
+    const vkfmt_t *f = found ? vk_fmt(t->d.format) : NULL;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    const int in = found && t->mem && vk_buf_at((uint64_t)(uintptr_t)t->mem, t->L.size ? t->L.size : 1, &buf, &off);
+    const VkDeviceSize al = V.props.limits.minTexelBufferOffsetAlignment ? V.props.limits.minTexelBufferOffsetAlignment : 1;
+    const char *why = !found ? "texture id not found" : !f ? "format unknown" : !in ? "not in a pool" : off % al ? "offset below the texel buffer alignment" : "view not made";
+    LOG("[RED] [vk] tbufdummy #%u: stage %d shader %016llx binding %u storage texel buffer bound to %s (%s): game %p, %u elements, nvn format %#x, %llu bytes, offset %% %llu = %llu",
+        i + 1, st, (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0), k, dbuf ? "null" : "the dummy", why, found ? t->mem : NULL, found ? t->d.width : 0,
+        found ? t->d.format : 0, found ? (unsigned long long)t->L.size : 0, (unsigned long long)al, (unsigned long long)(off % al));
+}
+// A view needs a single buffer even if its pages were mapped into
+// different physical pools. Gather before opening the draw's render pass.
+static const mesh_span *mesh_span_find(uint64_t addr, uint64_t bytes) {
+    const struct rec_eden *r = rec_e_cur();
+    for (uint32_t j = 0; j < r->span_count; ++j) {
+        const mesh_span *span = &r->spans[j];
+        if (span->addr == addr && span->bytes >= bytes) return span;
+    }
+    return NULL;
+}
+
+// A virtual range can be physically contiguous yet cross distinct pools.
+// Gather read-only, aligned inputs before opening the graphics pass. Keep
+// writable bindings on the original memory so stores remain visible.
+static int prepare_storage_span(struct rec_eden *r, uint64_t addr, uint64_t bytes) {
+    const VkDeviceSize align = V.props.limits.minStorageBufferOffsetAlignment;
+    if (!addr || !bytes || bytes > V.props.limits.maxStorageBufferRange ||
+        (align && addr % align) || bytes > UINT64_MAX - addr) return 1;
+    uint64_t run = 0;
+    const uint64_t pa = nvn_vpool_phys(addr, &run);
+    if (!pa || run < bytes || vk_pool_of(pa, bytes) || mesh_span_find(addr, bytes)) return 1;
+    if (g_wk) { seg_wk_abort(WA_OP); return 0; }
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    if (input_span_copy(addr, bytes, &buffer, &offset, 1)) {
+        r->spans[r->span_count++] = (mesh_span){addr, bytes, buffer, offset};
+        // Coalesced GPU writes can change the snapshot without advancing wver.
+        g_s35_pok = 0;
+    }
+    return 1;
+}
+
+static int prepare_draw_spans(int prim) {
+    extern int nvn_vpool_written(uint64_t, uint64_t, int (*)(uint64_t, uint64_t));
+    extern int nvn_in_vpool(uint64_t);
+    extern uint64_t g_nsubs;
+    uint64_t vk_sub_wver(void);
+    struct rec_eden *r = rec_e_cur();
+    const uint64_t sparse = nvn_sparse_gen(), writes = vk_sub_wver();
+    if (r->span_sub != g_nsubs || r->span_sparse != sparse) {
+        r->span_count = 0;
+    } else if (r->span_writes != writes || r->span_verified != r->span_count) {
+        // The raw write log has no range until GPU completion.
+        int vk_sub_unknown_writes(void);
+        if (vk_sub_unknown_writes()) {
+            r->span_count = 0;
+        } else {
+            // A recorded range may be overwritten without advancing the
+            // write version when a second write is coalesced into it.
+            // Only reuse snapshots proven disjoint from all these ranges.
+            uint32_t keep = r->span_writes == writes ? r->span_verified : 0;
+            for (uint32_t k = keep; k < r->span_count; ++k) {
+                const mesh_span *s = &r->spans[k];
+                if (!vk_sub_gw_overlaps(s->addr, s->bytes) &&
+                    !nvn_vpool_written(s->addr, s->bytes, vk_sub_gw_overlaps))
+                    r->spans[keep++] = *s;
+            }
+            r->span_count = keep;
+        }
+    }
+    r->span_verified = r->span_count;
+    r->span_sub = g_nsubs;
+    r->span_sparse = sparse;
+    r->span_writes = writes;
+    nvn_eden_draw_state d;
+    eden_pipe *ep = eden_graphics(prim, prim == DM_PRIM_MESH_TASKS ? &d : NULL);
+    if (!ep || !eden_ready_w(ep, EDEN_REQUIRED)) return 1;
+    if (prim == DM_PRIM_MESH_TASKS) {
+        if (!ep->table_fetches) return 1;
+        ep = eden_table_buffers(NULL, ep, &d);
+        if (!ep || !eden_ready_w(ep, EDEN_REQUIRED)) return 1;
+    }
+    const nvn_eden_pipeline_info *pi = &ep->pi;
+    if (pi->num_entries > EDEN_MAXE) return 0;
+    if (r->span_count > EDEN_MAXE - pi->num_entries) r->span_count = r->span_verified = 0;
+    if (prim != DM_PRIM_MESH_TASKS && !ep->has_storage_input) return 1;
+    for (uint32_t i = 0; i < pi->num_binds; ++i) {
+        const nvn_eden_bind *b = &pi->binds[i];
+        if (prim != DM_PRIM_MESH_TASKS && draw_storage_input(b)) {
+            for (uint32_t k = 0; k < b->count; ++k) {
+                const uint32_t off = b->offset + 16 * k;
+                const int st = b->nvn_stage;
+                const uint64_t bytes = eden_storage_size(st, b->cbuf, off);
+                if (!bytes) continue;
+                const uint64_t addr = (uint64_t)eden_cbuf_word(st, b->cbuf, off) |
+                                      (uint64_t)eden_cbuf_word(st, b->cbuf, off + 4) << 32;
+                if (!prepare_storage_span(r, addr, bytes)) return 0;
+            }
+            continue;
+        }
+        if (prim != DM_PRIM_MESH_TASKS) continue;
+        if (b->nvn_stage != 4 || b->kind != NVN_EB_TBUF || !b->handle_info) continue;
+        for (uint32_t k = 0; k < b->count; ++k) {
+            const int id = (int)(eden_handle(4, b, k) & 0xfffff);
+            const view_t *view;
+            const tex_t *t = NULL;
+            if (!id || !vk_tex_by_id(id, &view, &t) || !t || t->d.target != NVN_TEXTURE_TARGET_BUFFER) continue;
+            const uint64_t addr = (uintptr_t)t->mem;
+            const vkfmt_t *fmt = vk_fmt(t->d.format);
+            const uint64_t bytes = fmt ? (uint64_t)t->d.width * fmt->bpb : 0;
+            if (!bytes || !nvn_in_vpool(addr) || mesh_span_find(addr, bytes)) continue;
+            VkBuffer buf;
+            VkDeviceSize off;
+            if (vk_buf_at(addr, bytes, &buf, &off)) continue;
+            if (g_wk) { seg_wk_abort(WA_OP); return 0; }
+            if (input_span_copy(addr, bytes, &buf, &off, 1))
+                r->spans[r->span_count++] = (mesh_span){addr, bytes, buf, off};
+        }
+    }
+    return 1;
+}
+
+// Keep atomic texel updates in the dispatch staging window just like
+// SSBO atomics. The normal view is built first so a later alias, failed
+// view or missing address can restore the entire original descriptor.
+static void hy3_texel(const nvn_eden_bind *b, const tex_t *t, eden_entry *e, int dbuf, int bound) {
+    if (!hy3_on()) return;
+    const uint64_t addr = (uintptr_t)t->mem, size = t->L.size;
+    const vkfmt_t *fmt = vk_fmt(t->d.format);
+    const vkpool_t *p = bound && b->is_atomic && b->is_written && size && !(size & 3)
+                            ? vk_pool_of(addr, size) : NULL;
+    if (!p || !p->buf || !fmt || addr < p->lo || size > p->hi - addr ||
+        (addr - p->lo) % V.props.limits.minStorageBufferOffsetAlignment) {
+        hy3_other(addr, addr + (size ? size : 1));
+        return;
+    }
+    VkDescriptorBufferInfo bi = {p->buf, addr - p->lo, size};
+    if (!hy3_bind(b, p, &bi, e, dbuf)) return;
+    g_hy3.r[g_hy3.nr - 1].texel = 1;
+    g_hy3.r[g_hy3.nr - 1].original = *e;
+    if (bi.offset % V.props.limits.minTexelBufferOffsetAlignment) {
+        hy3_cancel();
+    } else if (dbuf) {
+        eden_addr_of(e, &bi, fmt->vk);
+        if (!e->addr.address) hy3_cancel();
+    } else {
+        e->texel = vk_tbuf_view_in(t, bi.buffer, bi.offset);
+        if (!e->texel) hy3_cancel();
+    }
+}
+
+// VkDescriptorGetInfoEXT uses the effective alignment of the descriptor type.
+// A three-component format aligns to a component when single-texel alignment is supported.
+static VkDeviceSize eden_texel_alignment(const VkPhysicalDeviceTexelBufferAlignmentProperties *p,
+                                         VkDeviceSize legacy, unsigned bytes, int storage) {
+    VkDeviceSize a = storage ? p->storageTexelBufferOffsetAlignmentBytes : p->uniformTexelBufferOffsetAlignmentBytes;
+    if (!a) return legacy ? legacy : 1;
+    if (bytes && (storage ? p->storageTexelBufferOffsetSingleTexelAlignment : p->uniformTexelBufferOffsetSingleTexelAlignment)) {
+        const unsigned unit = bytes % 3 ? bytes : bytes / 3;
+        if (unit < a) a = unit;
+    }
+    return a;
+}
+
 static void eden_tbuf(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e, int dbuf) {
     uint64_t h = eden_handle(st, b, k); const view_t *v; const tex_t *t = NULL; int tid = (int)(h & 0xfffff), img = b->kind == NVN_EB_IMG_TBUF;
     int ok = tid && vk_tex_by_id(tid, &v, &t) && t && t->d.target == NVN_TEXTURE_TARGET_BUFFER;
-    if (ok && t->mem && st == 5) hy3_other((uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + (t->L.size ? t->L.size : 1));   // stage1: a texel buffer over a staged range cancels it
+    if (ok && !img && st == 4 && b->handle_info) {
+        const vkfmt_t *fmt = vk_fmt(t->d.format);
+        const uint64_t bytes = fmt ? (uint64_t)t->d.width * fmt->bpb : 0;
+        const mesh_span *span = bytes ? mesh_span_find((uintptr_t)t->mem, bytes) : NULL;
+        if (span) {
+            if (dbuf) {
+                VkDescriptorBufferInfo bi = {span->buffer, span->offset, bytes};
+                eden_addr_of(e, &bi, fmt->vk);
+                return;
+            }
+            e->texel = vk_tbuf_view_in(t, span->buffer, span->offset);
+            if (e->texel) return;
+        }
+    }
+    int bound = 0;
     if (dbuf) {
         const vkfmt_t *f = ok ? vk_fmt(t->d.format) : NULL; VkBuffer buf; VkDeviceSize o; VkDescriptorBufferInfo bi = {VK_NULL_HANDLE, 0, 0};
         if (f && vk_buf_at((uint64_t)(uintptr_t)t->mem, t->L.size, &buf, &o)) {
-            if (o % (V.props.limits.minTexelBufferOffsetAlignment ? V.props.limits.minTexelBufferOffsetAlignment : 1)) VKRED_ONCE(165, "a texel buffer below the texel buffer alignment in a descriptor buffer pipeline: read as null");
-            else bi = (VkDescriptorBufferInfo){buf, o, t->L.size}; }
+            const VkDeviceSize align = eden_texel_alignment(&V.texel_alignment,
+                V.props.limits.minTexelBufferOffsetAlignment, f->bpb, img);
+            if (o % align) VKRED_ONCE(165, "a texel buffer below the texel buffer alignment in a descriptor buffer pipeline: read as null");
+            else bi = (VkDescriptorBufferInfo){buf, o, t->L.size};
+        }
         eden_addr_of(e, &bi, f ? f->vk : VK_FORMAT_UNDEFINED);
+        bound = bi.buffer != VK_NULL_HANDLE && e->addr.address != 0;
+        if (img && !bi.buffer) tbuf_dummy_note(st, k, t, ok, 1);   // tbufdummy (log only)
         if (st == 0 && ok && vsw_on()) vsw_note("texel buffer", (int)k, (uint64_t)(uintptr_t)t->mem, t->L.size, 0, 1);   // NXN1X_VSMIR_WHO (log only)
         if (ok && vk_stgimp_want(st)) vk_stgimp_note(st, 2, (uint64_t)(uintptr_t)t->mem, t->L.size, vk_stgimp_imported((uint64_t)(uintptr_t)t->mem, t->L.size, bi.buffer));   // stgimp (log only)
     } else {
@@ -1659,12 +2174,14 @@ static void eden_tbuf(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
             if (f && vsmir_bind(0, (uint64_t)(uintptr_t)t->mem, (uint64_t)t->d.width * f->bpb, &mb, &mo)) bv = vk_tbuf_view_in(t, mb, mo);
         }
         const int wmir = bv != VK_NULL_HANDLE;
-        if (!bv && ok) bv = vk_tbuf_view(t);
+        if (!bv && ok) bv = vk_tbuf_view(t, img);
         if (ok && t->mem && vk_stgimp_want(st)) { const vkpool_t *tp = vk_pool_of((uint64_t)(uintptr_t)t->mem, t->L.size ? t->L.size : 1); vk_stgimp_note(st, 2, (uint64_t)(uintptr_t)t->mem, t->L.size, !wmir && tp && tp->zero_copy && !tp->bridge); }   // stgimp (log only)
         if (st == 0 && ok && vsw_on()) vsw_note(img ? "image texel buffer" : "texel buffer", (int)k, (uint64_t)(uintptr_t)t->mem, t->L.size, wmir, 0);   // NXN1X_VSMIR_WHO (log only)
         uint32_t how = 0;   // DM_VK_CRUMBS (log only): which view the binding got
         if (!bv && ok && !img) { bv = vk_tbuf_copy_view(t); how = 256; }   // r75
         if (!bv) how = 1024;
+        if (!bv && img) tbuf_dummy_note(st, k, t, ok, 0);   // tbufdummy (log only)
+        bound = bv != VK_NULL_HANDLE;
         e->texel = bv ? bv : vk_dummy_tbuf(img);
         int vk_crumbs_enabled(void);
         if (ok && st == 5 && vk_crumbs_enabled()) {
@@ -1677,6 +2194,10 @@ static void eden_tbuf(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
                        16u | how | (img ? 1u : 0u) | (in ? 0u : 4u) | (made && now && made != now ? 64u : 0u));
         }
     }
+    if (ok && t->mem && st == 5) {
+        if (img && b->is_atomic) hy3_texel(b, t, e, dbuf, bound);
+        else hy3_other((uintptr_t)t->mem, (uintptr_t)t->mem + (t->L.size ? t->L.size : 1));
+    }
     if (dbuf && ok && st == 5) {
         int vk_crumbs_enabled(void);
         if (vk_crumbs_enabled()) {
@@ -1685,6 +2206,12 @@ static void eden_tbuf(int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e,
             const int in = vk_buf_at((uint64_t)(uintptr_t)t->mem, t->L.size, &cb, &co);
             crumb_ssbo((uint64_t)(uintptr_t)t->mem, t->L.size, 0, 0, co, t->d.width, 0, cb, cb, 16u | 128u | (img ? 1u : 0u) | (in ? 0u : 4u));
         }
+    }
+    if (ok && img && b->is_atomic && t->mem) {   // hybrid1: an atomic on a storage texel buffer converts its chunk as a storage buffer atomic does
+        void vk_hy_ssbo(const vkpool_t *, int, int, uint64_t);
+        const uint64_t n = t->L.size ? t->L.size : 1;
+        const uint64_t shkey = st == 5 ? g_eden_cs_key : S.sh[st] ? S.sh[st]->key : 0;
+        vk_hy_ssbo(vk_pool_of((uint64_t)(uintptr_t)t->mem, n), 1, 1, shkey);
     }
     if (ok && img) vk_sub_wrote((uint64_t)(uintptr_t)t->mem, t->L.size);   // a storage texel buffer: copied back (copied pools)
     if (ok && img) wt_check("storage texel buffer", st, (uint64_t)(uintptr_t)t->mem, t->L.size);   // wtrace (log only)
@@ -1741,8 +2268,10 @@ static void eden_image(int st, const nvn_eden_bind *b, uint32_t k, uint32_t bi, 
     vkimg_t *movie_probe = NULL;   // moviediag: the sampled image, also when the caller asks for none
     int vk_video_active(void);
     if (b->kind != NVN_EB_TEX || (st != 1 && st != 5)) lighting = OOT_LIGHT_NONE;
-    if (!chosen && (vk_video_active() || (lighting && b->is_depth))) chosen = &movie_probe;
-    dmsv_bind tb; memset(&tb, 0, sizeof tb); int storage = b->kind == NVN_EB_IMG;
+    int storage = b->kind == NVN_EB_IMG;
+    const int shd_dref = !storage && b->is_depth && vk_shd_on();
+    if (!chosen && (vk_video_active() || ((lighting || shd_dref) && b->is_depth))) chosen = &movie_probe;
+    dmsv_bind tb; memset(&tb, 0, sizeof tb);
     tb.kind = storage ? RK_IMG : RK_TEX; tb.desc = 0xff;   // bundle Dref bits are not indexed by Eden's bindings
     tb.dim = b->dim; tb.flags = (uint8_t)((b->arrayed ? 1 : 0) | (b->is_ms ? 2 : 0)); tb.binding = (uint16_t)bi; tb.samp = RS_TEX;
     { static int ro_on = -1; if (ro_on < 0) { const char *ev = getenv("DM_VK_STORAGE_RO"); ro_on = !(ev && *ev == '0'); }
@@ -1761,7 +2290,34 @@ static void eden_image(int st, const nvn_eden_bind *b, uint32_t k, uint32_t bi, 
             if (!df || !df->depth) h = 0;
         }
     }
-    tex_desc_for(st, &tb, h, &e->image, storage, scaled, chosen);
+    if (__builtin_expect(!storage && vk_shd_on(), 0)) { g_shd_ctx.elem = (int)k; g_shd_ctx.cnt = (int)b->count; }
+    tex_desc_for(st, &tb, h, &e->image, storage, scaled, chosen,
+                 b->handle_info && b->count > 1);
+    if (__builtin_expect(shd_dref, 0)) {
+        const vkimg_t *ci = chosen ? *chosen : NULL;
+        const int bad = !ci ? 2 : !(ci->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1 : 0;
+        if (bad) {
+            static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+            static uint64_t seen[64];
+            static int nseen;
+            const uint64_t sh = S.sh[st] ? S.sh[st]->key : 0;
+            const uint64_t key = sh ^ (((uint64_t)bi << 2 | (uint64_t)bad) * 0x9e3779b97f4a7c15ull);
+            pthread_mutex_lock(&mu);
+            int known = 0;
+            for (int j = 0; j < nseen; j++) if (seen[j] == key) { known = 1; break; }
+            if (!known && nseen < 64) {
+                seen[nseen++] = key;
+                extern uint64_t g_tex_frame;
+                if (bad == 1)
+                    VKLOG("shdiag: eden dref colour (%d): present %llu stage %d shader %016llx bind %u[%u/%u] handle %#llx samples colour %ux%ux%u nvn %#x (vk %d)",
+                          nseen, (unsigned long long)g_tex_frame, st, (unsigned long long)sh, bi, k, b->count, (unsigned long long)h, ci->w, ci->h, ci->layers, ci->nvn_format, (int)ci->fmt);
+                else
+                    VKLOG("shdiag: eden dref empty (%d): present %llu stage %d shader %016llx bind %u[%u/%u] handle %#llx has no image",
+                          nseen, (unsigned long long)g_tex_frame, st, (unsigned long long)sh, bi, k, b->count, (unsigned long long)h);
+            }
+            pthread_mutex_unlock(&mu);
+        }
+    }
     if (lighting) {
         VkImageAspectFlags aspect = chosen && *chosen ? (*chosen)->aspect : 0;
         e->image.sampler = vk_oot_lighting_sampler(lighting, (int)(h >> 20), b->is_depth, aspect, e->image.sampler);
@@ -1895,31 +2451,8 @@ static void vbsize_note(void) {
     ++n;
     if (!(n & (n - 1)) && n >= 1024) VKLOG("vbsize: %llu vertex stream binds with the game's range so far", (unsigned long long)n);
 }
-// NXN1X_IR_DUMP=<key>[,<key>...] (up to 8, log only): the Eden IR of those graphics shaders written once each to the log folder's nvn2_ir_<key>.txt, as
-// DM_NVN2_IR_DUMP does for compute (Welcome Tour's vertex shader afe80dc02de844a6 keeps an indirect draw's instance count that drifts negative frame by frame)
-static void ir_dump_graphics(void) {
-    static uint64_t want[8], done[8];
-    static int nwant = -1;
-    if (nwant < 0) {
-        nwant = 0;
-        for (const char *q = getenv("NXN1X_IR_DUMP"); q && *q && nwant < 8;) {
-            char *n;
-            const uint64_t v = strtoull(q, &n, 16);
-            if (n == q) break;
-            want[nwant++] = v;
-            q = *n ? n + 1 : n;
-        }
-    }
-    for (int st = 0; st < 5 && nwant; st++) {
-        const vkshader_t *sh = S.sh[st];
-        if (!sh || !sh->eden) continue;
-        for (int i = 0; i < nwant; i++) {
-            if (sh->key != want[i] || done[i]) continue;
-            done[i] = 1;
-            const int ok = nvn_eden_dump_ir(sh->eden, &g_eden_q, sh->key);
-            VKLOG("ir dump: stage %d shader %016llx: IR %s", st, (unsigned long long)sh->key, ok ? "written to the log folder's nvn2_ir_<key>.txt" : "NOT written");
-        }
-    }
+static void ir_dump_graphics(void) {   // NXN1X_IR_DUMP (see ir_dump_shader)
+    for (int st = 0; st < 5; st++) ir_dump_shader(S.sh[st], st);
 }
 // Called at every Eden draw, before the descriptor reuse (s45) that skips vsres_diag
 static void vsres_draw_line(void) {
@@ -2045,7 +2578,7 @@ static void vsres_diag(const nvn_eden_pipeline_info *pi) {
                 VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize o = 0; const int inpool = vk_buf_at((uint64_t)(uintptr_t)t->mem, t->L.size, &buf, &o);
                 VKLOG("vsres:   bind %u stage %d texel buffer handle %#llx id %d: storage %p size %#llx nvn format %#x, %s (offset %#llx), view %s; %s", i, st,
                       (unsigned long long)h, tid, (void *)t->mem, (unsigned long long)t->L.size, t->d.format, inpool ? "in a pool buffer" : "in no pool buffer (host copy)",
-                      (unsigned long long)o, vk_tbuf_view(t) ? "direct" : "copy", sum);
+                      (unsigned long long)o, vk_tbuf_view(t, 0) ? "direct" : "copy", sum);
             } else if (ok) {
                 vkimg_t *im = vk_tex_peek(t);
                 VKLOG("vsres:   bind %u stage %d %s (dim %d) handle %#llx id %d: %ux%ux%u levels %u nvn format %#x target %d serial %llu pool %p+%#llx size %#llx; image %p %ux%u",
@@ -2127,7 +2660,7 @@ static void csres_diag(const nvn_eden_pipeline_info *pi, uint64_t key) {
             if (tid) vk_treg_describe(tid, reg, sizeof reg);
             if (ok && t->d.target == NVN_TEXTURE_TARGET_BUFFER) {
                 vsres_summary((const uint8_t *)t->mem, t->L.size, sum, sizeof sum);
-                const int direct = vk_tbuf_view(t) != VK_NULL_HANDLE;
+                const int direct = vk_tbuf_view(t, 0) != VK_NULL_HANDLE;
                 VKLOG("csres:   bind %u texel buffer handle %#llx id %d: storage %p size %#llx nvn format %#x width %u, view %s; %s", i, (unsigned long long)h, tid, (void *)t->mem,
                       (unsigned long long)t->L.size, t->d.format, t->d.width, direct ? "direct" : "copy or ZERO DUMMY", sum);
             } else {
@@ -2157,7 +2690,7 @@ static uint64_t pd_entry_in(int st, const nvn_eden_bind *b, uint32_t k, const ed
         if (bank == 1) return 1;   // the shader's own c1 (the shader is in the stage's key)
         return pd_mix(bank, fnv(0xcbf29ce484222325ull, e, sizeof *e)); }   // c0 / c2 / push constants: the segment the driver bound
     case NVN_EB_SSBO: { if (b->cbuf == 0xFE || b->cbuf == 0xFF) return b->cbuf; uint32_t off = b->offset + 16 * k;
-        return pd_mix(pd_mix(eden_cbuf_word(st, b->cbuf, off), eden_cbuf_word(st, b->cbuf, off + 4)), eden_cbuf_word(st, b->cbuf, off + 8)); }
+        return pd_mix(pd_mix(eden_cbuf_word(st, b->cbuf, off), eden_cbuf_word(st, b->cbuf, off + 4)), eden_storage_size(st, b->cbuf, off)); }
     default: return pd_mix(b->kind, eden_handle(st, b, k));
     }
 }
@@ -2200,7 +2733,7 @@ static int eden_payload_psc(const nvn_eden_pipeline_info *pi, eden_entry *pay, c
                 else if (b->cbuf >= 3 && !is_push_bank((int)b->cbuf)) reuse = (psc->ug[st] == g_ubo_gen[st] && psc->ubd == g_ubd_gen);
                 else reuse = (psc->bg[st] == g_bind_gen[st] && psc->bg[0] == g_bind_gen[0] && psc->ug[st] == g_ubo_gen[st] && psc->ubd == g_ubd_gen);
             } else if (b->kind == NVN_EB_TEX && !b->handle_info && !b->handle_is_pointer) {
-                const int need_u = b->cbuf >= 3 || (b->has_secondary && b->secondary_cbuf >= 3);
+                const int need_u = b->cbuf >= 3 || (b->has_secondary && b->secondary_cbuf != UINT32_MAX && b->secondary_cbuf >= 3);
                 reuse = (psc->bg[st] == g_bind_gen[st]) && (!need_u || (psc->ug[st] == g_ubo_gen[st] && psc->ubd == g_ubd_gen));
             }
             if (reuse) {
@@ -2212,7 +2745,7 @@ static int eden_payload_psc(const nvn_eden_pipeline_info *pi, eden_entry *pay, c
             eden_entry *e = &pay[b->first_entry + k]; memset(e, 0, sizeof *e);
             switch (b->kind) {
             case NVN_EB_UBO: eden_ubo(st, b->cbuf + k, e, 0, NULL); break;
-            case NVN_EB_SSBO: eden_ssbo(st, b, k, e, 0); break;
+            case NVN_EB_SSBO: eden_ssbo(pi, st, b, k, e, 0); break;
             case NVN_EB_TBUF: case NVN_EB_IMG_TBUF: eden_tbuf(st, b, k, e, 0); break;
             default: eden_image(st, b, k, i, e, NULL, NULL, lighting); break;
             }
@@ -2255,7 +2788,7 @@ static int eden_payload(const nvn_eden_pipeline_info *pi, eden_entry *pay, uint3
                 eden_ubo(st, b->cbuf + k, e, dbuf, selected);
                 break;
             }
-            case NVN_EB_SSBO: eden_ssbo(st, b, k, e, dbuf); break;
+            case NVN_EB_SSBO: eden_ssbo(pi, st, b, k, e, dbuf); break;
             case NVN_EB_TBUF: case NVN_EB_IMG_TBUF: eden_tbuf(st, b, k, e, dbuf); break;
             default: {
                 VkImageView scaled = VK_NULL_HANDLE;
@@ -2348,10 +2881,99 @@ static int eden_payload(const nvn_eden_pipeline_info *pi, eden_entry *pay, uint3
 static int s35_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_S35"); v = !e || !*e || atoi(e) != 0; } return v; }
 // R1 (parallel recording): g_s35_pok, g_s35_pgen, g_s35_play, g_s35_pn, g_s35_ppay, g_s35_lastbound in struct rec_eden
 // R1b (parallel recording): the counters g_s35_skip, g_s35_push, g_s35_ns too
+// NVN2 bounded material indices use set 1. Keep the set in the same
+// submission arena as set 0. A re-registration must not change a recorded draw.
+static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_info *pi,
+                                  const nvn_eden_bind *binding, unsigned first, unsigned bank) {
+    enum { pool_size = 32768 };
+    extern unsigned vk_sampled_slots(int, unsigned, unsigned, uint64_t, uint16_t *);
+    extern uint64_t nvn_replaying_job(void);
+    extern VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t);
+    static _Thread_local struct pool_cache {
+        VkDescriptorSet set;
+        uint64_t epoch, job, textures, samplers, handle;
+        int base;
+        unsigned first;
+    } caches[2];
+    struct pool_cache *cache = &caches[bank];
+    const uint64_t job = nvn_replaying_job();
+    const uint64_t textures = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE);
+    const uint64_t samplers = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
+    const uint64_t handle = eden_handle(1, binding, 0) & ~0xfffffull;
+    if (!cache->set || cache->epoch != g_set_epoch || cache->job != job ||
+        cache->textures != textures || cache->samplers != samplers ||
+        cache->handle != handle || cache->base != S.tex_base || cache->first > first) {
+        if (S.tex_base < 0 || S.tex_base > 0x100000 - pool_size || first >= pool_size) return 0;
+        VkDescriptorImageInfo *images = malloc(pool_size * sizeof *images);
+        uint16_t *ids = malloc(pool_size * sizeof *ids);
+        if (!images || !ids) {
+            free(images);
+            free(ids);
+            return 0;
+        }
+        dmsv_bind sampled = {.kind = RK_TEX, .dim = 1, .samp = RS_TEX, .desc = 0xff};
+        VkDescriptorImageInfo blank = {0};
+        tex_desc_for(1, &sampled, handle, &blank, 0, NULL, NULL, 1);
+        for (unsigned i = 0; i < pool_size; ++i) images[i] = blank;
+        const unsigned count = vk_sampled_slots(S.tex_base, first, pool_size, job, ids);
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned tid = S.tex_base + ids[i];
+            const tex_t *t = NULL;
+            const view_t *view = NULL;
+            if (!vk_tex_by_id(tid, &view, &t) || !t || t->d.target != NVN_TEXTURE_TARGET_2D) continue;
+            const vkfmt_t *fmt = vk_fmt(view && view->set_format ? view->format : t->d.format);
+            if (!fmt || fmt->depth || fmt->stencil || fmt->is_int) continue;
+            // vk_sampled_slots checked the NVN serial. A released image at
+            // the same storage key still needs vk_tex to validate this use.
+            if (!t->mem && !vk_tex_peek(t)) continue;
+            vkimg_t *image = NULL;
+            VkDescriptorImageInfo value = {0};
+            if (!tex_desc_for(1, &sampled, handle | tid, &value, 0, NULL, &image, 1) &&
+                image && value.imageView) images[ids[i]] = value;
+        }
+        free(ids);
+        cache->set = vk_alloc_sampled_pool_set(pool_size);
+        if (!cache->set) { free(images); return 0; }
+        const VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = cache->set,
+            .descriptorCount = pool_size, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = images,
+        };
+        vkUpdateDescriptorSets(V.dev, 1, &write, 0, NULL);
+        free(images);
+        cache->epoch = g_set_epoch;
+        cache->job = job;
+        cache->textures = textures;
+        cache->samplers = samplers;
+        cache->handle = handle;
+        cache->base = S.tex_base;
+        cache->first = first;
+    }
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipelineLayout)pi->layout,
+                            1 + bank, 1, &cache->set, 0, NULL);
+    return 1;
+}
+
+
+
 // payload -> set 0 of the pipeline, recorded in cb
 static int eden_bind_set(VkCommandBuffer cb, eden_pipe *ep, const eden_entry *pay, VkPipelineBindPoint bp) {
     const nvn_eden_pipeline_info *pi = &ep->pi;
     if (!pi->set_layout) return 1;
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        const nvn_eden_bind *pools[2] = {NULL, NULL};
+        for (uint32_t i = 0; i < pi->num_binds; ++i) {
+            const nvn_eden_bind *b = &pi->binds[i];
+            if (!eden_pool_sampler(b)) continue;
+            const unsigned bank = b->cbuf == 0;
+            if (!pools[bank] || b->secondary_offset < pools[bank]->secondary_offset)
+                pools[bank] = b;
+        }
+        for (unsigned bank = 0; bank < 2; ++bank) {
+            const nvn_eden_bind *pool = pools[bank];
+            if (pool && !eden_bind_sampled_pool(cb, pi, pool, pool->secondary_offset, bank)) return 0;
+        }
+    }
     if (pi->push_descriptor) {
         if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) { nvn_eden_cmd_push_descriptors(cb, ep->p, pay); return 1; }
         size_t nb = sizeof *pay * (pi->num_entries < EDEN_MAXE ? pi->num_entries : EDEN_MAXE);
@@ -2489,7 +3111,7 @@ static void glyphd_binds(const nvn_eden_pipeline_info *pi) {
             if (b->kind == NVN_EB_SSBO) {
                 if (b->cbuf >= 0xFE) continue;
                 const uint32_t off = b->offset + 16 * k;
-                const uint64_t a = (uint64_t)eden_cbuf_word(st, b->cbuf, off) | (uint64_t)eden_cbuf_word(st, b->cbuf, off + 4) << 32, sz = eden_cbuf_word(st, b->cbuf, off + 8);
+                const uint64_t a = (uint64_t)eden_cbuf_word(st, b->cbuf, off) | (uint64_t)eden_cbuf_word(st, b->cbuf, off + 4) << 32, sz = eden_storage_size(st, b->cbuf, off);
                 const vkpool_t *pl = vk_pool_of(a, sz ? sz : 1);
                 VKLOG("glyphd: bind %u stage %d storage buffer %#llx +%llu: pool %s, zero-copy %d", i, st, (unsigned long long)a, (unsigned long long)sz, pl ? "yes" : "none", pl ? pl->zero_copy : -1);
                 continue;
@@ -2512,7 +3134,11 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
     if (!S.rp_pass) { g_vkst.skip_rt++; VKRED_ONCE(168, "Eden mode: a pass begun with dynamic rendering (Eden's pipelines are made against render pass objects): its draws are skipped"); return 0; }
     uint64_t tk0 = dtick();   // per-part timing (eden_prof), logged every 2^17 draws
     nvn_eden_draw_state d; eden_pipe *ep = eden_graphics(prim, &d);
-    if (!ep || !(__atomic_load_n(&ep->ready, __ATOMIC_ACQUIRE) || eden_ready_w(ep, eden_draw_must_wait(ep)))) { g_vkst.skip_pipe++; return 0; }   // pipeskip (the rule asked only for a pipeline not ready)
+    if (!ep || !(__atomic_load_n(&ep->ready, __ATOMIC_ACQUIRE) || eden_ready_w(ep, EDEN_REQUIRED))) { g_vkst.skip_pipe++; return 0; }
+    if (prim == DM_PRIM_MESH_TASKS && ep->table_fetches) {
+        ep = eden_table_buffers(NULL, ep, &d);
+        if (!ep || !eden_ready_w(ep, EDEN_REQUIRED)) { g_vkst.skip_pipe++; return 0; }
+    }
     tl_eden_draw_pipe = ep->p;   // ootdlss hidden meshes: its fragment stage's colour writes (oda_draw)
     vsres_draw_line();   // vsres4 (NXN1X_VSRES_DIAG, log only): every draw of the watched shader, cached descriptors or not
     crumb_draw(S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, S.sh[4] ? S.sh[4]->key : 0);   // DM_VK_CRUMBS: the shaders this pass drew with (VS, FS, GS)
@@ -2545,11 +3171,13 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
                           !(S.sh[1] && S.sh[1]->key == oot_lighting_key && oot_compose_enabled());
     typeof(g_rec_e->pay_memo) *const pm = &g_rec_e->pay_memo;
     const enum oot_lighting_pass lighting = S.sh[1] ? vk_oot_lighting_pass(1, S.sh[1]->key) : OOT_LIGHT_NONE;
+    // Sparse remaps can replace a descriptor or its address table without a pool change.
+    const uint64_t sparse = can_pmemo ? nvn_sparse_gen() : 0;
     int pm_hit = 0;
     if (can_pmemo && s45_chain && g_s35_pok && g_s35_pgen == g_cmd_gen && g_s35_play == pi->layout && g_s35_pn == pi->num_entries &&
         pm->ep == ep && pm->lighting == lighting && pm->gen == g_cmd_gen && pm->epoch == g_set_epoch && pm->ubd == g_ubd_gen &&
         pm->tex == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) && pm->samp == __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE) &&
-        pm->pgen == vk_pool_gen() && pm->wver == vk_sub_wver() && pm->binst == g_draw_binst && pm->list == g_s45_list &&
+        pm->sparse == sparse && pm->pgen == vk_pool_gen() && pm->wver == vk_sub_wver() && pm->binst == g_draw_binst && pm->list == g_s45_list &&
         pm->tb == S.tex_base && pm->sb == S.samp_base &&
         pm->bg[0] == g_bind_gen[0] && pm->bg[1] == g_bind_gen[1] && pm->bg[2] == g_bind_gen[2] && pm->bg[3] == g_bind_gen[3] && pm->bg[4] == g_bind_gen[4] &&
         pm->ug[0] == g_ubo_gen[0] && pm->ug[1] == g_ubo_gen[1] && pm->ug[2] == g_ubo_gen[2] && pm->ug[3] == g_ubo_gen[3] && pm->ug[4] == g_ubo_gen[4] &&
@@ -2603,7 +3231,7 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
         if (can_pmemo && g_s35_pok) {
             pm->ep = ep; pm->lighting = lighting; pm->gen = g_cmd_gen; pm->epoch = g_set_epoch; pm->ubd = g_ubd_gen;
             pm->tex = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE); pm->samp = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
-            pm->pgen = vk_pool_gen(); pm->wver = vk_sub_wver(); pm->binst = g_draw_binst; pm->list = g_s45_list;
+            pm->sparse = sparse; pm->pgen = vk_pool_gen(); pm->wver = vk_sub_wver(); pm->binst = g_draw_binst; pm->list = g_s45_list;
             pm->tb = S.tex_base; pm->sb = S.samp_base;
             for (int st = 0; st < 5; st++) { pm->bg[st] = g_bind_gen[st]; pm->ug[st] = g_ubo_gen[st]; pm->sh[st] = S.sh[st]; }
         }
@@ -2732,7 +3360,11 @@ static int eden_draw(VkCommandBuffer cb, int prim, int indexed, int var, uint64_
         VkBuffer buf; VkDeviceSize off;
         VkDeviceSize blen = 0;   // vbsize: the stream's bytes when the whole range is in buf (0: to buf's end)
         const uint64_t va = S.vbuf[s].address, vn = S.vbuf[s].size;
-        if (vmemo && vlk[s].a == va && vlk[s].n == vn && vlk[s].wver == wver && vlk[s].pgen == pgen &&
+        if (g_rec->vertex_span_mask >> s & 1) {
+            buf = g_rec->vertex_span[s].buffer;
+            off = g_rec->vertex_span[s].offset;
+            blen = vbsize_on() ? vn : 0;
+        } else if (vmemo && vlk[s].a == va && vlk[s].n == vn && vlk[s].wver == wver && vlk[s].pgen == pgen &&
             vlk[s].stale == vstale && vlk[s].var == g_var_now && vlk[s].b) {
             buf = vlk[s].b; off = vlk[s].o; blen = vlk[s].len; g_vlk_hit++;
         } else {
@@ -2841,6 +3473,11 @@ vpull_done:
             drawdiff_capture(frame, arrays, elements, pi, &d, &o, pm_hit ? g_s35_ppay : pay, NULL);
         }
     }
+    if (__builtin_expect(g_vk_dlm >= 2 || g_vk_dlm_serial, 0)) {   // dlssmap (NXN1X_DLSSMAP, log only): a capture frame's draw and what it binds
+        void vk_dlm_draw(const p_draw *arrays, const p_draw_idx *elements, const nvn_eden_pipeline_info *pi, const nvn_eden_draw_state *state,
+                         const nvn_eden_dyn *dyn, const eden_entry *entries);
+        vk_dlm_draw(arrays, elements, pi, &d, &o, pm_hit ? g_s35_ppay : pay);
+    }
 #endif
     g_r131_dupok = 0; g_r142_ok = 0; g_r132_instok = 0; g_pofs_st[0] = g_pofs_st[1] = 0; g_irun_on = 0; g_r152_cand = 0;   // the diagnostic classes read the bundle's reflection: off
     uint64_t tk3 = dtick(), tdesc = g_vkst.ns_desc - ns_desc0; g_vkst.ns_pipe += tk3 - t0 - tdesc - (g_pd_ov - pd_ov0);   /* s46pc: paydiag's hashing in neither */   // as the bundle path: without the descriptor sets' time
@@ -2857,10 +3494,30 @@ static int s64_hits_att(uint64_t a, uint64_t n) {
     if (S.rt_has_dep) { uint64_t m = (uint64_t)(uintptr_t)S.rt_dep.mem, z = S.rt_dep.L.size; if (m && a < m + (z ? z : 1) && m < a + n) return 1; }
     return 0;
 }
+static int require_rows(const nvn_eden_pipeline_info *pi) {
+    int need = 0;
+    for (uint32_t i = 0; i < pi->num_binds; ++i) {
+        const nvn_eden_bind *b = &pi->binds[i];
+        if (b->kind != NVN_EB_TEX || b->dim != 1 || b->arrayed) continue;
+        for (uint32_t k = 0; k < b->count && b->first_entry + k < EDEN_MAXE; ++k) {
+            const int id = (int)(eden_handle(b->nvn_stage, b, k) & 0xfffff);
+            const view_t *v = NULL;
+            const tex_t *t = NULL;
+            if (id && vk_tex_by_id(id, &v, &t) && t && t->d.target == NVN_TEXTURE_TARGET_BUFFER)
+                need |= vk_rows_require(t);
+        }
+    }
+    return need;
+}
+static int require_draw_rows(int prim) {
+    nvn_eden_draw_state state;
+    eden_pipe *ep = eden_graphics(prim, &state);
+    return ep && eden_ready_w(ep, EDEN_PROBE) ? require_rows(&ep->pi) : vk_rows_require(NULL);
+}
 static int draw_uses_only_uniforms(int prim) {
     nvn_eden_draw_state state;
     eden_pipe *ep = eden_graphics(prim, &state);
-    if (!ep || !eden_ready(ep)) return 0;
+    if (!ep || !eden_ready_w(ep, EDEN_PROBE)) return 0;
     for (uint32_t i = 0; i < ep->pi.num_binds; ++i)
         if (ep->pi.binds[i].kind != NVN_EB_UBO) return 0;
     return 1;
@@ -2879,7 +3536,7 @@ static int s64_draw_feedback(int prim, int sampled_only) {
         if (S.rt_has_dep && !flat_texture_range(&S.rt_dep)) return 1;
     }
     nvn_eden_draw_state d; eden_pipe *ep = eden_graphics(prim, &d);
-    if (!ep || !eden_ready(ep)) return 1;
+    if (!ep || !eden_ready_w(ep, EDEN_PROBE)) return 1;
     const nvn_eden_pipeline_info *pi = &ep->pi;
     for (uint32_t i = 0; i < pi->num_binds; i++) {
         const nvn_eden_bind *b = &pi->binds[i]; int st = b->nvn_stage; if (st < 0 || st > 5) return 1;
@@ -3005,6 +3662,13 @@ static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode)
     hy3_dispatch_begin(cs, g_dispatch_ind ? g_dispatch_indaddr : 0);   // stage1/2s: this dispatch's bindings (its indirect arguments in the window: it closes it)
     c->pay = pay; c->ep = cs->eden ? eden_compute(cs) : NULL;
     if (!c->ep || !eden_dispatch_ready(c->ep, cs->key)) return 0;   // csskip: left out while its pipeline compiles (Longshot)
+    if (c->ep->table_fetches) {
+        // A live table can select a new buffer type long after the base
+        // pipeline is ready. This dispatch needs that specialization now:
+        // the base has incompatible descriptors and cannot stand in for it.
+        c->ep = eden_table_buffers(cs, c->ep, NULL);
+        if (!c->ep || !eden_ready_w(c->ep, EDEN_REQUIRED)) return 0;
+    }
     { int first; const int w = eden_pipe_sw_once(c->ep, &first); if (first) eden_sw_set(cs, w); }   // R7 (parallel recording): a compute pipeline's (only eden_cs_sw reads it); S1c: once, atomically
     c->meter = (eden_meter_binding){0};
     c->meter.mode = meter_mode;
@@ -3014,6 +3678,7 @@ static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode)
     vk_persist_sync_dispatch(cs->key);   // 2X persist: what it reads without the 4K view, its 1X copy brought up first
 #endif
     tl_cs_c0_on = 1; tl_cs_c0_built = 0;
+    if (!g_wk && !vk_par_workers() && vk_rows_pending() && require_rows(&c->ep->pi)) vk_rows_consume(vk_cmd());
     const int r = eden_payload(&c->ep->pi, pay, c->dyn.scaled_textures, c->dyn.scaled_images, vk_oot_lighting_pass(5, cs->key));
     g_eden_meter = NULL;
     if (r) csres_diag(&c->ep->pi, cs->key); g_eden_cs_key = 0;   // bak91c; csres (log only)

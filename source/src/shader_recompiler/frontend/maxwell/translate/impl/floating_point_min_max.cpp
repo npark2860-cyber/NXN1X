@@ -26,8 +26,21 @@ void FMNMX(TranslatorVisitor& v, u64 insn, const IR::F32& src_b) {
     }
 
     const IR::U1 pred{v.ir.GetPred(fmnmx.pred)};
-    const IR::F32 op_a{v.ir.FPAbsNeg(v.F(fmnmx.src_a_reg), fmnmx.abs_a != 0, fmnmx.negate_a != 0)};
-    const IR::F32 op_b{v.ir.FPAbsNeg(src_b, fmnmx.abs_b != 0, fmnmx.negate_b != 0)};
+    IR::F32 op_a{v.ir.FPAbsNeg(v.F(fmnmx.src_a_reg), fmnmx.abs_a != 0, fmnmx.negate_a != 0)};
+    IR::F32 op_b{v.ir.FPAbsNeg(src_b, fmnmx.abs_b != 0, fmnmx.negate_b != 0)};
+
+    // For an NVN2 instruction lowered to Maxwell, flush the source bits locally.
+    // The SPIR-V NMin/NMax operations have no instruction-local denormal mode.
+    if (fmnmx.ftz && v.env.HasNativeInstructions()) {
+        const auto flush = [&ir = v.ir](const IR::F32& value) {
+            const auto bits = ir.BitCast<IR::U32>(value);
+            const auto tiny = ir.IEqual(ir.BitwiseAnd(bits, ir.Imm32(0x7f800000U)), ir.Imm32(0));
+            const auto sign = ir.BitwiseAnd(bits, ir.Imm32(0x80000000U));
+            return ir.BitCast<IR::F32>(IR::U32{ir.Select(tiny, sign, bits)});
+        };
+        op_a = flush(op_a);
+        op_b = flush(op_b);
+    }
 
     const IR::FpControl control{
         .no_contraction = false,

@@ -2016,6 +2016,11 @@ Value IREmitter::ImageAtomicSMax(const Value& handle, const Value& coords, const
     return Inst(op, Flags{info}, handle, coords, value);
 }
 
+void IREmitter::BoundImageReduceUMax64(const U32& handle, const Value& coords, const U64& value,
+                                       TextureInstInfo info) {
+    Inst(Opcode::BoundImageAtomicUMax64, Flags{info}, handle, coords, value);
+}
+
 Value IREmitter::ImageAtomicUMax(const Value& handle, const Value& coords, const Value& value,
                                  TextureInstInfo info) {
     const Opcode op{handle.IsImmediate() ? Opcode::BoundImageAtomicUMax32

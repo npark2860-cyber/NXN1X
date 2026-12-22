@@ -29,6 +29,8 @@ void nvn_fg_seal(uint64_t ticket);
 void nvn_fg_tag(void *cmd, const nvn_fg_image *depth, const nvn_fg_image *motion,
                 uint32_t width, uint32_t height, const float *scale, const float *jitter, int reset,
                 int explicit_inputs);
+int nvn_fg_hudless_wanted(void);   // mkhl: DLSS-G takes a picture without the HUD now (frame generation on, DLSS 5 Neural Rendering off, not optical only)
+void nvn_fg_hudless(const nvn_fg_image *image);   // mkhl: this present's picture without the HUD, in the window texture's format and size (sealed with the present)
 #ifdef __cplusplus
 }
 #endif

@@ -3,6 +3,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
 #include <span>
 
 #include "common/alignment.h"
@@ -61,6 +64,42 @@ inline Nx2ImageLayout Nx2CalculateImageLayout(const u32* preference) {
     layout.size = layout.pitch * Common::AlignUp(u64{layout.height}, block_rows);
     layout.alignment = std::max<u64>(64 * block_rows, 0x1000);
     return layout;
+}
+
+using Nx2CpuImageDescriptor = std::array<u32, 32>;
+
+// VI 361 takes a pool and a separate slot. BlankUserImage clears the byte range at +8/+12.
+// Read/WriteUserImageRgba use the block grid and the block dimensions (in pixels) at +16.
+inline std::optional<Nx2CpuImageDescriptor> Nx2MakeViCpuImageDescriptor(
+    std::span<const u32, 16> preference, u32 count, u32 index, u64 capacity) {
+    // vi2::MakeBufferPreference and vi2::sdk::MakeBufferPreference for SDR RGBA8.
+    if (index >= count || (preference[1] != 1 && preference[1] != 2) || preference[6] != 0) {
+        return std::nullopt;
+    }
+
+    const auto layout = Nx2CalculateImageLayout(preference.data());
+    constexpr u32 GobBytesPerRow = 64;
+    constexpr u32 BlockWidth = GobBytesPerRow / 4;
+    const u32 block_height = 1U << layout.block_height_log2;
+    const u64 columns = layout.pitch / GobBytesPerRow;
+    const u64 rows = layout.size / (layout.pitch * block_height);
+    // A GOB is eight rows high. The SDK addresses blocks with a 16-bit linear index.
+    if (block_height < 8 || columns * rows > (1ULL << 16) ||
+        layout.size > std::numeric_limits<u32>::max() || layout.size > capacity / count) {
+        return std::nullopt;
+    }
+    const u64 offset = layout.size * index;
+    if (offset > std::numeric_limits<u32>::max()) {
+        return std::nullopt;
+    }
+
+    Nx2CpuImageDescriptor words{};
+    words[0] = 11; // Block-linear RGBA8
+    words[2] = static_cast<u32>(offset);
+    words[3] = static_cast<u32>(layout.size);
+    words[4] = static_cast<u32>(columns | (rows << 16));
+    words[5] = BlockWidth | (block_height << 16);
+    return words;
 }
 
 inline Nx2ImageLayout Nx2CalculateNativeImageRequirements(std::span<const u32, 16> preference,

@@ -118,10 +118,9 @@ struct NullRenderWidget : public RenderWidget {
 GRenderWindow::GRenderWindow(MainWindow* parent,
                              std::shared_ptr<InputCommon::InputSubsystem> input_subsystem_)
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
-    setWindowTitle(QStringLiteral("%1 | %2-%3")   // v20: the full name ("NXN1X 2.0"), was "NXN1X " + g_build_name
+    setWindowTitle(QStringLiteral("%1 %2")
                        .arg(QString::fromUtf8(Common::g_build_fullname),
-                            QString::fromUtf8(Common::g_scm_branch),
-                            QString::fromUtf8(Common::g_scm_desc)));
+                            QString::fromUtf8(Common::g_build_version)));
     setAttribute(Qt::WA_AcceptTouchEvents);
     auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);

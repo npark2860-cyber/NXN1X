@@ -39,6 +39,8 @@ bool GateLive();
 // Whether a module defines nvnBootstrapLoader (first pass), and whether the game has called it through the gate
 bool GateBootstrapHooked();
 bool GateBootstrapCalled();
+// Whether the game called the Switch 2 Vulkan bypass this boot (GateNoteExtraUsed)
+bool GateExtraUsed();
 // How many definitions this boot took over, and how many of them have no original start (no fallback to the game's own code)
 size_t GateHookCount();
 size_t GateHooksWithoutStart();

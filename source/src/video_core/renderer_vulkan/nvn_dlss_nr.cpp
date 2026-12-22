@@ -11,6 +11,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/nvn/nvn_layer.h"
 #include "common/dlss_fg_setting.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -59,6 +60,8 @@ struct SnapshotSlot {
     OwnedImage motion;
     u32 width{};
     u32 height{};
+    u32 motion_width{};
+    u32 motion_height{};
     float mv_scale_x{1.0f};
     float mv_scale_y{1.0f};
     bool reset{};
@@ -411,10 +414,11 @@ void ResetHistory() {
 }
 
 bool RecordInputsSnapshot(void* cmd_ptr, const nvn_fg_image* depth, const nvn_fg_image* motion,
-                          u32 width, u32 height, const float scale[2], bool reset,
+                          u32 width, u32 height, u32 motion_width, u32 motion_height,
+                          const float scale[2], bool reset,
                           bool depth_inverted) {
     if (!Want3DInputs() || !cmd_ptr || !depth || !motion || !depth->image || !motion->image ||
-        width == 0 || height == 0 || !scale || !std::isfinite(scale[0]) ||
+        !width || !height || !motion_width || !motion_height || !scale || !std::isfinite(scale[0]) ||
         !std::isfinite(scale[1])) {
         return false;
     }
@@ -422,8 +426,8 @@ bool RecordInputsSnapshot(void* cmd_ptr, const nvn_fg_image* depth, const nvn_fg
         (motion->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0 ||
         static_cast<u64>(depth->x) + width > depth->width ||
         static_cast<u64>(depth->y) + height > depth->height ||
-        static_cast<u64>(motion->x) + width > motion->width ||
-        static_cast<u64>(motion->y) + height > motion->height) {
+        static_cast<u64>(motion->x) + motion_width > motion->width ||
+        static_cast<u64>(motion->y) + motion_height > motion->height) {
         return false;
     }
     const Device* device = NvnBridge::GetDevice();
@@ -480,10 +484,10 @@ bool RecordInputsSnapshot(void* cmd_ptr, const nvn_fg_image* depth, const nvn_fg
         g_nr.retired.push_back({slot.depth, g_nr.seal_seq, 0});
         slot.depth = {};
     }
-    const u32 req_mv_w = slot.motion.format == motion_fmt ? std::max(slot.motion.width, width) : width;
-    const u32 req_mv_h = slot.motion.format == motion_fmt ? std::max(slot.motion.height, height) : height;
+    const u32 req_mv_w = slot.motion.format == motion_fmt ? std::max(slot.motion.width, motion_width) : motion_width;
+    const u32 req_mv_h = slot.motion.format == motion_fmt ? std::max(slot.motion.height, motion_height) : motion_height;
     if (slot.motion.image &&
-        (slot.motion.format != motion_fmt || width > slot.motion.width || height > slot.motion.height)) {
+        (slot.motion.format != motion_fmt || motion_width > slot.motion.width || motion_height > slot.motion.height)) {
         g_nr.retired.push_back({slot.motion, g_nr.seal_seq, 0});
         slot.motion = {};
     }
@@ -504,10 +508,12 @@ bool RecordInputsSnapshot(void* cmd_ptr, const nvn_fg_image* depth, const nvn_fg
     const auto cmd = static_cast<VkCommandBuffer>(cmd_ptr);
     const auto& dld = device->GetDispatchLoader();
     RecordCopyToSnapshot(dld, cmd, *depth, width, height, slot.depth);
-    RecordCopyToSnapshot(dld, cmd, *motion, width, height, slot.motion);
+    RecordCopyToSnapshot(dld, cmd, *motion, motion_width, motion_height, slot.motion);
 
     slot.width = width;
+    slot.motion_width = motion_width;
     slot.height = height;
+    slot.motion_height = motion_height;
     slot.mv_scale_x = scale[0] != 0.0f ? scale[0] : 1.0f;
     slot.mv_scale_y = scale[1] != 0.0f ? scale[1] : 1.0f;
     slot.reset = reset;
@@ -536,7 +542,9 @@ void SealTicket(u64 ticket) {
 bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src_image,
                          VkImage copy_image, VkImageView copy_view, u32 width, u32 height,
                          VkFormat format, bool copy_fresh, u64 ticket, VkImage& out_image,
-                         VkImageView& out_view, u32& out_width, u32& out_height) {
+                         VkImageView& out_view, u32& out_width, u32& out_height,
+                         u64& source_tick) {
+    source_tick = 0;
     namespace Status = VideoCommon::DlssNrStatus;
     g_nr.owner_device.store(&device, std::memory_order_release);
     g_nr.owner_semaphore.store(&scheduler.GetMasterSemaphore(), std::memory_order_release);
@@ -808,13 +816,15 @@ bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src
         has_3d ? snap_copy.motion.ToNgx() : g_nr.fallback_mv.ToNgx();
     const u32 dm_w = has_3d ? snap_copy.width : kFallbackDim;
     const u32 dm_h = has_3d ? snap_copy.height : kFallbackDim;
+    const u32 mv_w = has_3d ? snap_copy.motion_width : kFallbackDim;
+    const u32 mv_h = has_3d ? snap_copy.motion_height : kFallbackDim;
     const float mv_sx = has_3d
                             ? snap_copy.mv_scale_x *
-                                  (static_cast<float>(eval_w) / static_cast<float>(dm_w))
+                                  (static_cast<float>(eval_w) / static_cast<float>(mv_w))
                             : 1.0f;
     const float mv_sy = has_3d
                             ? snap_copy.mv_scale_y *
-                                  (static_cast<float>(eval_h) / static_cast<float>(dm_h))
+                                  (static_cast<float>(eval_h) / static_cast<float>(mv_h))
                             : 1.0f;
     const int depth_inv = (has_3d && snap_copy.depth_inverted) ? 1 : 0;
 
@@ -834,7 +844,7 @@ bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src
     const Device* const dev_ptr = &device;
 
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+    const auto copy_source = [=](vk::CommandBuffer cmdbuf) {
         const VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
         // 1. Copy presented NVN image -> copy_image (preserves NvnDisplay release semantics)
@@ -862,6 +872,21 @@ bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src
         cmdbuf.CopyImage(src_image, VK_IMAGE_LAYOUT_GENERAL, copy_image, VK_IMAGE_LAYOUT_GENERAL,
                          copy_region);
 
+    };
+    // Only the copy reads the guest image. The remaining work reads private
+    // resources on the same queue and retains its own completion tick.
+    const bool split_copy = Settings::CurrentProgramIsSwitch2() &&
+                            Settings::dlss_frame_generation.GetValue() &&
+                            !(ticket & Core::NvnLayer::ExternalTicketBit);
+    if (split_copy) {
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) { copy_source(cmdbuf); });
+        source_tick = scheduler.Flush();
+    }
+    scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+        if (!split_copy) {
+            copy_source(cmdbuf);
+        }
+        const VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         // 2. Optional working-scale / format conversion blit into work_in
         if (!direct_in) {
             const std::array<VkImageMemoryBarrier, 2> blit_before{{
@@ -876,7 +901,14 @@ bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src
                  VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                  work_desc.image, color_range},
             }};
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+            // The direct Vulkan display path reuses the image sampled by the
+            // previous neural rendering evaluation. Transfer alone cannot
+            // synchronize that shader read before overwriting work_in.
+            const VkPipelineStageFlags previous =
+                (ticket & Core::NvnLayer::ExternalTicketBit) && !work_was_fresh
+                    ? VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    : VK_PIPELINE_STAGE_TRANSFER_BIT;
+            cmdbuf.PipelineBarrier(previous,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT |
                                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                    0, {}, {}, blit_before);
@@ -944,7 +976,7 @@ bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src
         ev.InColorSubrectSize = {eval_w, eval_h};
         ev.InOutputSubrectSize = {eval_w, eval_h};
         ev.InDepthSubrectSize = {dm_w, dm_h};
-        ev.InMVecSubrectSize = {dm_w, dm_h};
+        ev.InMVecSubrectSize = {mv_w, mv_h};
 
         NVSDK_NGX_Result eval_res = NVSDK_NGX_Result_Fail;
         {

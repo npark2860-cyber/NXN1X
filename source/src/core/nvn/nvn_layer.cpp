@@ -870,7 +870,7 @@ void SlowGateCall(Core::ArmInterface& cpu, u32 svc, Core::System& system) {
 
 void OnFrame() {
 #if defined(NXN1X_NVN_HOST)
-    if (!Wanted() || GateBootstrapCalled()) {
+    if (!Wanted() || GateBootstrapCalled() || GateExtraUsed()) {
         return;
     }
     Refuse(GateLive() ? "the game drew a frame before calling nvnBootstrapLoader (not an NVN game)"

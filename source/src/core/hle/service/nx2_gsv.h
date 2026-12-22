@@ -90,6 +90,9 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
+#if NXN1X_DIAGNOSTICS
+#include "core/hle/kernel/nx2_thread_dump.h"
+#endif
 
 #if defined(NXN1X_NVN_HOST)
 extern "C" void nvnh_video_written(uint64_t address, uint64_t length, uint64_t pts, uint32_t image);
@@ -148,6 +151,35 @@ inline void ReturnRawSession(Core::System& system, HLERequestContext& ctx, std::
     IPC::ResponseBuilder rb{ctx, 2, 1, 0};
     rb.Push(ResultSuccess);
     rb.PushCopyObjects(ctx, *client);
+}
+
+// Like ReturnRawSession, but the session gets its own server on a host thread (as vi and
+// nvservices run) instead of the caller's. Sessions it opens follow it there (CreateRawSession
+// registers with the parent's server). The caller's server here is am's, a service thread on
+// emulated core 3: a present that waits there for the GPU holds core 3, and a game thread on
+// core 3 then barely runs (Super Mario Galaxy's last shader-compile thread got 2% of the core).
+template <class T>
+inline void ReturnRawSessionOnHostServer(Core::System& system, HLERequestContext& ctx,
+                                         std::shared_ptr<T> iface, std::string server_name) {
+    auto& kernel = system.Kernel();
+    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(
+        kernel, Kernel::LimitableResource::SessionCountMax, 1));
+
+    auto server = std::make_shared<std::unique_ptr<ServerManager>>(std::make_unique<ServerManager>(system));
+    auto* session = Kernel::KSession::Create(kernel);
+    session->Initialize(kernel, nullptr, 0);
+    Kernel::KSession::Register(kernel, session);
+
+    auto manager = std::make_shared<SessionRequestManager>(kernel, **server);
+    manager->SetSessionHandler(std::move(iface));
+    (*server)->RegisterSession(&session->GetServerSession(), manager);
+    kernel.RunOnHostCoreProcess(std::move(server_name), [server] {
+        ServerManager::RunServer(std::move(*server));
+    }).detach();
+
+    IPC::ResponseBuilder rb{ctx, 2, 1, 0};
+    rb.Push(ResultSuccess);
+    rb.PushCopyObjects(ctx, session->GetClientSession());
 }
 
 // Placeholder for the Switch 2 NVIDIA driver server (nn::nvsrv). It has no handlers, so every
@@ -1736,6 +1768,7 @@ struct Nx2NativeObjects {
     struct Memory {
         u64 size{};
         u64 address{}; // CPU (== GPU) address once bound by 114/423
+        u64 bound_size{}; // The binding can be shorter than the allocation from 111.
         u32 parent{};
         u64 parent_offset{};
     };
@@ -2167,6 +2200,9 @@ private:
         ++m_presents;
 #ifdef HAS_NCE
         Core::Sv1::NotePresent();
+#endif
+#if NXN1X_DIAGNOSTICS
+        Kernel::Nx2ThreadDump::Tick(system);
 #endif
         const u64 present = Core::g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (Core::g_nx2_present_time_services.load(std::memory_order_relaxed) != 0) {
@@ -3250,14 +3286,6 @@ public:
             m_cv.notify_all();
             m_worker.join();
         }
-        // The ready timer runs on the HostTiming thread: clear its event under its lock first.
-        {
-            std::scoped_lock lk{m_ready->mutex};
-            m_ready->event = nullptr;
-        }
-        if (m_ready_timer) {
-            system.CoreTiming().UnscheduleEvent(m_ready_timer);
-        }
         if (m_event != nullptr) {
             m_context.CloseEvent(m_event);
         }
@@ -3380,6 +3408,7 @@ private:
             m_width = w[5];
             m_height = w[6];
             m_clock.Reset();
+            m_held_pts.clear();
             m_stream_start.reset();
         }
         if (!m_worker.joinable()) {
@@ -3392,22 +3421,8 @@ private:
         Log(ctx, "event");
         if (m_event == nullptr) {
             m_event = m_context.CreateEvent(fmt::format("{}:Ready", GetServiceName()));
-            // The client attaches it auto-clearing, so one signal is consumed by the first wait:
-            // while the input queue has room, re-signal every 4 ms; a spurious wake only makes it
-            // check again.
-            {
-                std::scoped_lock lk{m_ready->mutex};
-                m_ready->event = m_event;
-            }
-            m_ready_timer = Core::Timing::CreateEvent(
-                "nx2:vdec ready",
-                [ready = m_ready, &kernel = system.Kernel()](
-                    s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
-                    ready->Signal(kernel);
-                    return std::nullopt;
-                });
-            constexpr std::chrono::nanoseconds ReadyInterval{std::chrono::milliseconds{4}};
-            system.CoreTiming().ScheduleLoopingEvent(ReadyInterval, ReadyInterval, m_ready_timer);
+            std::scoped_lock lk{m_ready->mutex};
+            m_ready->event = m_event;
         }
         m_ready->Signal(system.Kernel());
         IPC::ResponseBuilder rb{ctx, 2, 1, 0};
@@ -3474,6 +3489,13 @@ private:
         const auto* w = ctx.CommandBuffer();
         Log(ctx, "release output");
         ++m_objects->video_released;
+        if (FollowReleases()) {
+            std::scoped_lock lk{m_mutex};
+            if (const auto it = m_held_pts.find(w[2]); it != m_held_pts.end()) {
+                m_clock.Released(HostTimeUs(), it->second);
+                m_held_pts.erase(it);
+            }
+        }
         const auto handle = HandOut(w[2], Fence{~w[4], w[6]});
         TipcReplyWords(ctx, {handle[0], handle[1], handle[2], handle[3]});
     }
@@ -3561,6 +3583,7 @@ private:
             m_stream_ended = false;
             m_end_queued = false;
             m_clock.Reset();
+            m_held_pts.clear();
             m_stream_start.reset();
             m_ready->room.store(true, std::memory_order_relaxed);
             // Only Stop: Bananza flushes (8) after its movies end and treats every completed
@@ -3568,6 +3591,9 @@ private:
             if (ctx.GetCommand() == 207) {
                 CompleteHandedFences();
             }
+        }
+        if (ctx.GetCommand() == 8) {
+            m_ready->Signal(system.Kernel());
         }
         m_cv.notify_one();
         TipcReplyWords(ctx, {});
@@ -3587,9 +3613,22 @@ private:
             }
             CompleteHandedFences();
             m_clock.Reset();
+            m_held_pts.clear();
             m_stream_start.reset();
         }
         TipcReplyWords(ctx, {});
+    }
+
+    // movrel: the drop clock follows the frames the client gives back (Xenoblade 3 Switch 2
+    // Edition only while it widens; NXN1X_MOVIE_RELEASE_CLOCK=0/1 overrides).
+    bool FollowReleases() const {
+        static const int forced = [] {
+            const char* const value = std::getenv("NXN1X_MOVIE_RELEASE_CLOCK");
+            if (value == nullptr || value[0] == 0) return -1;
+            return value[0] == '0' ? 0 : 1;
+        }();
+        if (forced >= 0) return forced != 0;
+        return system.GetApplicationProcessProgramID() == 0x040074F013262001ULL;
     }
 
     s64 HostTimeUs() const {
@@ -3658,6 +3697,7 @@ private:
                 output = m_outputs.front();
                 m_outputs.pop_front();
                 m_clock.Acquired(HostTimeUs(), output->pts, PauseEndUs());
+                m_held_pts[output->image] = output->pts;
             }
         }
         if (!output) {
@@ -3776,6 +3816,9 @@ private:
             }
             std::vector<u8> extradata = m_extradata;
             lk.unlock();
+            // Each consumed packet frees an input slot. Repeated signals on an idle queue
+            // prevent clients waiting on multiple events from ever reaching their timeout.
+            m_ready->Signal(system.Kernel());
             if (!decoder || decoder->Name() != codec || decoder->Extradata() != extradata) {
                 if (codec.empty()) {
                     LOG_WARNING(Service,
@@ -4033,7 +4076,6 @@ private:
     std::shared_ptr<Nx2NativeObjects> m_objects;
     Kernel::KEvent* m_event{};
     std::shared_ptr<Nx2VideoReadyState> m_ready = std::make_shared<Nx2VideoReadyState>();
-    std::shared_ptr<Core::Timing::EventType> m_ready_timer;
     u64 m_submitted{};
     u32 m_syncpoint{NoSyncpoint}; ///< Counts finished frames (allocated at the first register)
     u32 m_sync_base{};            ///< Its value before the first frame
@@ -4059,6 +4101,7 @@ private:
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them
     std::map<u32, Fence> m_release_fences;
+    std::map<u32, u64> m_held_pts; ///< pts of the frame each acquired image holds (movrel)
     std::deque<Output> m_outputs;      ///< Finished, for 213
     Output m_last_output{};
     bool m_stream_ended{};             ///< End-of-stream frame handed out, nothing submitted since
@@ -4204,7 +4247,7 @@ public:
             {311, &INx2GraphicsSystemSession::CreateNativeImage, "CreateFeatureImagePool311"},
             {312, &INx2GraphicsSystemSession::DestroyNativeImage, "DestroyFeatureImagePool312"},
             {321, &INx2GraphicsSystemSession::CreateNativeImage, "CreateFeatureImagePool321"},
-            {361, &INx2GraphicsSystemSession::GetCpuImageDescriptor, "GetFeatureCpuImageDescriptor361"},
+            {361, &INx2GraphicsSystemSession::GetViCpuImageDescriptor, "GetViCpuImageDescriptor"},
             {391, &INx2GraphicsSystemSession::CalculateChatImagePoolSize, "CalculateFeatureImagePoolSize391"},
             {401, &INx2GraphicsSystemSession::CheckPermission, "CheckPermission401"},
             {402, &INx2GraphicsSystemSession::CheckPermission, "CheckPermission402"},
@@ -4619,6 +4662,7 @@ private:
         std::scoped_lock lk{m_objects->mutex};
         auto& memory = m_objects->memories[id];
         memory.address = address;
+        memory.bound_size = size;
         memory.parent = parent;
         memory.parent_offset = parent_offset;
         if (memory.size == 0) {
@@ -4866,6 +4910,38 @@ private:
         LOG_INFO(Service, "nx2:gsv 911 decoder images {}..{} code={} {}x{} in memory {}", first,
                  first + count - 1, layout.code, layout.width, layout.height, w[19]);
         TipcReplyWords(ctx, {first});
+    }
+
+    // Unlike decoder handles (961), VI sends two words even when accessing slot zero.
+    void GetViCpuImageDescriptor(HLERequestContext& ctx) {
+        const auto* w = ctx.CommandBuffer();
+        const u32 pool = w[2];
+        const u32 index = w[3];
+        std::optional<Nx2CpuImageDescriptor> descriptor;
+        if (w[1] == 2) {
+            std::scoped_lock lk{m_objects->mutex};
+            const auto image = m_objects->images.find(pool);
+            if (image != m_objects->images.end() && !image->second.decoder) {
+                const auto memory = m_objects->memories.find(image->second.memory);
+                if (memory != m_objects->memories.end() && memory->second.address != 0) {
+                    const auto& backing = memory->second;
+                    descriptor = Nx2MakeViCpuImageDescriptor(
+                        image->second.preference, image->second.count, index,
+                        std::min(backing.size, backing.bound_size));
+                }
+            }
+        }
+        if (!descriptor) {
+            LOG_WARNING(Service, "nx2:gsv 361 unsupported VI image pool={} index={}", pool, index);
+            IPC::ResponseBuilder rb{ctx, 2};
+            rb.PushRaw<u32>(IPC::ResultNotSupported.raw);
+            return;
+        }
+        if (Nx2FirstVideoCommand("nx2:gsv", ctx.GetCommand())) {
+            LOG_INFO(Service, "nx2:gsv 361 pool={} index={} kind={} offset={:#x} size={:#x}",
+                     pool, index, (*descriptor)[0], (*descriptor)[2], (*descriptor)[3]);
+        }
+        TipcReplyWords(ctx, *descriptor);
     }
 
     // 961(u32 image id): result, the 128-byte nn::gsv::CpuUserImageDescriptor that

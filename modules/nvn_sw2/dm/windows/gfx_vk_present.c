@@ -1317,6 +1317,10 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
           w0 = g_ns_subwait; ys0 = g_ns_poolsync; n0 = g_nsubs; }
         pe = g_vkst.ns_exec; pd = g_vkst.ns_desc; pp = g_vkst.ns_pipe; ps = g_ns_submit; pb = g_ubd_bytes; pdr = g_vkst.draws; pg = g_gpu_ns; pkn = g_pkg_n; pkb = g_pkg_bytes; pkt = g_pkg_ns; psb = g_ns_set_build; psh = g_ns_set_hash; psn = g_ns_set_new; psm = g_set_memo;
     }
+#if defined(DM_NXN1X)
+    void vk_native_fg_present(VkImage image);
+    vk_native_fg_present(im && im->layout == VK_IMAGE_LAYOUT_GENERAL ? im->img : VK_NULL_HANDLE);
+#endif
     if (!im) { no_img++; return present_enqueue(NULL, NULL, n, period); }
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) { undrawn++; return present_enqueue(NULL, NULL, n, period); }   // never drawn into: nothing to show yet
     shown++; atomic_fetch_add(&g_fps_frames, 1);

@@ -58,6 +58,9 @@
 #if defined(_WIN32) && defined(ARCHITECTURE_arm64)
 #include "video_core/renderer_vulkan/nvn_dlss_nr.h"
 #include "video_core/renderer_vulkan/nvn_streamline.h"
+#include "common/dlss_fg_setting.h"
+#include <windows.h>
+extern "C" double nvn_fg_hold_fps();
 #endif
 #endif
 #if NXN1X_DIAGNOSTICS
@@ -493,6 +496,31 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
 #endif
     }
     auto output_layout = render_window.GetFramebufferLayout();
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    // Keep the original picture and letterbox at game resolution through DLSS-G.
+    // Use integer WSI stretch only when the complete picture already fits exactly.
+    if (!compact && Settings::CurrentProgramIsSwitch2() && swapchain.CanScalePresent() &&
+        framebuffers.size() == 1 && Settings::dlss_nr.GetValue() && nvn_fg_hold_fps() > 0) {
+        const auto& fb = framebuffers.front();
+        auto& rect = output_layout.screen;
+        const auto hwnd = static_cast<HWND>(render_window.GetWindowInfo().render_surface);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (fb.nvn_image && fb.nvn_ticket && !fb.nvn_scaled_2x &&
+            static_cast<unsigned>(fb.transform_flags) == 0 &&
+            (fb.crop_rect.IsEmpty() || (fb.crop_rect.left == 0 && fb.crop_rect.top == 0 &&
+             fb.crop_rect.right == int(fb.width) && fb.crop_rect.bottom == int(fb.height))) &&
+            fb.height >= Layout::ScreenDocked::Height && rect.GetWidth() == 2 * fb.width &&
+            rect.GetHeight() == 2 * fb.height &&
+            ((output_layout.width | output_layout.height | rect.left | rect.top) & 1) == 0 &&
+            hwnd && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &monitor) &&
+            output_layout.width == u32(monitor.rcMonitor.right - monitor.rcMonitor.left) &&
+            output_layout.height == u32(monitor.rcMonitor.bottom - monitor.rcMonitor.top)) {
+            output_layout.width /= 2;
+            output_layout.height /= 2;
+            rect = {rect.left / 2, rect.top / 2, rect.right / 2, rect.bottom / 2};
+        }
+    }
+#endif
     if (compact) {
         output_layout.width = NXN1X_GO_WIDTH;
         output_layout.height = NXN1X_GO_HEIGHT;
@@ -662,13 +690,16 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
         output_layout.screen.right <= frame->width && output_layout.screen.bottom <= frame->height &&
         !output_layout.screen.IsEmpty()) {
         const auto& fb = framebuffers.front();
+        // fgcrop (NPARK 12-07, Mario Kart World: a 3840x2160 image shown as its top-left 2560x1440): DLSS-G sees the composited screen
+        // rectangle, which is the crop scaled; a crop from the top-left corner is the whole picture the game shows (mkw-recomp vk_framegen.c
+        // takes the crop rectangle the same way)
         if (fb.nvn_image && static_cast<unsigned>(fb.transform_flags) == 0 &&
-            (fb.crop_rect.IsEmpty() || (fb.crop_rect.left == 0 && fb.crop_rect.top == 0 &&
-             fb.crop_rect.right == static_cast<int>(fb.width) && fb.crop_rect.bottom == static_cast<int>(fb.height))))
+            (fb.crop_rect.IsEmpty() || (fb.crop_rect.left == 0 && fb.crop_rect.top == 0)))
         {
             frame->nvn_fg_ticket = fb.nvn_ticket;
             const auto& rect = output_layout.screen;
             frame->nvn_fg_region = {rect.top, rect.left, rect.GetWidth(), rect.GetHeight()};
+            DrawHudless(frame, fb, output_layout);   // mkhl: the picture without the HUD, when the game module made one for this ticket
         } else if (fb.nvn_ticket && (fb.nvn_ticket % 120 == 1)) {
             LOG_INFO(Render_Vulkan, "DLSS-G geometry: transform={} crop=({},{})-({},{}) image={}x{}",
                      unsigned(fb.transform_flags), fb.crop_rect.left, fb.crop_rect.top,
@@ -680,10 +711,7 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
     scheduler.Flush(*frame->render_ready);
     if (compact) present_manager.DiscardRenderedFrame(frame);
     else present_manager.Present(frame, original_due_ns);
-    if (original_due_ns) scheduler.DispatchWork();
-#ifdef HAS_LSFG
     scheduler.DispatchWork();
-#endif
 
     gpu.RendererFrameEndNotify();
     rasterizer.TickFrame();
@@ -691,6 +719,103 @@ void RendererVulkan::CompositeImpl(std::span<const Tegra::FramebufferConfig> fra
 }
 
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+// mkhl (NPARK 12-07, Mario Kart World DLSS-G): the module re-records the game's last pass from the picture before the HUD; this composites
+// that picture exactly as the frame (same layout, filters and HDR route) so DLSS-G gets it in the frame's space as kBufferTypeHUDLessColor
+void RendererVulkan::DrawHudless(Frame* frame, const Tegra::FramebufferConfig& fb, const Layout::FramebufferLayout& layout) {
+    frame->hudless_image = frame->hudless_view = frame->hudless_sl_view = 0;
+    frame->hudless_format = frame->hudless_usage = frame->hudless_flags = 0;
+    NvnStreamline::HudlessImage src{};
+    if (!NvnStreamline::HudlessOf(fb.nvn_ticket, src) || !src.image) return;
+    const u32 scale = fb.nvn_scaled_2x ? 2 : 1;
+    if (src.width != fb.width * scale || src.height != fb.height * scale || frame->index >= hudless_frames.size()) {
+        static bool said;
+        if (!said) { said = true; LOG_WARNING(Render_Vulkan, "mkhl: picture without the HUD {}x{} does not match the window texture {}x{} (frame slot {}): not used", src.width, src.height, fb.width * scale, fb.height * scale, frame->index); }
+        return;
+    }
+    const VkImage image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(src.image));
+    VkImageView view = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(src.view));
+    if (!view) {
+        for (const auto& entry : hudless_views) {
+            if (entry.image == src.image && entry.format == src.format &&
+                entry.width == src.width && entry.height == src.height && entry.view) {
+                view = *entry.view;
+                break;
+            }
+        }
+    }
+    if (!view) {
+        auto slot = std::ranges::find_if(hudless_views, [](const auto& e) { return !e.view; });
+        if (slot == hudless_views.end()) {
+            scheduler.Finish();   // the module made more than 8 pictures (a resize): the old views may still be read
+            for (auto& e : hudless_views) { e = {}; }
+            slot = hudless_views.begin();
+        }
+        VkFormat view_format = static_cast<VkFormat>(src.format);
+        if (view_format == VK_FORMAT_R8G8B8A8_SRGB) view_format = VK_FORMAT_R8G8B8A8_UNORM;
+        else if (view_format == VK_FORMAT_B8G8R8A8_SRGB) view_format = VK_FORMAT_B8G8R8A8_UNORM;
+        else if (view_format == VK_FORMAT_A8B8G8R8_SRGB_PACK32) view_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        slot->image = src.image;
+        slot->format = src.format;
+        slot->width = src.width;
+        slot->height = src.height;
+        slot->view = device.GetLogical().CreateImageView({
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = view_format,
+            .components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        });
+        view = *slot->view;
+    }
+    // the module drew it as a color attachment in GENERAL; the composite samples it
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([image](vk::CommandBuffer cmdbuf) {
+        const VkImageMemoryBarrier barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, barrier);
+    });
+    if (!blit_hudless)
+        blit_hudless = std::make_unique<BlitScreen>(device_memory, device, memory_allocator, present_manager, scheduler, PresentFiltersForDisplay);
+    const FramebufferTextureInfo info{image, view, fb.width, fb.height, src.width, src.height};
+    // one picture slot per frame slot: a frame slot is reused only after its present, so DLSS-G has read it by then
+    Frame& hf = hudless_frames[frame->index];
+    hf.is_native_hdr_pq = frame->is_native_hdr_pq;
+    NvnDisplay::OverrideFrame(&info);
+    SCOPE_EXIT {
+        NvnDisplay::OverrideFrame(nullptr);
+    };
+    blit_hudless->DrawToFrame(device, rasterizer, &hf, std::span(&fb, 1), layout, swapchain.GetImageCount(),
+                              swapchain.GetImageViewFormat(), frame->override_format);
+    if (hf.width != frame->width || hf.height != frame->height || !hf.image) return;
+    const bool has_storage = static_cast<bool>(hf.storage_view);
+    const VkImageView sl_view = has_storage ? *hf.storage_view : *hf.image_view;
+    const VkFormat sl_format =
+        has_storage ? (hf.override_format ? hf.override_format : swapchain.GetImageFormat())
+                    : swapchain.GetImageViewFormat();
+    frame->hudless_image = reinterpret_cast<u64>(*hf.image);
+    frame->hudless_view = reinterpret_cast<u64>(*hf.image_view);
+    frame->hudless_sl_view = reinterpret_cast<u64>(sl_view);
+    frame->hudless_format = static_cast<u32>(sl_format);
+    frame->hudless_usage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        (has_storage ? static_cast<u32>(VK_IMAGE_USAGE_STORAGE_BIT) : 0U);
+    frame->hudless_flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+}
+
 extern "C" int dm_sdk_ounce(void);
 s64 RendererVulkan::PresentOpticalFrames(Frame* original, const Layout::FramebufferLayout& layout) {
     using Clock = std::chrono::steady_clock;
@@ -928,6 +1053,9 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
                                           VkDeviceSize buffer_size) {
     auto frame = [&]() {
         Frame f{};
+        f.width = layout.width;
+        f.height = layout.height;
+        f.override_format = format;
         f.image =
             CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format);
         f.image_view = CreateWrappedImageView(device, f.image, format);
@@ -936,7 +1064,7 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     }();
 
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
-    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format);
+    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format, format);
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
@@ -998,6 +1126,9 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
 void RendererVulkan::RenderAppletCaptureLayer(
     std::span<const Tegra::FramebufferConfig> framebuffers) {
     if (!applet_frame.image) {
+        applet_frame.width = CaptureImageSize.width;
+        applet_frame.height = CaptureImageSize.height;
+        applet_frame.override_format = CaptureFormat;
         applet_frame.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
         applet_frame.image_view = CreateWrappedImageView(device, applet_frame.image, CaptureFormat);
         applet_frame.framebuffer = blit_applet.CreateFramebuffer(device,
@@ -1006,7 +1137,7 @@ void RendererVulkan::RenderAppletCaptureLayer(
 
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, framebuffers, VideoCore::Capture::Layout, 1,
-                            CaptureFormat);
+                            CaptureFormat, CaptureFormat);
 }
 
 } // namespace Vulkan

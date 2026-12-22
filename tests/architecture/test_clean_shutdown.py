@@ -28,6 +28,286 @@ def parse_callback_names() -> list[str]:
 
 
 class CleanShutdownTests(unittest.TestCase):
+    @unittest.skipUnless(CLANGXX.is_file(), "ARM64 clang++ not installed")
+    def test_nvn_display_copy_submission_and_shutdown(self) -> None:
+        # Run the production handoff with a scheduler whose worker only submits
+        # when explicitly drained. This makes the shutdown race deterministic.
+        display = (REPO_ROOT / "source/src/video_core/renderer_vulkan/nvn_display.cpp").read_text(
+            encoding="utf-8"
+        )
+
+        def function(name: str) -> str:
+            start = display.index(f"void {name}(")
+            return display[start : display.index("\n}", start) + 2]
+
+        harness = r"""
+#include <cassert>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <latch>
+#include <mutex>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <vector>
+using u64 = uint64_t;
+namespace Tegra { struct FramebufferConfig { u64 nvn_image, nvn_ticket; }; }
+std::latch waiting{1}, complete{1}, released{2};
+namespace Core::NvnLayer {
+std::vector<u64> returned;
+void OutputDone(u64 ticket) {
+    returned.push_back(ticket);
+    if (ticket == 41 || ticket == 42) released.count_down();
+}
+}
+struct Release { u64 tick, ticket; };
+struct MasterSemaphore {
+    bool IsFree(u64) const { return complete.try_wait(); }
+    void Wait(u64 tick);
+};
+struct Scheduler {
+    u64 current = 1785, submitted = 1784;
+    MasterSemaphore semaphore;
+    MasterSemaphore& GetMasterSemaphore() { return semaphore; }
+    u64 CurrentTick() const { return current; }
+    u64 Flush() { return current++; }
+    void WaitWorker() { submitted = current - 1; }
+} scheduler;
+void MasterSemaphore::Wait(u64 tick) {
+    assert(tick < scheduler.CurrentTick());
+    waiting.count_down();
+    complete.wait();
+    assert(scheduler.submitted >= tick);
+}
+struct Device {
+    Device& GetLogical() { return *this; }
+    void WaitIdle() { assert(scheduler.submitted == 1785); }
+} device;
+struct {
+    Scheduler* scheduler = &::scheduler;
+    Device* device = &::device;
+    std::jthread thread;
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::vector<Release> copied_now;
+    std::deque<Release> releases;
+    u64 image = 1, view{}, active_image{}, active_view{}, active_width{}, active_height{};
+    u64 copied_ticket = 0, copies = 0;
+    u64 last_use_tick = 0;
+} g;
+#define LOG_INFO(...) ((void)0)
+""" + "\n".join(map(function, ("ReleaseLoop", "Finish", "Shutdown"))) + r"""
+int main(int, char** argv) {
+    using Core::NvnLayer::returned;
+    const std::string_view mode = argv[1];
+    const Tegra::FramebufferConfig frames[] = {{1, 41}, {2, 42}, {3, 43}, {0, 0}};
+    if (mode == "no-copy") {
+        Finish(frames); // No copy. The compositor need not submit anything.
+        assert(scheduler.current == 1785 && g.releases.empty());
+        assert((returned == std::vector<u64>{41, 42, 43}));
+        return 0;
+    }
+    if (mode == "split-no-present") {
+        // The source copies completed in the preceding submission. A hidden
+        // window still needs to submit the composite using the private copy.
+        g.copied_now = {{1784, 41}, {1784, 42}};
+        g.copied_ticket = 42;
+        g.last_use_tick = scheduler.CurrentTick();
+        Finish(frames);
+        assert(scheduler.current == 1786 && g.releases.size() == 2);
+        assert(g.releases.front().tick == 1784 && g.releases.back().tick == 1784);
+        assert((returned == std::vector<u64>{43}));
+        Shutdown();
+        assert((returned == std::vector<u64>{43, 41, 42}));
+        return 0;
+    }
+    // Both copies belong to one submission. A normal present already queued it.
+    g.copied_now = {{1785, 41}, {1785, 42}};
+    g.copied_ticket = 42;
+    if (mode == "present") scheduler.Flush();
+    Finish(frames);
+    assert(scheduler.current == 1786 && g.releases.size() == 2);
+    assert(g.releases.back().tick < scheduler.CurrentTick());
+    assert((returned == std::vector<u64>{43}));
+    if (mode == "wait-for-copy") {
+        g.thread = std::jthread(ReleaseLoop);
+        waiting.wait();
+        assert((returned == std::vector<u64>{43}));
+        scheduler.WaitWorker();
+        complete.count_down();
+        released.wait();
+    }
+    // In the other modes stop before either copy ticket has been consumed.
+    // GPU idle only covers submissions which have reached the driver.
+    Shutdown();
+    assert((returned == std::vector<u64>{43, 41, 42}));
+    assert(g.releases.empty() && g.copied_now.empty());
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "display.cpp"
+            exe = src.with_suffix(".exe")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([str(CLANGXX), "-std=c++20", "-static", str(src), "-o", str(exe)],
+                           check=True, timeout=60)
+            for mode in ("no-copy", "present", "no-present", "wait-for-copy", "split-no-present"):
+                with self.subTest(mode=mode):
+                    run = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(CLANGXX.is_file(), "ARM64 clang++ not installed")
+    def test_eventfd_poll_exits_on_socket_cancellation(self) -> None:
+        # Drive the real Poll loop. Inject a write or cancellation at the wait
+        # boundary so the test does not depend on timing or a live network.
+        bsd = (REPO_ROOT / "source/src/core/hle/service/sockets/bsd.cpp").read_text(
+            encoding="utf-8"
+        )
+        start = bsd.index("std::pair<s32, Errno> BSD::EventFdPoll(")
+        poll = bsd[start : bsd.index("\n}", start) + 2]
+        harness = r"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
+using u8 = uint8_t;
+using u64 = uint64_t;
+using s32 = int32_t;
+using s64 = int64_t;
+enum class Errno { SUCCESS };
+enum PollEvents { In = 1, RdNorm = 2, Out = 4, Nval = 8 };
+PollEvents& operator|=(PollEvents& a, int b) { return a = PollEvents(a | b); }
+bool True(int x) { return x != 0; }
+PollEvents Translate(PollEvents p) { return p; }
+struct PollFD { int fd; PollEvents events, revents; };
+namespace Network {
+bool cancelled = false;
+bool SocketOperationsCancelled() { return cancelled; }
+using ::PollEvents;
+struct PollFD { int* socket; PollEvents events, revents; };
+void Poll(std::vector<PollFD>&, int timeout) { assert(timeout == 0); }
+}
+struct EventFdState {
+    std::mutex m;
+    u64 counter{};
+    int waits{};
+    bool write{};
+    struct Wake {
+        EventFdState& event;
+        void wait_for(auto&, auto, auto) {
+            ++event.waits;
+            assert(event.waits == 1); // A cancelled poll must not sleep again.
+            if (event.write) ++event.counter;
+            else Network::cancelled = true;
+        }
+    } cv{*this};
+};
+struct FileDescriptor {
+    std::shared_ptr<EventFdState> event;
+    std::shared_ptr<int> socket;
+};
+struct BSD {
+    static constexpr int MAX_FD = 2;
+    std::shared_ptr<FileDescriptor> file_descriptors[MAX_FD];
+    std::pair<s32, Errno> EventFdPoll(std::vector<u8>&, std::vector<PollFD>&, s32);
+};
+#define LOG_INFO(...) ((void)0)
+""" + poll + r"""
+int main() {
+    BSD bsd;
+    auto ev = std::make_shared<EventFdState>();
+    bsd.file_descriptors[0] = std::make_shared<FileDescriptor>(ev, nullptr);
+    bsd.file_descriptors[1] = std::make_shared<FileDescriptor>(nullptr, std::make_shared<int>());
+    std::vector<PollFD> fds{{0, In, Out}};
+    auto check = [&](int timeout, int ready, int waits) {
+        ev->waits = 0;
+        std::vector<u8> out(fds.size() * sizeof(PollFD));
+        auto [n, err] = bsd.EventFdPoll(out, fds, timeout);
+        assert(err == Errno::SUCCESS && n == ready && ev->waits == waits);
+        assert(fds[0].revents == (ready ? In : 0));
+        assert(std::memcmp(out.data(), fds.data(), out.size()) == 0);
+    };
+    check(0, 0, 0);
+    check(-1, 0, 1); // Stop during an infinite eventfd-only poll.
+    check(-1, 0, 0); // New request after shutdown started.
+    fds.push_back({1, In, Out});
+    Network::cancelled = false;
+    check(-1, 0, 1); // Mixed socket and eventfd.
+    Network::cancelled = false;
+    ev->write = true;
+    check(-1, 1, 1); // A write still wakes a running session.
+    Network::cancelled = true;
+    check(-1, 1, 0); // Preserve readiness if a write raced cancellation.
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "eventfd.cpp"
+            exe = src.with_suffix(".exe")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([str(CLANGXX), "-std=c++20", "-static", str(src), "-o", str(exe)],
+                           check=True, timeout=60)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(CLANGXX.is_file(), "ARM64 clang++ not installed")
+    def test_idle_debug_output_worker_exits_with_process(self) -> None:
+        svc = (REPO_ROOT / "source/src/core/hle/kernel/svc/svc_debug_string.cpp").read_text(
+            encoding="utf-8"
+        )
+        start = svc.index("    static struct DebugFlusher")
+        worker = svc[start : svc.index("\n    {\n        std::lock_guard", start)]
+        # Observe the second wait under the real mutex. Once the test acquires
+        # that mutex the idle worker can only make progress if stop wakes it.
+        worker = worker.replace(
+            "flusher_data.msg_cv.wait(lock,",
+            "if (printed) idle.count_down();\n                flusher_data.msg_cv.wait(lock,",
+            1,
+        )
+        harness = r"""
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <latch>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <thread>
+std::latch idle{1};
+bool printed = false;
+#define R_SUCCEED_IF(...) ((void)0)
+#define LOG_INFO(category, format, msg) do { assert((msg) == "probe"); printed = true; } while (0)
+""" + svc[svc.index("constexpr auto MAX_MSG_TIME") : svc.index("Result OutputDebugString(")] + r"""
+int main() {
+""" + worker + r"""
+    {
+        std::lock_guard lock{flusher_data.msg_mutex};
+        flusher_data.msg_buffer = "probe\n";
+        flusher_data.last_msg_time = std::chrono::steady_clock::now();
+    }
+    flusher_data.msg_cv.notify_one();
+    idle.wait();
+    std::lock_guard lock{flusher_data.msg_mutex};
+    assert(printed && flusher_data.msg_buffer.empty());
+    // Returning invokes the real static flusher's jthread destructor.
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "debug_output.cpp"
+            exe = src.with_suffix(".exe")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([str(CLANGXX), "-std=c++20", "-static", str(src), "-o", str(exe)],
+                           check=True, timeout=60)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_nvn_output_shutdown_and_drain_wiring(self) -> None:
         output_cpp = (REPO_ROOT / "source" / "src" / "core" / "nvn" / "nvn_output.cpp").read_text(
             encoding="utf-8"

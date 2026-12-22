@@ -35,6 +35,10 @@ void Finish(std::span<const Tegra::FramebufferConfig> framebuffers);
 /// RendererVulkan's destructor, before the scheduler goes: stops the release thread and gives every present back.
 void Shutdown();
 
+/// mkhl (RendererVulkan::DrawHudless): while set on this thread, Frame returns this picture instead of the window texture's copy (nothing copied, no
+/// present given back): the picture without the HUD is composited by the same layer pass as the frame. nullptr: as before
+void OverrideFrame(const FramebufferTextureInfo* info);
+
 // opthold: counts the copy images made (one per output size or format change), so frame generation can restart after one
 u64 Generation();
 

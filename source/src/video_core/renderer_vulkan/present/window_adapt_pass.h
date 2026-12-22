@@ -7,6 +7,7 @@
 #pragma once
 
 #include <list>
+#include <memory>
 
 #include "common/math_util.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -39,6 +40,7 @@ public:
 
     VkDescriptorSetLayout GetDescriptorSetLayout();
     VkRenderPass GetRenderPass();
+    WindowAdaptPass& Linear(const Device& device, VkFormat format);
 
 private:
     void CreateDescriptorSetLayout(const Device& device);
@@ -56,6 +58,7 @@ private:
     vk::Pipeline opaque_pipeline;
     vk::Pipeline premultiplied_pipeline;
     vk::Pipeline coverage_pipeline;
+    std::unique_ptr<WindowAdaptPass> linear;
 };
 
 } // namespace Vulkan

@@ -45,6 +45,42 @@ endif()
 
 add_test(NAME tests COMMAND tests)
 
+# The Ampere frontend's tests on their own, with the GPU execution harness (video_core/ampere_exec.*):
+# built and run without the rest of the suite.
+add_executable(ampere_tests
+    common/bit_field.cpp      # holds the allocator's implementation for every test target
+    common/undefined_fix.cpp  # frontend symbols the libraries refer to
+    video_core/ampere_cfg.cpp
+    video_core/ampere_decode.cpp
+    video_core/ampere_direct_product.cpp
+    video_core/ampere_dual.cpp
+    video_core/ampere_emit.cpp
+    video_core/ampere_emit_sequences.cpp
+    video_core/ampere_exec.cpp
+    video_core/ampere_flow.cpp
+    video_core/ampere_graphics.cpp
+    video_core/ampere_i2f.cpp
+    video_core/ampere_lowering.cpp
+    video_core/ampere_program.cpp
+    video_core/ampere_returns.cpp
+    video_core/ampere_semantics.cpp
+    video_core/maxwell_baseline.cpp
+)
+target_link_libraries(ampere_tests PRIVATE common core input_common video_core)
+target_link_libraries(ampere_tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+if (WIN32)
+    # common/display_hdr.cpp calls DXGI, which the common target does not name; the product gets it through its frontend
+    target_link_libraries(ampere_tests PRIVATE dxgi)
+endif()
+if (NOT MSVC)
+    target_compile_options(ampere_tests PRIVATE
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-conversion>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-variable>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
+endif()
+add_test(NAME ampere_tests COMMAND ampere_tests)
+
 if(WIN32)
     # A status-only ABI fake validates the real boot snapshot without loading the
     # product host or touching the network/profile. Never place it in product bin.

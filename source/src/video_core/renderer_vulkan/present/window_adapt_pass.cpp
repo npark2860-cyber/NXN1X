@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/present/present_push_constants.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/present/window_adapt_pass.h"
+#include "video_core/renderer_vulkan/present/filters.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -30,6 +31,15 @@ WindowAdaptPass::WindowAdaptPass(const Device& device, VkFormat frame_format, vk
 }
 
 WindowAdaptPass::~WindowAdaptPass() = default;
+
+WindowAdaptPass& WindowAdaptPass::Linear(const Device& device, VkFormat format) {
+    // Same render pass format and descriptor layout. Keep both pipelines alive so
+    // crossing between reconstructed frames and menus does not force a device idle.
+    if (!linear) {
+        linear = MakeBilinear(device, format);
+    }
+    return *linear;
+}
 
 void WindowAdaptPass::Draw(const Device& device, RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
                            std::list<Layer>& layers,

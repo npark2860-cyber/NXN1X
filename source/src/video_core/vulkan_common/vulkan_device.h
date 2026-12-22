@@ -1046,6 +1046,10 @@ FN_MAX_LIMIT_LIST
     }
 
     /// Returns the extensions the logical device was created with.
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    bool SupportsHalfScalePresent(VkSurfaceKHR surface, VkPresentModeKHR mode, VkExtent2D full) const;
+#endif
+
     const std::set<std::string, std::less<>>& GetLoadedExtensions() const {
         return loaded_extensions;
     }

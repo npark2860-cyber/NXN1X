@@ -22,14 +22,17 @@ void ConditionalBarrierPass(IR::Program& program);
 void ConstantPropagationPass(Environment& env, IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);
 void GeometryCompactionPass(IR::Program& program, const HostTranslateInfo& host_info);
-void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
-                                     const HostTranslateInfo& host_info);
+void ResolveMemoryAndTextures(Environment& env, IR::Program& program,
+                              const HostTranslateInfo& host_info);
 /// How many storage buffers a program may bind: MAX_SSBOS, or fewer if the device's per-stage or
 /// descriptor set limit is lower
 size_t StorageBufferLimit(const HostTranslateInfo& host_info);
 /// NVN2 raw global memory: shaders translated so far with the memory pool table descriptor; no_binding (optional) those with no free binding for it
 u64 Nvn2GmemMapShaders(u64* no_binding);
 void IdentityRemovalPass(IR::Program& program);
+/// Float additions and products rounding toward zero, minus or plus infinity, computed exactly in
+/// double precision: SPIR-V rounds to nearest. Needs host float64.
+void LowerDirectedRounding(IR::Program& program);
 void LowerFp64ToFp32(IR::Program& program);
 void LowerFp16ToFp32(IR::Program& program);
 void LowerInt64ToInt32(IR::Program& program);

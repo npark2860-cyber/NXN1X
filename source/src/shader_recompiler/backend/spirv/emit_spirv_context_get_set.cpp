@@ -278,6 +278,14 @@ Id EmitGetCbufS16(EmitContext& ctx, const IR::Value& binding, const IR::Value& o
 }
 
 Id EmitGetCbufU32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+    // NVN2 mesh driver constants start the group dimensions at c[0][0x8e0].
+    // The indirect draw and the shader must see the same GPU-written values.
+    if (Sirit::ValidId(ctx.nvn_mesh_draw_args) && binding.IsImmediate() && binding.U32() == 0 &&
+        offset.IsImmediate() && offset.U32() >= 0x8e0 && offset.U32() < 0x8ec) {
+        const Id ptr = ctx.OpAccessChain(ctx.storage_types.U32.element, ctx.nvn_mesh_draw_args,
+                                         ctx.u32_zero_value, ctx.Const((offset.U32() - 0x8e0) / 4));
+        return ctx.OpLoad(ctx.U32[1], ptr);
+    }
     if (ctx.profile.support_descriptor_aliasing) {
         return GetCbufU32(ctx, binding, offset);
     } else {
@@ -823,16 +831,35 @@ Id EmitRenderArea(EmitContext& ctx) {
     }
 }
 
+static std::pair<Id, Id> LocalWrittenBit(EmitContext& ctx, Id offset) {
+    const Id u32_type{ctx.U32[1]};
+    const Id index{ctx.OpShiftRightLogical(u32_type, offset, ctx.Const(5U))};
+    const Id bit{ctx.OpBitwiseAnd(u32_type, offset, ctx.Const(31U))};
+    return {ctx.OpAccessChain(ctx.private_u32, ctx.local_written, index),
+            ctx.OpShiftLeftLogical(u32_type, ctx.Const(1U), bit)};
+}
+
 Id EmitLoadLocal(EmitContext& ctx, Id word_offset) {
     const Id pointer{
         ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
-    return ctx.OpLoad(ctx.U32[1], pointer);
+    const Id data{ctx.OpLoad(ctx.U32[1], pointer)};
+    if (!Sirit::ValidId(ctx.local_written)) {
+        return data;
+    }
+    const auto [mask, bit] = LocalWrittenBit(ctx, word_offset);
+    const Id written{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], mask), bit)};
+    const Id valid{ctx.OpINotEqual(ctx.U1, written, ctx.Const(0U))};
+    return ctx.OpSelect(ctx.U32[1], valid, data, ctx.Const(0U));
 }
 
 void EmitWriteLocal(EmitContext& ctx, Id word_offset, Id value) {
     const Id pointer{
         ctx.OpAccessChain(ctx.private_u32, ctx.local_memory, word_offset, ctx.Const(0U))};
     ctx.OpStore(pointer, value);
+    if (Sirit::ValidId(ctx.local_written)) {
+        const auto [mask, bit] = LocalWrittenBit(ctx, word_offset);
+        ctx.OpStore(mask, ctx.OpBitwiseOr(ctx.U32[1], ctx.OpLoad(ctx.U32[1], mask), bit));
+    }
 }
 
 } // namespace Shader::Backend::SPIRV

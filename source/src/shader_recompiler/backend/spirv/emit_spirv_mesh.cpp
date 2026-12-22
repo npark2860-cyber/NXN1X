@@ -270,6 +270,21 @@ void MeshEpilogue(EmitContext& ctx) {
                     }
                 }
             }
+            if (Sirit::ValidId(ctx.clip_distances)) {
+                u32 mask{};
+                for (const u32 line : mesh.vertex_lines) {
+                    const u32 index{line - static_cast<u32>(IR::Attribute::ClipDistance0)};
+                    if (index < 8) {
+                        mask |= 1U << index;
+                    }
+                }
+                for (u32 i = 0; (mask >> i) != 0; ++i) {
+                    if (!(mask & (1U << i))) {
+                        ctx.OpStore(ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, vertex,
+                                                       ctx.Const(i)), ctx.f32_zero_value);
+                    }
+                }
+            }
             CopyLines(ctx, vertex, 0, vertex_lines, ctx.mesh_vertex_targets);
             if (convert_depth) {
                 ConvertDepth(ctx, vertex);
@@ -310,7 +325,15 @@ void MeshEpilogue(EmitContext& ctx) {
 }
 } // Anonymous namespace
 
-Id EmitIsbeRead(EmitContext& ctx, Id address) {
+Id EmitIsbeRead(EmitContext& ctx, IR::Inst* inst, Id address) {
+    if (inst->Flags<u32>() != 0) {
+        const Id index{ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.Const(2U))};
+        if (ctx.stage == Stage::Task) {
+            return ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, index));
+        }
+        return ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                 Clamped(ctx, index, ctx.mesh_attribute_words)));
+    }
     const Id workgroup{
         ctx.OpCompositeExtract(ctx.U32[1], EmitWorkgroupId(ctx), 0U)};
     if (ctx.stage == Stage::Task) {
@@ -345,11 +368,24 @@ void EmitIsbeWriteMapU8(EmitContext& ctx, Id address, Id value) {
 }
 
 void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value) {
-    // The primitive count: the map is written from its end, so its first word is at byte 3.
-    if (ctx.stage != Stage::Mesh || !address.IsImmediate() || address.U32() != 3) {
-        throw NotImplementedException("32-bit stage buffer map write");
+    if (ctx.stage != Stage::Mesh) {
+        throw NotImplementedException("Stage buffer map write outside mesh programs");
     }
-    ctx.OpStore(ctx.mesh_primitive_count, value);
+    // A word is addressed by its last byte. The first word holds the count, the
+    // following words hold four indices each, most significant byte first.
+    if (address.IsImmediate() && address.U32() == 3) {
+        ctx.OpStore(ctx.mesh_primitive_count, value);
+        return;
+    }
+    const Id last{Clamped(ctx, ctx.Def(address), ctx.mesh_map_bytes)};
+    for (u32 i = 1; i < 4; ++i) {
+        const Id byte{ctx.OpISub(ctx.U32[1], last, ctx.Const(i))};
+        const Id shifted{ctx.OpShiftRightLogical(ctx.U32[1], value, ctx.Const(i * 8))};
+        EmitIsbeWriteMapU8(ctx, byte, shifted);
+    }
+    const Id low{ctx.OpBitwiseAnd(ctx.U32[1], value, ctx.Const(0xffU))};
+    const Id count{ctx.OpIEqual(ctx.U1, last, ctx.Const(3U))};
+    ctx.OpStore(SharedWord(ctx, ctx.mesh_map, last), ctx.OpSelect(ctx.U32[1], count, value, low));
 }
 
 void EmitMeshPrologue(EmitContext& ctx) {
@@ -367,8 +403,8 @@ void EmitMeshPrologue(EmitContext& ctx) {
     } else if (ctx.stage != Stage::Mesh) {
         return;
     } else {
-        // Every invocation stores the zero.
-        ctx.OpStore(ctx.mesh_primitive_count, ctx.u32_zero_value);
+        // Keep the count at the end of word zero, including for register-based writes.
+        ctx.mesh_primitive_count = SharedWord(ctx, ctx.mesh_map, ctx.Const(3U));
         // Workgroup memory starts undefined and keeps what the previous workgroup wrote; zero
         // the map and attribute regions before Barrier so unwritten indices/attributes are clean.
         const Id invocation{LocalInvocation(ctx)};

@@ -15,6 +15,9 @@
 #include <vector>
 #include <functional>
 #include "common/logging.h"
+#if defined(NXN1X_NVN_HOST)
+#include "video_core/renderer_vulkan/nx2_vk_bypass.h"
+#endif
 #include "common/settings.h"
 #include "video_core/nx2.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -285,6 +288,9 @@ extern "C" void vk_crumbs_report(void);
     LOG_CRITICAL(Render_Vulkan, "MasterSemaphore::{}: the timeline returned Vulkan error {} ({}) waiting for tick {}; {}", where, static_cast<int>(r), e.what(), tick, fault);
     std::snprintf(dm_fatal_msg, sizeof dm_fatal_msg, "MasterSemaphore::%s: Vulkan error %d waiting for tick %llu; %s", where, static_cast<int>(r), static_cast<unsigned long long>(tick), fault.c_str());
     vk_crumbs_report();
+#if defined(NXN1X_NVN_HOST)
+    Vulkan::Nx2VkBypass::ReportDeviceLost();   // the Switch 2 Vulkan bypass's checkpoints, layout and memory records (diagnostics build)
+#endif
     throw e;
 }
 

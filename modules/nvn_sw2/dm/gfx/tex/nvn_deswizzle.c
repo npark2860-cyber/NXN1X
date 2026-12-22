@@ -63,7 +63,27 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
-        for (uint32_t y = 0; y < rows; y++) {
+        // A native GOB stores four consecutive 16-byte row fragments together.
+        // Consume each cache line once before advancing to the next block column.
+        uint32_t y = 0;
+        if (to_linear && nvn_gob_switch2 && !(row_bytes & 63)) {
+            for (; rows - y >= 4; y += 4) {
+                const uint64_t yb = zb + (uint64_t)(y >> (3 + th)) * gobs_x * block
+                                  + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + koy2[y & 7];
+                uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
+                for (uint32_t j = 0; j < row_bytes / 64; ++j) {
+                    const uint8_t *s = bl + yb + j * block;
+                    for (unsigned r = 0; r < 4; ++r) {
+                        uint8_t *out = row + r * pitch + j * 64;
+                        memcpy(out,      s + r * 16,       16);
+                        memcpy(out + 16, s + r * 16 + 64,  16);
+                        memcpy(out + 32, s + r * 16 + 256, 16);
+                        memcpy(out + 48, s + r * 16 + 320, 16);
+                    }
+                }
+            }
+        }
+        for (; y < rows; y++) {
             uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + koy[y & 7];
             uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
             uint64_t yb = zb + p;   // the row's segments: block column (j >> 2) at yb + j>>2 times block + kox[j & 3]

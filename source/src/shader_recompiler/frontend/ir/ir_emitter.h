@@ -365,6 +365,8 @@ public:
                                         const Value& value, bool is_signed, TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicSMax(const Value& handle, const Value& coords,
                                         const Value& value, TextureInstInfo info);
+    void BoundImageReduceUMax64(const U32& handle, const Value& coords, const U64& value,
+                                TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicUMax(const Value& handle, const Value& coords,
                                         const Value& value, TextureInstInfo info);
     [[nodiscard]] Value ImageAtomicIMax(const Value& handle, const Value& coords,

@@ -1,4 +1,15 @@
-#include "gfx_vk_fg_math.h"
+#include "gfx_vk_fg_native.h"
+
+typedef struct {
+    uint64_t frame, net, depth, motion;
+    unsigned w, h, found, draws, conflict;
+    fg_native_pair pair;
+    fg_native_history history;
+    fg_native_camera scene;
+    unsigned translated, attempts;
+    fg_native_camera packed[8];
+    unsigned packed_count, overflow;
+} fg_native_inputs;
 
 // All discovery state belongs to the serial NVN replay stream. One outstanding
 // readback of 16 depth/motion texels; never wait for it on the rendering thread.
@@ -15,11 +26,159 @@ static struct {
     uint64_t fence;
     fg_matrix sampled_transform, sampled_projection;
     VkFormat depth_format;
+    fg_native_inputs native;
 } fg_auto;
 
 static struct {
     unsigned draws, depth_draws, buffers, cameras, motion_passes, usable_pairs, tags, samples, useful;
 } fg_counts;
+
+// One previous native request predicts which attachments to inspect. Require
+// the current request to name the very same textures before consuming a pair.
+// Serial replay only. Reset with fg_auto on drain.
+// Explicit target/format fields are common even for a full-image RT.
+// Check the resolved resource and subresource, not the presence of a view.
+static int fg_native_attachment(unsigned slot, const view_t *v) {
+    const vkimg_t *im = P_att[slot].im;
+    return im && im->vtype == VK_IMAGE_VIEW_TYPE_2D && im->samples == 1 &&
+           im->levels == 1 && im->layers == 1 && P_att[slot].fmt == im->fmt &&
+           (!v || ((!v->set_levels || !v->base_level) && (!v->set_layers || !v->min_layer) &&
+                   !v->set_swizzle && !v->set_dsmode));
+}
+
+static void fg_native_draw(void) {
+    fg_native_inputs *n = &fg_auto.native;
+    if (!n->net || n->frame + 1 != g_tex_frame || !S.sh[0] ||
+        !S.rt_has_dep || S.rt_dep.serial != n->depth || !P_da.imageView ||
+        !S.ds.dt || P_ri.layerCount != 1 ||
+        !fg_native_attachment(8, S.rt_has_dview ? &S.rt_dview : NULL)) return;
+    // Some renderers reconstruct velocity later, outside the depth pass.
+    // Match that pass to the current SR request at replay, including jitter.
+    const int scene = !n->translated && n->attempts < 8 && nvn_fg_collecting();
+    int paired = 0;
+    if (n->draws < 4 && !n->conflict && S.pass_w == n->w && S.pass_h == n->h) {
+        for (int slot = 0; slot < S.ncol; ++slot) {
+            if (S.rt_has_col[slot] && S.rt_col[slot].serial == n->motion && P_ca[slot].imageView &&
+                fg_native_attachment(slot, S.rt_has_cview[slot] ? &S.rt_cview[slot] : NULL)) {
+                paired = 1;
+                ++n->draws;
+                break;
+            }
+        }
+    }
+    if (!paired && !scene) return;
+    if (scene) ++n->attempts;
+    extern int vk_gpu_pending(uint64_t, uint64_t);
+    for (unsigned bank = 0; bank < 16; ++bank) {
+        const p_bind_buf *u = &S.ubo[0][bank];
+        unsigned bytes = u->size < 4096 ? (unsigned)u->size : 4096;
+        if (!u->addr || bytes < 128 || u->addr > UINT64_MAX - bytes || !vk_pool_of(u->addr, bytes) ||
+            vk_gpu_pending(u->addr, bytes)) continue;
+        float data[1024];
+        ubo_read_bound(0, (int)bank, 0, bytes, (uint8_t *)data);
+        if (scene && !n->translated && fg_native_translated(data, bytes/4, &n->scene)) {
+            n->translated = 1;
+            if (!paired) return;
+        }
+        if (!paired) continue;
+        fg_native_pair pair;
+        if (!fg_native_find(data, bytes/4, S.pass_w, S.pass_h, &pair)) continue;
+        if (n->found &&
+            (fabsf(n->pair.c[0].shift[0]-pair.c[0].shift[0]) > 4*FLT_EPSILON*n->w ||
+             fabsf(n->pair.c[0].shift[1]-pair.c[0].shift[1]) > 4*FLT_EPSILON*n->h ||
+             !fg_native_same(&n->pair.c[0], &pair.c[0]) ||
+             !fg_native_same(&n->pair.c[1], &pair.c[1]))) {
+            n->conflict = 1;
+            return;
+        }
+        n->pair = pair;
+        n->found = 1;
+        return;
+    }
+}
+
+// A compute pass may carry the full camera even when velocity is generated
+// separately. Only accept a unique match for the current SR sample at replay.
+static void fg_native_compute(void) {
+    fg_native_inputs *n = &fg_auto.native;
+    if (!n->net || n->frame + 1 != g_tex_frame || !S.sh[5] || n->overflow ||
+        !nvn_fg_collecting()) return;
+    extern int vk_gpu_pending(uint64_t, uint64_t);
+    for (unsigned bank = 0; bank < 16; ++bank) {
+        const p_bind_buf *u = &S.ubo[5][bank];
+        float block[96];
+        if (!u->addr || u->size < sizeof block || u->addr > UINT64_MAX - sizeof block ||
+            !vk_pool_of(u->addr, sizeof block) || vk_gpu_pending(u->addr, sizeof block)) continue;
+        ubo_read_bound(5, (int)bank, 0, sizeof block, (uint8_t *)block);
+        fg_native_camera c;
+        if (!fg_native_packed(block, 96, n->w, n->h, &c)) continue;
+        unsigned i = 0;
+        while (i < n->packed_count && memcmp(&c, &n->packed[i], sizeof c)) ++i;
+        if (i != n->packed_count) continue;
+        if (i == sizeof n->packed/sizeof n->packed[0]) {
+            n->overflow = 1;
+            return;
+        }
+        n->packed[n->packed_count++] = c;
+    }
+}
+
+static int fg_native_replay(p_dlss *p, fg_native_camera *camera) {
+    fg_native_inputs *n = &fg_auto.native;
+    const tex_t *depth = p->tex[DLSS_DEPTH], *motion = p->tex[DLSS_MOTION];
+    const int valid = p->net && depth && motion && depth->serial && motion->serial && p->iw > 0 && p->ih > 0 &&
+        (p->view_info & ~0x3fu) == DLSS_VIEW_INFO &&
+        !(p->view_info & ((1u << DLSS_DEPTH) | (1u << DLSS_MOTION))) &&
+        !p->base[DLSS_DEPTH][0] && !p->base[DLSS_DEPTH][1] &&
+        !p->base[DLSS_MOTION][0] && !p->base[DLSS_MOTION][1];
+    int ready = 0;
+    const int current = valid && !p->reset && n->net == p->net && n->frame + 1 == g_tex_frame &&
+        n->depth == depth->serial && n->motion == motion->serial &&
+        !(fg_auto.camera && fg_auto.frame == g_tex_frame + 1);
+    if (current && n->w == (unsigned)p->iw && n->h == (unsigned)p->ih && n->found && !n->conflict) {
+        ready = fg_native_resolve(&n->history, &n->pair,
+                                  p->iw, p->ih, p->jitter, camera);
+    } else {
+        n->history.count = 0;
+    }
+    if (!ready && current && n->translated &&
+        fabsf(n->scene.projection.v[5]/n->scene.projection.v[0] - (float)p->iw/p->ih) < .02f &&
+        fg_close(n->scene.shift[0]*p->iw*.5f, p->jitter[0]) &&
+        fg_close(-n->scene.shift[1]*p->ih*.5f, p->jitter[1])) {
+        *camera = n->scene;
+        nvn_fg_keep_history_on_resize();
+        ready = 1;
+    }
+    if (!ready && current && !n->overflow && !n->conflict &&
+        n->w == (unsigned)p->iw && n->h == (unsigned)p->ih) {
+        const fg_native_camera *match = NULL;
+        for (unsigned i = 0; i < n->packed_count; ++i) {
+            const fg_native_camera *c = &n->packed[i];
+            if (!fg_close(c->shift[0]*p->iw*.5f, p->jitter[0]) ||
+                !fg_close(-c->shift[1]*p->ih*.5f, p->jitter[1])) continue;
+            if (match && !fg_native_same(match, c)) {
+                match = NULL;
+                break;
+            }
+            match = c;
+        }
+        if (match) {
+            *camera = *match;
+            ready = 1;
+        }
+    }
+    n->packed_count = n->overflow = 0;
+    n->translated = n->attempts = 0;
+    n->net = valid ? p->net : 0;
+    n->depth = valid ? depth->serial : 0;
+    n->motion = valid ? motion->serial : 0;
+    n->w = valid ? (unsigned)p->iw : 0;
+    n->h = valid ? (unsigned)p->ih : 0;
+    n->frame = g_tex_frame;
+    n->found = n->draws = n->conflict = 0;
+    return ready;
+}
+
 static void fg_auto_draw(void) {
     ++fg_counts.draws;
     if (!S.sh[0] || !P_da.imageView || !S.ds.dt || S.pass_w < 320 || S.pass_w <= S.pass_h || !S.ncol)
@@ -85,6 +244,8 @@ static void fg_auto_draw(void) {
         const float aspect = fabsf(p.v[5] / p.v[0]);
         if (fabsf(aspect - (float)S.pass_w / S.pass_h) > .08f * aspect)
             continue;
+        // A relative view with infinite far plane cannot supply world motion.
+        if (!p.v[10] && fg_auto.native.translated && fg_auto.native.frame + 1 == g_tex_frame) continue;
         if (!P_att[8].im)
             return;
         fg_matrix world = fg_inverse_rigid(view);

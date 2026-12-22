@@ -26,6 +26,7 @@ struct Program {
     u32 local_memory_size{};
     u32 shared_memory_size{};
     bool is_geometry_passthrough{};
+    bool has_mapped_compute_range{};
     MeshInfo mesh{};
 };
 

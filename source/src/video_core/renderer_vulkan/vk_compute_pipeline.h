@@ -10,7 +10,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <vector>
+
+#include "video_core/nvn/nvn_storage_signature.h"
 
 #include "common/common_types.h"
 #include "common/thread_worker.h"
@@ -132,6 +136,12 @@ private:
     std::atomic_bool build_claimed{false};   // buildnow: whoever sets it runs build_body (the worker or the replay)
     std::function<void()> build_body;
     std::chrono::steady_clock::time_point queued_at{};
+
+    // Only the head owns alternatives. Keep published pipelines alive for
+    // descriptor bindings and command buffers already using their handles.
+    friend class PipelineCache;
+    VideoCommon::Nvn::StorageSignature nvn2_storage;
+    std::vector<std::unique_ptr<ComputePipeline>> nvn2_variants;
 };
 
 } // namespace Vulkan

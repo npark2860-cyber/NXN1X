@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_condition_variable.h"
@@ -157,6 +158,24 @@ Result KConditionVariable::SignalToAddress(KernelCore& kernel, KProcessAddress a
 Result KConditionVariable::WaitForAddress(KernelCore& kernel, Handle handle, KProcessAddress addr, u32 value) {
     KThread* cur_thread = GetCurrentThreadPointer(kernel);
     ThreadQueueImplForKConditionVariableWaitForAddress wait_queue(kernel);
+#if defined(HAS_NCE)
+    // A thread immediately rejoining a contended mutex can put every short critical
+    // section through a full sleep / wake cycle. Allow two typical handoffs (~4 us
+    // each on N1X) before queueing again. The locked check below remains authoritative.
+    if (cur_thread->GetAddressKey() == addr && !cur_thread->GetIsKernelAddressKey() &&
+        cur_thread->GetAddressKeyValue() == value && kernel.IsMulticore() &&
+        cur_thread->GetOwnerProcess() && cur_thread->GetOwnerProcess()->IsSwitch2()) {
+        auto& memory = GetCurrentMemory(kernel);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds{8};
+        u32 observed{};
+        while (memory.Read32Acquire(GetInteger(addr), observed) &&
+               observed == (handle | Svc::HandleWaitMask)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+        }
+    }
+#endif
 
     // Wait for the address.
     KThread* owner_thread{};

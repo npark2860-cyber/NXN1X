@@ -199,7 +199,7 @@ private:
     /// Intrusively store the value of a register in the block.
     std::array<Value, NUM_REGS> ssa_reg_values;
     /// Intrusively store the value of a predicate in the block.
-    std::array<Value, NUM_USER_PREDS> ssa_pred_values;
+    std::array<Value, NUM_SSA_PREDS> ssa_pred_values;
     /// Intrusively store the value of the other fixed-count SSA variables in the block.
     std::array<Value, static_cast<size_t>(SsaVariable::IndirectBranch) + 1> ssa_values;
     /// Intrusively store if the block is sealed in the SSA pass.

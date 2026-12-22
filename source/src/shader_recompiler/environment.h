@@ -6,11 +6,13 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <utility>
 #include <vector>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
+#include "shader_recompiler/frontend/ampere/instruction.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/shader_info.h"
 #include "shader_recompiler/stage.h"
@@ -72,6 +74,10 @@ struct ConstBufferAddr {
 
 class Environment {
 public:
+    // NVN2 buffer specializations. Low keys index texture handle programs.
+    // High keys identify raw uint storage ranges by their byte offset in c0.
+    static constexpr u32 NvnC0RangeTag = 1U << 31;
+    ::Common::unordered_map<u32, TexelScalar> nvn2_buffer_fetches;
     virtual ~Environment() = default;
 
     [[nodiscard]] virtual u64 ReadInstruction(u32 address) = 0;
@@ -124,6 +130,15 @@ public:
     [[nodiscard]] virtual bool HasHLEMacroState() const = 0;
 
     [[nodiscard]] virtual bool HasNativeInstructions() const { return false; }
+
+    /// A Switch 2 native program the direct frontend translates from its own instructions, not
+    /// lowered to Maxwell ones. IsNativeProgram and HasNativeInstructions hold for it too.
+    [[nodiscard]] virtual bool IsDirectNativeProgram() const { return false; }
+
+    /// The instructions of a program the direct frontend translates; empty for any other.
+    [[nodiscard]] virtual std::span<const Ampere::Instruction> NativeInstructions() const {
+        return {};
+    }
 
     /// NVN2 compute c0 storage buffer table offset and slot count (Maxwell default: 0x310, 16).
     [[nodiscard]] virtual u32 NvnComputeStorageBufferBase() const { return 0x310u; }

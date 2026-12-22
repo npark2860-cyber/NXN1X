@@ -39,6 +39,7 @@ EXPORTS
     nvnh_present_done
     nvnh_replay_thread_hook DATA
     nvnh_res_info
+    nvnh_native_fg_x2
     nvnh_set_core_state
     nvnh_set_defer_call
     nvnh_set_defer_pending

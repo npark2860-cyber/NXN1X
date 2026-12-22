@@ -21,6 +21,7 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -548,10 +549,17 @@ void NoteThreadTime(u64 tid, s32 prio, s32 core, s64 ticks, bool idle) {
 }
 
 void StartWatchdog(Core::System& system) {
-    if (g_started.exchange(true)) {
+    if (g_started.load(std::memory_order_relaxed)) {
         return;
     }
-    { std::scoped_lock lk{g_stop_mu}; g_stop = false; }
+    // Guest calls can still arrive between StopWatchdog and SuspendEmulation.
+    // Serialize registration with the stop snapshot so no thread escapes the join.
+    std::scoped_lock lk{g_stop_mu};
+    if (g_started.load(std::memory_order_relaxed) || system.IsShuttingDown()) {
+        return;
+    }
+    g_started.store(true);
+    g_stop = false;
 #if defined(NXN1X_NVN_HOST)
     if (ThreadCpuOn()) {   // cpudiag: log only, off unless set
         g_tc_system.store(&system, std::memory_order_release);
@@ -561,20 +569,24 @@ void StartWatchdog(Core::System& system) {
 #endif
     if (const char* e = std::getenv("NXN1X_HWA_POOLDIAG"); e != nullptr && e[0] == '1') {   // pooldiag: log only, off unless set
         LOG_INFO(Core, "pooldiag: on (NXN1X_HWA_POOLDIAG=1): Hyrule Warriors slot-48 pool sampling");
-        std::scoped_lock lk{g_stop_mu}; g_threads.emplace_back(PoolDiag, &system);
+        g_threads.emplace_back(PoolDiag, &system);
     }
     if (const char* e = std::getenv("NXN1X_SV1"); e != nullptr && e[0] == '0') {
         LOG_INFO(Core, "sv1: off (NXN1X_SV1=0)");
         return;
     }
     LOG_INFO(Core, "sv1: watchdog on: guest threads are dumped after 8 s without a present (at most 3 dumps, 10 s apart; NXN1X_SV1=0 off)");
-    { std::scoped_lock lk{g_stop_mu}; g_threads.emplace_back(Watch, &system); }
+    g_threads.emplace_back(Watch, &system);
 }
 
 void StopWatchdog() {
     std::vector<std::thread> threads;
-    g_tc_system.store(nullptr, std::memory_order_release);   // cpudiag: the line prints "-" from here on
-    { std::scoped_lock lk{g_stop_mu}; g_stop = true; threads.swap(g_threads); }
+    {
+        std::scoped_lock lk{g_stop_mu};
+        g_tc_system.store(nullptr, std::memory_order_release);
+        g_stop = true;
+        threads.swap(g_threads);
+    }
     g_stop_cv.notify_all();
     for (auto& t : threads) if (t.joinable()) t.join();
     g_started.store(false);
@@ -582,8 +594,16 @@ void StopWatchdog() {
 
 // sv1 code: 32 instruction words from addr - 0x60, four to a line
 static void DumpCode(Core::Memory::Memory& memory, const char* what, u64 addr) {
-    const u64 from = (addr & ~u64{3}) - 0x60;
-    if (!memory.IsValidVirtualAddressRange(from, 0x80)) {
+    constexpr u64 before = 0x60;
+    constexpr u64 size = 0x80;
+    const u64 pc = addr & ~u64{3};
+    // A terminating frame has no return PC. A wrapped end would also make
+    // IsValidVirtualAddressRange skip every page of the diagnostic window.
+    if (Settings::CurrentProgramIsSwitch2() && (pc < before || pc > ~u64{0} - (size - before))) {
+        return;
+    }
+    const u64 from = pc - before;
+    if (!memory.IsValidVirtualAddressRange(from, size)) {
         return;
     }
     for (int line = 0; line < 8; ++line) {

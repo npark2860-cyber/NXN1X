@@ -49,6 +49,8 @@ struct TextureBufferDefinition {
     Id id;
     Id pointer_type;
     u32 count;
+    Id image_type;
+    TexelScalar scalar;
 };
 
 struct ImageBufferDefinition {
@@ -276,7 +278,6 @@ public:
     Id output_f32{};
     Id output_u32{};
 
-    Id image_buffer_type{};
     Id image_u32{};
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};
@@ -348,6 +349,7 @@ public:
     bool vertex_pulling{};      // VertexB and RuntimeInfo::vertex_pulling
 
     Id local_memory{};
+    Id local_written{};
 
     bool uses_explicit_workgroup_layout{};
     Id shared_memory_u8{};

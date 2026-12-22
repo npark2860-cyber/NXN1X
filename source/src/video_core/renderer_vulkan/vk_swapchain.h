@@ -35,7 +35,14 @@ public:
     void Create(
         VkSurfaceKHR_T* surface,
         u32 width,
-        u32 height);
+        u32 height,
+        bool fg_frame = false);
+
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    bool CanScalePresent() const {
+        return can_scale_present.load(std::memory_order_relaxed);
+    }
+#endif
 
     void NotifyShutdown() {
         shutting_down.store(true, std::memory_order_release);
@@ -128,7 +135,7 @@ public:
     }
 
 private:
-    void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
+    void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities, bool fg_frame);
     void CreateSemaphores();
     void CreateImageViews();
 
@@ -145,6 +152,9 @@ private:
 
     vk::SwapchainKHR swapchain;
     std::atomic<bool> shutting_down{};
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    std::atomic<bool> can_scale_present{};
+#endif
 
     std::size_t image_count{};
     std::vector<VkImage> images;

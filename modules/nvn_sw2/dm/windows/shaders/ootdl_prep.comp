@@ -14,9 +14,9 @@
 //    (none on a frame without the frame before's camera)
 //  - the depth check (pc.flags bit 1: on; bit 2: dist_prev holds the frame before's view distances at this size): the camera's
 //    motion predicts how far the surface was in the frame before at the place it came from; where the frame before's distance
-//    there disagrees (over 4 %), the surface moved by itself. When the frame before's distance at the same pixel agrees, it kept
-//    its place on screen (the character the camera follows): its vector is zero. Either way the pixel gets pc.zmask in the bias
-//    mask, so DLSS takes this frame's colour where its history holds something else (Navi's and Link's trails)
+//    there can disagree during a turn even for a background of constant depth. Only hold a pixel still if its depth matches
+//    at the same screen position and the camera vector points to a farther surface (a character the camera follows).
+//    Where the history holds a different surface, pc.zmask biases DLSS toward this frame's colour.
 //  - the motion view (Longshot RX_VK_DLSS_DEBUG=motion, DM_VK_OOT_DLSS_DEBUG=motion): pc.flags bit 4: the motion shown as the colour instead (|x|, |y| over 16
 //    px as red and green, the depth as blue); bit 5: only that, from the motion image as it is then (after the actor motion drew into it)
 // The game's clip space: depth from -1 to 1 (NVN's default), y up, the picture's rows top down.
@@ -41,7 +41,7 @@ layout(push_constant, row_major) uniform P {
     float zmask;      // the bias mask's value where the depth check finds own motion
 } pc;
 
-// View distance from ndc depth; 0 for the sky and other points at or past the far plane (dlaa_mv.comp dist)
+// A finite far plane has a valid view distance. Zero denotes an unusable distance.
 float dist(float zn) {
     float den = pc.dz.z * zn - pc.dz.x;
     if (abs(den) < 1e-12) return 0.0;
@@ -49,18 +49,84 @@ float dist(float zn) {
     return abs(z) < 1e7 ? abs(z) : 0.0;
 }
 
-// How far the frame before's distance near window position w is from `expect`, relative: the closest of the 3x3 pixels around
-// it; 0 off screen, 1e9 where the frame before had only sky there (dlaa_mv.comp miss)
-float miss(vec2 w, float expect) {
+// Reuse the same 3x3 history samples for depth agreement and foreground ordering.
+struct DepthFit {
+    float error;    // smallest relative difference from the expected distance
+    float nearest;  // closest surface to the camera, zero if no valid samples
+};
+DepthFit depthFit(vec2 w, float expect) {
     ivec2 q = ivec2(floor(w)), hi = pc.size - 1;
-    if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, hi))) return 0.0;
-    float best = 1e9;
+    if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, hi))) return DepthFit(0.0, 0.0);
+    const float missing = 1e9;
+    float best = missing, nearest = missing;
     for (int dy = -1; dy <= 1; dy++)
         for (int dx = -1; dx <= 1; dx++) {
-            float was = imageLoad(dist_prev, clamp(q + ivec2(dx, dy), ivec2(0), hi)).r;
-            if (was > 0.0) best = min(best, abs(was - expect) / expect);
+            float was = abs(imageLoad(dist_prev, clamp(q + ivec2(dx, dy), ivec2(0), hi)).r);
+            if (was > 0.0) {
+                nearest = min(nearest, was);
+                best = min(best, abs(was - expect));
+            }
         }
-    return best;
+    if (nearest == missing) return DepthFit(missing, 0.0);
+    return DepthFit(expect > 0.0 ? best / expect : missing, nearest);
+}
+
+// The two projection matrices have w = -view.z. Reprojecting a clip
+// position with w = 1 gives previous distance / current distance in w,
+// even when the game's near plane changes between frames.
+// Compare screen-relative and camera-relative depth, including on a surface
+// moving towards the camera. Use the visible layer only: a road sample next
+// to a silhouette must not vote for the rider (or vice versa).
+bool screenRelative(ivec2 g, float here, float tolerance) {
+    // In clip space z = -A + B / distance. Column 2 times B isolates
+    // translation from rotation. Below the depth noise floor, parallax
+    // cannot distinguish a distant object from camera motion.
+    const float noise = 0.5 * tolerance;
+    if (length(pc.reproject[2].xyw * pc.dz.y) <= noise * here) return false;
+
+    // The private distance history carries the previous classification in
+    // its sign. No sign is stored in the depth or vectors given to DLSS.
+    float history = imageLoad(dist_prev, g).r;
+    bool tracked = history < 0.0;
+    int samples = 0, screen = 0, camera = 0, sameLayer = 0;
+    for (int j = -2; j <= 2; j += 2) {
+        for (int i = -2; i <= 2; i += 2) {
+            ivec2 q = g + ivec2(i, j);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) continue;
+            float z = texelFetch(scene_depth, q, 0).r * 2.0 - 1.0;
+            float at = dist(z);
+            if (!(at > 0.0 && abs(at - here) <= tolerance * here)) continue;
+
+            vec2 xy = (vec2(q) + 0.5) / vec2(pc.size) * 2.0 - 1.0;
+            vec4 prev = pc.reproject * vec4(xy.x, -xy.y, z, 1.0);
+            if (!(prev.w > 1e-6)) continue;
+            vec2 target = (prev.xy / prev.w * vec2(0.5, -0.5) + 0.5) * vec2(pc.size);
+            if (!all(greaterThanEqual(target, vec2(0))) || !all(lessThan(target, vec2(pc.size)))) continue;
+            float old = abs(imageLoad(dist_prev, q).r);
+            float projected = abs(imageLoad(dist_prev, ivec2(target)).r);
+            if (!(old > 0.0 && projected > 0.0)) continue;
+
+            float es = abs(old / at - 1.0);
+            float ec = abs(projected / (at * prev.w) - 1.0);
+            // On a moving silhouette both centre samples can see the road.
+            // Seek support over twice the stencil spacing only in that case.
+            if (ec > noise && es >= tolerance) {
+                for (int y = -4; y <= 4; y += 4)
+                    for (int x = -4; x <= 4; x += 4) {
+                        ivec2 pos = clamp(q + ivec2(x, y), ivec2(0), pc.size - 1);
+                        es = min(es, abs(abs(imageLoad(dist_prev, pos).r) / at - 1.0));
+                    }
+            }
+            ++samples;
+            if (es < tolerance) ++sameLayer;
+            if (es < tolerance && es * 2.0 < ec && ec > noise) ++screen;
+            if (ec < noise && ec * 2.0 < es) ++camera;
+        }
+    }
+    // Acquire by majority. Retain only with matching depth support and
+    // release immediately when all valid samples favour camera motion.
+    if (tracked) return camera < samples && (abs(abs(history) - here) < tolerance * here || sameLayer >= 3);
+    return screen >= 3 && screen * 2 > samples;
 }
 
 void main() {
@@ -90,7 +156,9 @@ void main() {
     // own exposure (Longshot's kSquare path for an HDR engine); without it the perceptual LDR colour clamped to 1 (Longshot's default)
     // (11-21 23:35, NPARK: the 3D went black and stayed black, the HUD kept): the colour image is RGBA16F, whose largest finite value is 65504; a highlight's
     // perceptual value past 256 squared beyond it into an infinity, which DLSS keeps in its history and spreads to the whole picture. Squared from at most 255
-    imageStore(color, g, vec4((pc.flags & 8) != 0 ? min(e, vec3(255.0)) * min(e, vec3(255.0)) : min(e, vec3(1.0)), 1.0));
+    // pc.flags bit 6 (mkdlaa, Mario Kart World on an HDR10 window): the tonemapped picture as it is, unclamped, for the HDR feature (not the square root of the colour)
+    const vec3 lin = (pc.flags & 8) != 0 ? min(e, vec3(255.0)) * min(e, vec3(255.0)) : (pc.flags & 64) != 0 ? min(e, vec3(64512.0)) : min(e, vec3(1.0));
+    imageStore(color, g, vec4(lin, 1.0));
     // srfit2 (NPARK 11-21, "even horizontal lines like a notebook"): at 1.5x (480 -> 720 rows) the centre of every third row, (2y + 1) / 3 source rows, falls
     // exactly on a source texel's edge, where a nearest sampler's rounding picks either neighbour, so depth (and the motion made from it) disagreed with the
     // colour on those rows only. The depth texel is now found by integer math, the same for every row: floor((2g + 1) x render / (2 x size))
@@ -101,7 +169,7 @@ void main() {
     imageStore(depth, g, vec4(d));
     const bool zfit = (pc.flags & 2) != 0;
     const float here = zfit ? dist(d * 2.0 - 1.0) : 0.0;
-    if (zfit) imageStore(dist_out, g, vec4(here));
+    bool screenMotion = false;
     vec2 mv = vec2(0.0);
     float moved = 0.0;
     if ((pc.flags & 1) != 0 && d >= 0.0 && d <= 1.0) {
@@ -113,18 +181,30 @@ void main() {
             const vec2 px = vec2(then.x - now.x, now.y - then.y) * 0.5 * size;
             if (all(lessThan(abs(px), vec2(16384.0)))) mv = px;
             if (zfit && (pc.flags & 4) != 0 && here > 0.0) {
-                const float there = dist(before.z / before.w);
+                const float there = (pc.flags & 128) != 0 ? here * before.w : dist(before.z / before.w);
                 const vec2 win = vec2(g) + 0.5 - vec2(pc.jitter.x, -pc.jitter.y) * 0.5 * size;   // this pixel's surface without the jitter
                 const float TOL = 0.04;
-                const float cam = there > 0.0 ? miss(win + mv, there) : 1e9;
-                if (cam > TOL) {
-                    moved = 1.0;
-                    if (miss(win, here) < TOL) mv = vec2(0.0);
+                const DepthFit projected = depthFit(win + mv, there);
+                if ((pc.flags & 128) != 0 && all(equal(rs, pc.size)) &&
+                    screenRelative(g, here, TOL)) {
+                    screenMotion = true;
+                    mv = vec2(0.0);
+                } else if (projected.error > TOL) {
+                    const bool samePixel = depthFit(win, here).error < TOL;
+                    const float gap = projected.nearest - here;
+                    // A depth shared by both positions cannot establish screen-relative motion.
+                    // A nearer occluder invalidates colour history but not the background's motion.
+                    if (!samePixel || abs(gap) > TOL * here) moved = 1.0;
+                    if (samePixel && gap > TOL * here) {
+                        mv = vec2(0.0);
+                        screenMotion = (pc.flags & 128) != 0;
+                    }
                 }
             }
         }
     }
     if (any(isnan(mv)) || any(isinf(mv))) { atomicAdd(st.bad_mv, 1u); mv = vec2(0.0); }
+    if (zfit) imageStore(dist_out, g, vec4(screenMotion ? -here : here));
     imageStore(motion, g, vec4(mv, 0.0, 0.0));
     imageStore(mask, g, vec4(moved * pc.zmask));
     if ((pc.flags & 16) != 0) imageStore(color, g, vec4(clamp(abs(mv) / 16.0, 0.0, 1.0), d, 1.0));   // (Longshot bit 1)

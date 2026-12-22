@@ -307,7 +307,9 @@ GraphicsPipeline::GraphicsPipeline(
 
     DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos)};
     uses_push_descriptor = builder.CanUsePushDescriptor();
-    uses_descriptor_buffer = builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();
+    const bool pool = std::ranges::any_of(stage_infos.back().texture_descriptors,
+                                          &Shader::TextureDescriptor::UsesNvn2Pool);
+    uses_descriptor_buffer = !pool && builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();
     descriptor_set_layout =
         builder.CreateDescriptorSetLayout(uses_push_descriptor, uses_descriptor_buffer);
     if (uses_descriptor_buffer) {
@@ -324,7 +326,36 @@ GraphicsPipeline::GraphicsPipeline(
     }
 
     const VkDescriptorSetLayout set_layout{*descriptor_set_layout};
-    pipeline_layout = builder.CreatePipelineLayout(set_layout);
+    if (pool) {
+        const VkDescriptorSetLayoutBinding sampled{
+            0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, Shader::TextureDescriptor::NVN2_POOL_SIZE,
+            VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const auto pool_layout = device.GetLogical().CreateDescriptorSetLayout({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &sampled,
+        });
+        const bool literal_pool = std::ranges::any_of(
+            stage_infos.back().texture_descriptors, [](const auto& desc) {
+                return desc.UsesNvn2Pool() && desc.cbuf_index == 0;
+            });
+        const VkDescriptorSetLayout layouts[]{set_layout, *pool_layout, *pool_layout};
+        // Match the NVN push mask even with the extra texture pool sets.
+        const VkShaderStageFlags stages = IsMeshPipeline()
+            ? VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
+            : VK_SHADER_STAGE_ALL_GRAPHICS;
+        const VkPushConstantRange range{stages, 0,
+                                        Shader::Backend::SPIRV::VERTEX_PULL_PUSH_SIZE};
+        pipeline_layout = device.GetLogical().CreatePipelineLayout({
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = literal_pool ? 3U : 2U,
+            .pSetLayouts = layouts,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        });
+    } else {
+        pipeline_layout = builder.CreatePipelineLayout(set_layout);
+    }
     if (!uses_descriptor_buffer) {
         descriptor_update_template =
             builder.CreateTemplate(set_layout, *pipeline_layout, uses_push_descriptor);
@@ -859,6 +890,11 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
 
 void GraphicsPipeline::NvnReleaseModules() {
     std::scoped_lock lock{quick_mutex};
+    // A Switch 2 direct recipe may already have been accepted using this handle.
+    // Retain it if optimization failed, before publishing completion to readers.
+    if (!pipeline && quick_pipeline && Settings::CurrentProgramIsSwitch2()) {
+        pipeline = std::move(quick_pipeline);
+    }
     for (auto& module : spv_modules) {
         module.reset();
     }

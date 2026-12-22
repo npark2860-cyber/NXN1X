@@ -25,7 +25,7 @@ struct GeometryExitEnvelope {
 inline constexpr u32 GeometryExitSetupInstructions = 5;
 
 template <typename Code>
-GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
+GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms = false) {
     constexpr u32 ModeMask = 0xc00001ffU;
     constexpr size_t Setup = GeometryExitSetupInstructions;
     GeometryExitEnvelope result;
@@ -157,6 +157,30 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_sources(true);
             if (family == 0x024 && bits(index, 74, 1)) read_predicate(bits(index, 87, 3));
             write_register(bits(index, 16, 8));
+        } else if (extended_forms && family == 0x020 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // FMUL: Ra times Rb, an immediate, a constant or a uniform register.
+            read_sources(false);
+            write_register(bits(index, 16, 8));
+        } else if (extended_forms && family == 0x021 && form != 0 && form != 6) {
+            // FADD: Ra plus Rb (form 1); the other forms add an immediate, a constant or a uniform
+            // register, so bits 64-71 are no register here.
+            read_register(bits(index, 24, 8));
+            if (form == 1) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (extended_forms && (opcode == 0x308 || opcode == 0x908 || opcode == 0xb08 || opcode == 0xd08)) {
+            // MUFU: one source in operand b (Rb only in the register form), Ra unused.
+            if (opcode == 0x308) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (extended_forms && family == 0x010 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // IADD3: Ra + b + Rc; .X reads two carry predicates, and it may write two carries.
+            read_sources(true);
+            if (bits(index, 74, 1)) {
+                read_predicate(bits(index, 77, 3));
+                read_predicate(bits(index, 87, 3));
+            }
+            write_register(bits(index, 16, 8));
+            write_predicate(bits(index, 81, 3));
+            write_predicate(bits(index, 84, 3));
         } else if (family == 0x105 && (form == 1 || form == 5 || form == 6)) {
             // F2I: register, constant buffer or uniform source in operand b; a is unused.
             if (form == 1) read_register(bits(index, 32, 8));

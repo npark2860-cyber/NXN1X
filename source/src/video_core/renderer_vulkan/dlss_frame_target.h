@@ -63,6 +63,17 @@ struct OriginalCadence {
         last = now;
     }
 
+    // A late, accepted original restarts the sampling window. For a running
+    // fixed-rate session it does not invalidate the last measured rate.
+    // Missing originals and pauses of a full sampling window still reset it.
+    void ObserveFixed(std::uint64_t next, Clock::time_point now) {
+        const bool consecutive = ticket && next == ticket + 1 &&
+                                 now - last < std::chrono::seconds(1);
+        const double previous = fps;
+        Observe(next, now);
+        if (consecutive && fps == 0) fps = previous;
+    }
+
     unsigned Multiplier(unsigned target, unsigned max_generated) const {
         if (!(fps > 0) || !max_generated) return 1;
         // Allow the normal timing variation around nominal rates such as 29.97/30.

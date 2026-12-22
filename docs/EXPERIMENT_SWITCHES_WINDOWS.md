@@ -26,6 +26,9 @@ GO MODE는 실행 폴더의 `NXN1X-Go.cmd`로 시작할 수 있다. 연결 체�
 | `NXN1X_NVN_VK_SELFTEST` | 끔 | 1 켬, 0 끔 | Vulkan 장치 연결 | 게임 실행 전 NVN 초기화와 빈 GPU 제출 검사. [nvn_bridge_device.cpp 170](../source/src/video_core/renderer_vulkan/nvn_bridge_device.cpp#L170) |
 | `DM_REALTIME_PATCH` | 대상 빌드에서 켬 | 1 켬, 0 끔 | NSO 로드 | 지원하는 타이틀 빌드에 실시간 진행률 패치 적용. [nso.cpp 402](../source/src/core/loader/nso.cpp#L402) |
 | `NXN1X_GO_MODE` | 도구 메뉴에서 숨김 | 1로 시작하는 값은 표시, 미설정·0은 숨김 | 메인 창 초기화 때 한 번 | 도구 메뉴의 GO MODE, 페어링 화면과 상태 조회 활성화. 기기 연결에는 호스트 DLL 필요. [main_window.cpp 441](../source/src/yuzu/main_window.cpp#L441) |
+| `NXN1X_DLSSMAP` | 끔 | 1 켬, 0 끔 | 첫 프레젠트에서 한 번 | DLSS 정보 기록기(기록 전용). 프레젠트마다 한 줄을 남기고 캡처를 기다림. 모듈별 파일 [sw1](../modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc), [sw2](../modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc). 사용법은 [DLSSMAP.md](DLSSMAP.md) |
+| `NXN1X_DLSSMAP_DIR` | 없음 (기록 안 함) | 기록 폴더 경로 | 첫 프레젠트에서 한 번 | `dlssmap.jsonl`, `blobs.bin`, `samples.bin`, `status.txt`가 놓이는 곳. `RUN_DLSSMAP.cmd`가 설정 |
+| `NXN1X_DLSSMAP_TRIGGER` | `<기록 폴더>/capture.trigger` | 트리거 파일 경로 | 첫 프레젠트에서 경로 고정, 이후 6프레젠트마다 확인 | 이 파일이 생기면 수동 캡처 세트를 시작하고 파일을 지움 |
 
 ## 메모리·GPU
 

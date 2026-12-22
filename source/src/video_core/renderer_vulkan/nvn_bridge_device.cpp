@@ -9,6 +9,7 @@
 #include "common/logging.h"
 #include "core/nvn/nvn_layer.h"
 #include "video_core/renderer_vulkan/nvn_bridge_device.h"
+#include "video_core/renderer_vulkan/nx2_vk_bypass.h"
 #include "video_core/renderer_vulkan/vk_hang_watch.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -25,6 +26,8 @@ std::atomic<const Device*> g_device{};
 std::atomic<Scheduler*> g_scheduler{};
 std::atomic<PipelineCache*> g_pipeline_cache{};
 std::atomic<u64> g_program_id{};
+std::atomic<VkInstance> g_instance{};
+std::atomic<PFN_vkGetInstanceProcAddr> g_gipa{};
 
 // nvnh_vk_device::ext points here: the enabled extension names, kept until the next handover (the host reads them in vk_init)
 std::vector<std::string> g_ext_names;
@@ -157,6 +160,8 @@ void Attach(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, const Device& d
     g_device.store(&device, std::memory_order_release);
     g_scheduler.store(&scheduler, std::memory_order_release);
     g_pipeline_cache.store(&pipeline_cache, std::memory_order_release);
+    g_instance.store(instance, std::memory_order_release);
+    g_gipa.store(gipa, std::memory_order_release);
     if (!device.IsNvnHostDevice() || !HandOver(instance, gipa, device, scheduler)) {
         if (Core::NvnLayer::Wanted()) {
             Core::NvnLayer::Refuse(device.IsNvnHostDevice()
@@ -171,6 +176,8 @@ void Attach(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, const Device& d
         const int result = nvnh_vk_selftest();
         LOG_INFO(Render_Vulkan, "NVN host layer self-test: {}", result == 0 ? "passed" : "FAILED");
     }
+    // Switch 2 Vulkan bypass: its gate entries get their host functions on this device before the gate goes live
+    Nx2VkBypass::Prepare();
     // The device is the layer's now: the game's NVN calls may reach it (the hooked definitions stop running the game's own code)
     Core::NvnLayer::GateOn();
 }
@@ -181,6 +188,8 @@ void Detach() {
     g_pipeline_cache.store(nullptr, std::memory_order_release);
     g_scheduler.store(nullptr, std::memory_order_release);
     g_device.store(nullptr, std::memory_order_release);
+    g_instance.store(VK_NULL_HANDLE, std::memory_order_release);
+    g_gipa.store(nullptr, std::memory_order_release);
     g_program_id.store(0, std::memory_order_relaxed);
 }
 
@@ -189,6 +198,7 @@ void FinishShutdown(VkResult idle_result) {
         LOG_ERROR(Render_Vulkan, "NVN archive shutdown retained source references: device idle result {}",
                   static_cast<int>(idle_result));
     }
+    Nx2VkBypass::Shutdown();
     nvnh_memory_detach();
 }
 
@@ -198,6 +208,14 @@ const Device* GetDevice() {
 
 Scheduler* GetScheduler() {
     return g_scheduler.load(std::memory_order_acquire);
+}
+
+VkInstance GetInstance() {
+    return g_instance.load(std::memory_order_acquire);
+}
+
+PFN_vkGetInstanceProcAddr GetInstanceProcAddr() {
+    return g_gipa.load(std::memory_order_acquire);
 }
 
 PipelineCache* GetPipelineCache() {

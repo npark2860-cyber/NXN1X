@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.7
+# NXN1X 2.8
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -65,6 +65,7 @@ ninja -C build/release
 - [2.6 변경 사항 (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): Switch 1/2 NVN 백엔드 DLL 분리, 파이어 엠블렘 만자천홍 60 FPS, 마리오 원더 S2 지연 acquire, Switch 1 호환성 및 정상 종료 개선
 - [2.6.1 변경 사항 (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): 메트로이드 프라임 4 텍스처·타이틀 무비·폴더 실행, 오카리나 S2 DLSS 카메라 컷과 링크 칼집·팔다리 모션
 - [2.7 변경 사항 (2026-12-07)](docs/RELEASE_2026-12-07_2.7.md): NVIDIA DLSS 5 뉴럴 렌더링, 요시와 신비한 책·커비 에어 라이더스·커비 디스커버리 S2 수정, Ampere LDG predicate 보존, NXN1X Go SDR 전환 및 명칭 정리
+- [2.8 변경 사항 (2026-12-22)](docs/RELEASE_2026-12-22_2.8.md) — Ampere 직접 번역, 동키콩 바난자 DLSS SR, 마리오 카트 월드 모션 및 종료 오류 수정
 - 설계 문서: [`design/`](design/)
 
 ## 라이선스
@@ -75,7 +76,7 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 2.7 (English)
+# NXN1X 2.8 (English)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
@@ -138,6 +139,7 @@ Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (lo
 - [2.6 changes (2026-12-02)](docs/RELEASE_2026-12-02_2.6.md): modular Switch 1/2 NVN backend DLLs, Fire Emblem Fortune's Weave 60 FPS patch, Mario Wonder S2 deferred acquire, Switch 1 fixes and clean shutdown
 - [2.6.1 changes (2026-12-03)](docs/RELEASE_2026-12-03_2.6.1.md): Metroid Prime 4 textures, title movie and folder boot, Ocarina S2 DLSS camera cuts and Link's sheath/limb motion
 - [2.7 changes (2026-12-07)](docs/RELEASE_2026-12-07_2.7.md): NVIDIA DLSS 5 Neural Rendering, Yoshi and the Mysterious Book / Kirby Air Riders / Kirby Forgotten Land S2 fixes, Ampere LDG load predicates, NXN1X Go SDR fallback and naming cleanup
+- [2.8 changes (2026-12-22)](docs/RELEASE_2026-12-22_2.8.md) — Direct Ampere translation, Donkey Kong Bananza DLSS SR, Mario Kart World motion and shutdown fixes
 - Design documents: [`design/`](design/)
 
 ## License

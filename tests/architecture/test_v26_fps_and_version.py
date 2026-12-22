@@ -611,12 +611,12 @@ class V26FpsAndVersionTests(unittest.TestCase):
         info = query_pe_version_strings(BIN_DIR / "NXN1X.exe")
         self.assertEqual(info.get("FileDescription"), "NXN1X")
         self.assertEqual(info.get("ProductName"), "NXN1X")
-        self.assertEqual(info.get("FileVersion"), "2.7.0.0")
-        self.assertEqual(info.get("ProductVersion"), "2.7.0.0")
+        self.assertEqual(info.get("FileVersion"), "2.8.0.0")
+        self.assertEqual(info.get("ProductVersion"), "2.8.0.0")
         self.assertEqual(info.get("OriginalFilename"), "NXN1X.exe")
 
         scm_rev = (REPO_ROOT / "build/release/src/common/scm_rev.cpp").read_text(encoding="utf-8")
-        self.assertIn('#define BUILD_VERSION "2.7"', scm_rev)
+        self.assertIn('#define BUILD_VERSION "2.8"', scm_rev)
         self.assertIn('#define BUILD_FULLNAME "NXN1X"', scm_rev)
 
         main_cpp = (REPO_ROOT / "source/src/yuzu/main.cpp").read_text(encoding="utf-8")

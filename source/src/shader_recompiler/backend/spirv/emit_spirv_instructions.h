@@ -69,7 +69,7 @@ Id EmitGetAttributeIndexed(EmitContext& ctx, Id offset, Id vertex);
 void EmitSetAttributeIndexed(EmitContext& ctx, Id offset, Id value, Id vertex);
 Id EmitGetPatch(EmitContext& ctx, IR::Patch patch);
 void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value);
-Id EmitIsbeRead(EmitContext& ctx, Id address);
+Id EmitIsbeRead(EmitContext& ctx, IR::Inst* inst, Id address);
 void EmitIsbeWriteAttribute(EmitContext& ctx, Id address, Id value);
 void EmitIsbeWriteMapU8(EmitContext& ctx, Id address, Id value);
 void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value);
@@ -595,6 +595,9 @@ Id EmitBoundImageAtomicSMin32(EmitContext&);
 Id EmitBoundImageAtomicUMin32(EmitContext&);
 Id EmitBoundImageAtomicSMax32(EmitContext&);
 Id EmitBoundImageAtomicUMax32(EmitContext&);
+Id EmitBoundImageAtomicUMax64(EmitContext&);
+Id EmitImageAtomicUMax64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
+                         Id value);
 Id EmitBoundImageAtomicInc32(EmitContext&);
 Id EmitBoundImageAtomicDec32(EmitContext&);
 Id EmitBoundImageAtomicAnd32(EmitContext&);

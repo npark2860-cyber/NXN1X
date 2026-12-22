@@ -75,6 +75,7 @@ typedef struct {
     int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_bda, has_imageless, has_dtiming, has_dynrender, has_quad, has_tess, has_dbounds, has_demote, has_depth_clip_en;
     float max_aniso;
     int has_host_import; VkDeviceSize host_align; PFN_vkVoidFunction get_host_ptr_props;   // VK_EXT_external_memory_host (gfx_vk_core.c pool_zero_copy)
+    VkPhysicalDeviceTexelBufferAlignmentProperties texel_alignment;
 } vkdev_t;
 extern vkdev_t V;
 static inline int vk_is_n1x(void) { return V.props.vendorID == 0x10de && V.props.deviceID == 0x2e03; }
@@ -91,7 +92,11 @@ void vk_tex_archive_prepare(void); // bounded transfer reserve, before memory pr
 typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced, noncoh; uint64_t stamp, stamp0, sync_epoch; const void *span; VkDeviceAddress gpu; uint64_t used, retry, last_binding_fence; VkDeviceMemory mem2; int bridge; int s48; int s48b; uint64_t dg_sync, dg_rev;
     /* poolcopy (gfx_vk_core.c, NXN1X_POOL_MODE=copy): buf/mem/gpu are the device-local copy; shadow is the CPU-mapped baseline (sbuf in smh at soff),
        rb the CPU-mapped readback landing (rbuf in rmh at roff); smem/rmem are owned memories (NULL when bound into a shared backing range pcr) */
-    int dl, pcr, rb_whole, rb_noncoh; VkBuffer sbuf, rbuf; VkDeviceMemory smem, rmem, smh, rmh; VkDeviceSize soff, roff; uint8_t *rb; uint64_t rb_sub, pcv_cur, pc_wfence; struct pcvol *pv; } vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+    int dl, pcr, rb_whole, rb_noncoh; VkBuffer sbuf, rbuf; VkDeviceMemory smem, rmem, smh, rmh; VkDeviceSize soff, roff; uint8_t *rb; uint64_t rb_sub, pcv_cur, pc_wfence; struct pcvol *pv;
+    uint64_t vbm_raw_bits[4];
+    uint64_t vbm_raw_fence;   // possible raw GPU destination, guarded by the mirror lock
+} vkpool_t;   // sync_epoch: submission in which the copied contents were refreshed; serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+vkpool_t *vk_vbm_raw_pool(uint64_t *address);
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 #if defined(DM_NXN1X)
 const vkpool_t *vk_drawdiff_pool(uint64_t *address, uint64_t bytes);
@@ -214,6 +219,8 @@ void vk_queue_lock(void);
 void vk_queue_unlock(void);
 void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m);   // destroyed once the GPU has passed the current submission
 void vk_defer_free_image(VkImage i, VkDeviceMemory m);
+VkDeviceMemory vk_mirror_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub);
+void vk_mirror_release(VkDeviceMemory memory, void *sub);
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub);   // NULL on failure; *sub: a slot of a shared block, or NULL (memory of its own)
 uint64_t vk_image_memory_growth(const VkMemoryRequirements *req, uint32_t type); // estimated NEW allocation bytes; zero when an existing free slot fits
 void vk_defer_free_image_sub(VkImage i, void *sub);
@@ -294,6 +301,7 @@ void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws);
 void vk_rescale_blit(VkCommandBuffer cb, vkimg_t *im, int enlarge, VkImageAspectFlags aspects, VkRect2D native);
 struct vkimg {
     vkimg_t *scaled;
+    vkimg_t *dtwin;   // dcmp752 (gfx_vk_tex.c vk_tex_depth_twin_view): the D32_SFLOAT copy a shadow slot samples in place of this R32_SFLOAT image, refreshed by each upload
     unsigned scaled_valid, scale_rating;
     unsigned native_stale;   // 2X persist (gfx_vk_exec.c finish_pass_scale): the 4K copy was drawn and the 1X one not brought up to it
     int scale_caps;
@@ -315,6 +323,8 @@ struct vkimg {
     uint8_t rdi_first;                // slot12 replaydiag: first use since made, 0 none yet, 1 a GPU write (attachment, clear, copy, storage), 2 a read (sampled view)
     uint16_t rdi_slot;                // slot12 replaydiag: its entry in the new-image table (gfx_vk_tex.c rdi_*) + 1, 0 untracked
     uint32_t rdi_gen;                // slot12 replaydiag: the table window it was counted in
+    uint8_t shd_last;                // shdiag (gfx_vk_tex.c shd_sample): 1 + the state its last logged sample was in, 0 none logged
+    uint16_t pkg_copied;             // complete GPU mip copies whose backing bytes are still stale
     struct s2tile *s2t;   // NVN2 2D sparse tiles (gfx_vk_tex.c s2tile_*)
     const void *rd_mem; uint64_t rd_len, rd_gen, rd_ev; int rd_ok;
     const void *unc_pool;   // bak86: the pool of an uncompressed texture cpu_first_use took (the CPU's writes); once the GPU wrote that pool, its only copy is this image   // NVN2 s24 guard (gfx_vk_tex.c s24_readable): its storage's last "readable" answer and the generation it was taken at
@@ -350,12 +360,12 @@ struct vkimg {
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
     uint64_t wpres;                   // NVN2 diagnostic: 1 + the present (g_tex_frame) it was last rendered to as an attachment, 0 never
-    uint64_t first_rf;                // pipeskip: 1 + the present it was first rendered to as an attachment, 0 never (Longshot targets_persistent)
     nvn_texdesc kd;                   // NVN2 diagnostic: the description it was made for ([alias] stale read: what differs)
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
 vkimg_t *vk_tex_peek(const tex_t *t);                            // NVN2 diagnostic: its image if one exists (by storage key), nothing made or uploaded
 void vk_tex_gpu_mark(const tex_t *t);
+void vk_tex_mip_copied(vkimg_t *im, const tex_t *t, unsigned level);
 void vk_tex_content_changed(vkimg_t *im); // conservative write invalidation, including uploads/copies/attachments
 VkImageView vk_tbuf_rows_view(const tex_t *t);
 VkBufferView vk_tbuf_view_in(const tex_t *t, VkBuffer b, VkDeviceSize off);   // vsmir: the texel range viewed in a device-local mirror (gfx_vk_tex.c)
@@ -364,6 +374,11 @@ void vk_defer_free_bview(VkBufferView v);   // r75   // r74: a texture buffer as
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 enum vk_view_role { VK_VIEW_SAMPLED, VK_VIEW_ATTACHMENT, VK_VIEW_STORAGE };
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+extern __thread int tl_mkhl_swap;   // mkhl (gfx_vk_mkdl.inc): set while the last pass is drawn again without the HUD (the replay thread)
+vkimg_t *vk_mkhl_swap(vkimg_t *im, const tex_t *t, int role);   // mkhl: the image a view of im takes during that redo
+vkimg_t *vk_img_private(const tex_t *t);   // mkhl: an image of t's kind that no texture object owns
+VkImageView vk_img_private_view(vkimg_t *im);   // mkhl: a 2D UNORM sampled view of a private image, retired with it
+void vk_img_private_drop(vkimg_t *im);   // mkhl: defer-frees a private image and its views
 int vk_raw_block_view(VkFormat img, VkFormat view);   // a BC4 / BC5 image rendered through a view whose texel is one encoded block (one output pixel a 4x4 block)
 int vk_rt_reinterp(VkFormat f);   // rtrule: a format no colour attachment can be, that a same-size integer view renders into
 VkImageView vk_oot_flash_attachment_view(vkimg_t *im, const tex_t *tex, VkResult *result);
@@ -375,6 +390,12 @@ vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out); 
 VkSampler vk_samp_by_id(int sid);
 extern __thread VkFormat vk_view_fmt; extern __thread uint32_t vk_view_layers;   // the format and layer count of the view vk_tex_view last returned on this thread
 VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int);
+int vk_shd_on(void);   // shdiag (DM_VK_SHADOWDIAG=1 log, =2 also waits per submit for zero-copy race A/B)
+typedef struct { uint64_t sh; int st, bi, elem, cnt, pass_open; uint32_t pw, ph; } vk_shd_ctx_t;
+extern _Thread_local vk_shd_ctx_t g_shd_ctx;
+int vk_shadow_depth_on(void);   // dcmp752: NXN1X_SHADOW_SLOT_DEPTH=0 turns off the two below
+VkImageView vk_dummy_depth_view(int dim, int arrayed);   // dcmp752: the depth stand-in of an empty shadow slot (VK_NULL_HANDLE for shapes it does not cover)
+VkImageView vk_tex_depth_twin_view(const tex_t *t, const view_t *vw, vkimg_t *im, int dim, int arrayed);   // dcmp752: a depth view of im's D32_SFLOAT twin for a shadow slot (VK_NULL_HANDLE: bind im as it is)
 VkSampler vk_dummy_sampler(void);
 int vk_samp_cmp(int sid);   // r46: the registered sampler's compare mode (-1 not registered)
 VkSampler vk_samp_cmp_variant(int sid, int want);   // r46: the sampler with compare on (want 1) or off (0), other parameters as registered

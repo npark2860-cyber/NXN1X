@@ -183,6 +183,10 @@ struct StorageBufferDescriptor {
     u32 cbuf_offset;
     u32 count;
     bool is_written;
+    // NVN2 raw compute stores only. A nonzero mask describes arrays of destination
+    // pointers at byte zero of each record. Bits 0..15 denote c3..c18.
+    u8 raw_stride_log2{};
+    u16 raw_banks{};
     /// When set, the buffer pointer is read from memory at this offset from the constant buffer
     /// pointer, which is bound as its own descriptor.
     u32 indirect_offset{~0U};
@@ -192,9 +196,13 @@ struct StorageBufferDescriptor {
     /// it, or routed among bound candidates at run time). For the GMEM_MAP_CBUF_INDEX
     /// descriptor: an atomic stayed global, so it may land in any pool.
     bool is_atomic{};
+    u8 raw_count_offset{}; // optional u32 field in the same record, zero if absent
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };
+
+/// The scalar type of an NVN2 table fetch is known only when the table is bound.
+enum class TexelScalar : u8 { Float, Uint, Sint };
 
 struct TextureBufferDescriptor {
     bool has_secondary;
@@ -209,6 +217,8 @@ struct TextureBufferDescriptor {
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
+
+    TexelScalar scalar{TexelScalar::Float};
 
     auto operator<=>(const TextureBufferDescriptor&) const = default;
 };
@@ -226,12 +236,25 @@ struct ImageBufferDescriptor {
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
+    /// The program runs an atomic on this buffer (NXN1X hybrid pools: its chunk becomes a
+    /// device-local copy, as for StorageBufferDescriptor::is_atomic).
+    bool is_atomic{};
 
     auto operator<=>(const ImageBufferDescriptor&) const = default;
 };
 using ImageBufferDescriptors = boost::container::small_vector<ImageBufferDescriptor, 2>;
 
 struct TextureDescriptor {
+    // For NVN2 sampled 2D textures only. The secondary word describes a
+    // bounded shader index, not another constant buffer. Keep one slot in
+    // the normal descriptor payload for the sampler and its pool metadata.
+    static constexpr u32 NVN2_POOL_SAMPLER = ~1U;
+    static constexpr u32 NVN2_POOL_SIZE = 32768;
+
+    [[nodiscard]] bool UsesNvn2Pool() const noexcept {
+        return has_secondary && secondary_cbuf_index == NVN2_POOL_SAMPLER;
+    }
+
     TextureType type;
     bool is_depth;
     bool is_multisample;
@@ -272,6 +295,7 @@ struct ImageDescriptor {
     u32 count;
     u32 size_shift;
     bool is_byte_addressed{};
+    bool is_atomic64{}; // NVN2: access this RG32UI backing through an R64UI storage view.
     /// Index in Info::handle_programs when the handle is computed at draw time (read from a
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
@@ -451,6 +475,7 @@ enum class HandleOp : u32 {
     Tee,    ///< slot: keeps the top value in the slot (shared subexpressions)
     Load,   ///< slot: the value kept there
     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
+    NativeWord, ///< guarded global read: predicate, low and high address words
 };
 
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
@@ -458,7 +483,8 @@ enum class HandleOp : u32 {
 /// Returns nothing for a malformed program.
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
-                                         ReadStorage&& read_storage, u32 element = 0) {
+                                         ReadStorage&& read_storage, u32 element = 0,
+                                         u32 (*read_global)(u64) = nullptr) {
     std::array<u32, 64> stack{};
     std::array<u32, 256> slots{};
     size_t size = 0;
@@ -481,6 +507,14 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         if (op == HandleOp::CbufDynamic) {
             const u32 index = operand();
             push(read_cbuf(index, pop()));
+            continue;
+        }
+        if (op == HandleOp::NativeWord) {
+            if (!read_global || size < 3) return std::nullopt;
+            const u64 high = pop();
+            const u64 address = (high << 32) | pop();
+            const bool guard = pop() != 0;
+            push(guard && address && address <= ~u64{3} ? read_global(address) : 0);
             continue;
         }
         if (op == HandleOp::Storage) {

@@ -30,6 +30,7 @@
 #include "nvnh_memory_guard.h"
 #if defined(_WIN32) && defined(ARCHITECTURE_arm64)
 #include "video_core/renderer_vulkan/nvn_streamline.h"
+extern "C" double nvn_fg_hold_fps();
 #endif
 #endif
 
@@ -149,7 +150,6 @@ PresentManager::PresentManager(const vk::Instance& instance_,
       memory_allocator{memory_allocator_}, scheduler{scheduler_}, swapchain{swapchain_},
       surface{surface_},
       blit_supported{CanBlitToSwapchain(device.GetPhysical(), swapchain.GetImageViewFormat())},
-      storage_supported{CanStoreToFrame(device.GetPhysical(), swapchain.GetImageFormat())},
       use_present_thread{Settings::values.async_presentation.GetValue() ||
                          FrameGenerationPresentationRequested()} {
     SetImageCount();
@@ -194,6 +194,11 @@ PresentManager::~PresentManager() {
         std::scoped_lock lock{scheduler.submit_mutex};
         void(device.GetLogical().WaitIdle());
         hdr_swapchain_fbs.clear();
+        for (auto& frame : frames) {
+            frame.hudless_hdr_fb = {};
+            frame.hudless_hdr_view = {};
+            frame.hudless_hdr_image = {};
+        }
     }
 }
 
@@ -269,7 +274,19 @@ Frame* PresentManager::GetRenderFrame() try {
     // Wait for free presentation frames
     std::unique_lock lock{free_mutex};
     { PwaitScope pw{4, "render thread: a free frame (GetRenderFrame: every frame still with the present thread)"};
-    free_cv.wait(lock, [this] { return HasFailed() || IsShuttingDown() || !free_queue.empty(); });
+    size_t required = 1;
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    // The SDK retains six input generations. Leave four for the Switch 2
+    // NVN output queue (PQ_N), keeping one presenting frame and one recording.
+    constexpr size_t paced_frames = 2;
+    if (Settings::CurrentProgramIsSwitch2() && use_present_thread &&
+        frames.size() > paced_frames && nvn_fg_hold_fps() > 0) {
+        required = frames.size() - paced_frames + 1;
+    }
+#endif
+    free_cv.wait(lock, [this, required] {
+        return HasFailed() || IsShuttingDown() || free_queue.size() >= required;
+    });
     }
     if (HasFailed() || IsShuttingDown())
         return nullptr;
@@ -283,6 +300,9 @@ Frame* PresentManager::GetRenderFrame() try {
     if (!WaitFrameFence(frame))
         return nullptr;
     frame->present_done.Reset();
+    frame->hudless_image = frame->hudless_view = frame->hudless_sl_view = 0;
+    frame->hudless_format = frame->hudless_usage = frame->hudless_flags = 0;
+    frame->hudless_hdr_bound_view = VK_NULL_HANDLE;
     frame->nvn_original_ticket = frame->nvn_fg_ticket = 0;
     frame->is_native_hdr_pq = false;
 
@@ -310,6 +330,9 @@ Frame* PresentManager::TryGetRenderFrame(u32 width, u32 height, FrameMiss* miss)
         }
         vk::Check(status);
         frame->present_done.Reset();
+        frame->hudless_image = frame->hudless_view = frame->hudless_sl_view = 0;
+        frame->hudless_format = frame->hudless_usage = frame->hudless_flags = 0;
+        frame->hudless_hdr_bound_view = VK_NULL_HANDLE;
         frame->nvn_original_ticket = frame->nvn_fg_ticket = 0;
         frame->is_native_hdr_pq = false;
         free_queue.erase(it);
@@ -404,8 +427,7 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
 
     const bool overridden = override_image_format != VK_FORMAT_UNDEFINED;
     const VkFormat image_format = overridden ? override_image_format : swapchain.GetImageFormat();
-    const bool can_store =
-        overridden ? CanStoreToFrame(device.GetPhysical(), image_format) : storage_supported;
+    const bool can_store = CanStoreToFrame(device.GetPhysical(), image_format);
     const VkImageUsageFlags storage_usage =
         can_store ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT) : 0;
 
@@ -619,12 +641,12 @@ void PresentManager::RecreateSwapchain(Frame* frame, const char* why) {
         LOG_INFO(Render_Vulkan, "scwait: swapchain recreation #{} ({}): {}x{} -> {}x{}, device idle under the submit lock after {:.2f} ms (result {})",
                  ++count, why, old_w, old_h, frame->width, frame->height, waited_ms, int(r));
         hdr_swapchain_fbs.clear();
-        swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
+        swapchain.Create(*surface, frame->width, frame->height, frame->nvn_fg_ticket != 0);
     } else {
         LOG_INFO(Render_Vulkan, "scwait: swapchain recreation #{} ({}): {}x{} -> {}x{}, no wait (DM_VK_SWAPCHAIN_WAIT=0)", ++count, why, old_w, old_h,
                  frame->width, frame->height);
         hdr_swapchain_fbs.clear();
-        swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
+        swapchain.Create(*surface, frame->width, frame->height, frame->nvn_fg_ticket != 0);
     }
     blit_supported = CanBlitToSwapchain(device.GetPhysical(), swapchain.GetImageViewFormat());
     SetImageCount();
@@ -711,7 +733,7 @@ void PresentManager::EnsureHdrResources() {
         });
     }
     if (!hdr_descriptor_pool) {
-        const u32 pool_count = static_cast<u32>(frames.size());
+        const u32 pool_count = static_cast<u32>(frames.size() * 2);
         const VkDescriptorPoolSize pool_size{
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .descriptorCount = pool_count,
@@ -733,8 +755,10 @@ void PresentManager::EnsureHdrResources() {
             .pSetLayouts = layouts.data(),
         });
         for (size_t i = 0; i < frames.size(); ++i) {
-            frames[i].hdr_desc_set = sets[i];
+            frames[i].hdr_desc_set = sets[i * 2];
             frames[i].hdr_bound_view = VK_NULL_HANDLE;
+            frames[i].hudless_hdr_desc_set = sets[i * 2 + 1];
+            frames[i].hudless_hdr_bound_view = VK_NULL_HANDLE;
         }
     }
     if (!hdr_pipeline_layout) {
@@ -760,8 +784,11 @@ void PresentManager::EnsureHdrResources() {
         hdr_frag_shader = BuildShader(device, VULKAN_PRESENT_HDR_FRAG_SPV);
     }
     const VkFormat target_format = swapchain.GetImageFormat();
-    if (!hdr_render_pass || !hdr_pipeline || hdr_pass_format != target_format) {
+    if (!hdr_render_pass || !hdr_hudless_render_pass || !hdr_pipeline || hdr_pass_format != target_format) {
         hdr_swapchain_fbs.clear();
+        for (auto& f : frames) {
+            f.hudless_hdr_fb = {};
+        }
         hdr_pass_format = target_format;
         const VkAttachmentDescription color_attachment{
             .flags = 0,
@@ -774,6 +801,8 @@ void PresentManager::EnsureHdrResources() {
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         };
+        VkAttachmentDescription hudless_color_attachment = color_attachment;
+        hudless_color_attachment.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         const VkAttachmentReference color_ref{
             .attachment = 0,
             .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -820,6 +849,24 @@ void PresentManager::EnsureHdrResources() {
             .pSubpasses = &subpass,
             .dependencyCount = static_cast<u32>(deps.size()),
             .pDependencies = deps.data(),
+        });
+        auto hudless_deps = deps;
+        hudless_deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT;
+        hudless_deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        hudless_deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        hdr_hudless_render_pass = dld.CreateRenderPass({
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .attachmentCount = 1,
+            .pAttachments = &hudless_color_attachment,
+            .subpassCount = 1,
+            .pSubpasses = &subpass,
+            .dependencyCount = static_cast<u32>(hudless_deps.size()),
+            .pDependencies = hudless_deps.data(),
         });
 
         const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
@@ -932,6 +979,25 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         return;
     }
 
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    // Let the game submit its next frame while FG runs. Fence only the next
+    // backbuffer write, before acquisition can also trigger swapchain teardown.
+    if (Settings::CurrentProgramIsSwitch2()) {
+        const auto completion = NvnStreamline::TakeInputCompletion();
+        if (completion.semaphore) {
+            const auto semaphore = reinterpret_cast<VkSemaphore>(completion.semaphore);
+            VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            info.semaphoreCount = 1;
+            info.pSemaphores = &semaphore;
+            info.pValues = &completion.value;
+            vk::Check(device.GetDispatchLoader().vkWaitSemaphores(*device.GetLogical(), &info, UINT64_MAX));
+        } else if (completion.drain) {
+            std::scoped_lock lock{scheduler.submit_mutex};
+            vk::Check(device.GetLogical().WaitIdle());
+        }
+    }
+#endif
+
     // If the size of the incoming frames has changed, recreate the swapchain
     // to account for that.
     const bool is_suboptimal = swapchain.NeedsRecreation();
@@ -952,6 +1018,15 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     }
 
     const bool use_rtx_hdr = swapchain.IsHdr() && !frame->is_native_hdr_pq && frame->image_view;
+    const VkExtent2D extent = swapchain.GetExtent();
+    const bool same_extent = frame->width == extent.width && frame->height == extent.height;
+    const bool use_rtx_hdr_hudless =
+        use_rtx_hdr && same_extent && frame->hudless_image != 0 && frame->hudless_view != 0;
+    u64 tag_hudless_image = use_rtx_hdr ? 0 : frame->hudless_image;
+    u64 tag_hudless_view = use_rtx_hdr ? 0 : frame->hudless_sl_view;
+    u32 tag_hudless_format = use_rtx_hdr ? 0 : frame->hudless_format;
+    u32 tag_hudless_usage = use_rtx_hdr ? 0 : frame->hudless_usage;
+    u32 tag_hudless_flags = use_rtx_hdr ? 0 : frame->hudless_flags;
     if (use_rtx_hdr) {
         EnsureHdrResources();
         if (frame->hdr_bound_view != *frame->image_view) {
@@ -975,6 +1050,95 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             device.GetLogical().UpdateDescriptorSets(std::span{&write, 1}, {});
             frame->hdr_bound_view = *frame->image_view;
         }
+        if (use_rtx_hdr_hudless) {
+            const VkFormat target_format = swapchain.GetImageFormat();
+            const VkImageUsageFlags hdr_hl_usage =
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                (CanStoreToFrame(device.GetPhysical(), target_format)
+                     ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_STORAGE_BIT)
+                     : 0);
+            auto& dld = device.GetLogical();
+            if (!frame->hudless_hdr_image || frame->hudless_hdr_width != extent.width ||
+                frame->hudless_hdr_height != extent.height ||
+                frame->hudless_hdr_format != target_format) {
+                frame->hudless_hdr_fb = {};
+                frame->hudless_hdr_view = {};
+                frame->hudless_hdr_image = memory_allocator.CreateImage({
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .imageType = VK_IMAGE_TYPE_2D,
+                    .format = target_format,
+                    .extent = {extent.width, extent.height, 1},
+                    .mipLevels = 1,
+                    .arrayLayers = 1,
+                    .samples = VK_SAMPLE_COUNT_1_BIT,
+                    .tiling = VK_IMAGE_TILING_OPTIMAL,
+                    .usage = hdr_hl_usage,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                    .queueFamilyIndexCount = 0,
+                    .pQueueFamilyIndices = nullptr,
+                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                });
+                frame->hudless_hdr_view = dld.CreateImageView({
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .image = *frame->hudless_hdr_image,
+                    .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                    .format = target_format,
+                    .components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                                   VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                });
+                frame->hudless_hdr_width = extent.width;
+                frame->hudless_hdr_height = extent.height;
+                frame->hudless_hdr_format = target_format;
+            }
+            if (!frame->hudless_hdr_fb) {
+                const VkImageView view = *frame->hudless_hdr_view;
+                frame->hudless_hdr_fb = dld.CreateFramebuffer({
+                    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .renderPass = *hdr_hudless_render_pass,
+                    .attachmentCount = 1,
+                    .pAttachments = &view,
+                    .width = extent.width,
+                    .height = extent.height,
+                    .layers = 1,
+                });
+            }
+            const VkImageView src_view =
+                reinterpret_cast<VkImageView>(static_cast<uintptr_t>(frame->hudless_view));
+            if (frame->hudless_hdr_bound_view != src_view) {
+                const VkDescriptorImageInfo img_info{
+                    .sampler = *hdr_sampler,
+                    .imageView = src_view,
+                    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                };
+                const VkWriteDescriptorSet write{
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .pNext = nullptr,
+                    .dstSet = frame->hudless_hdr_desc_set,
+                    .dstBinding = 0,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    .pImageInfo = &img_info,
+                    .pBufferInfo = nullptr,
+                    .pTexelBufferView = nullptr,
+                };
+                dld.UpdateDescriptorSets(std::span{&write, 1}, {});
+                frame->hudless_hdr_bound_view = src_view;
+            }
+            tag_hudless_image = reinterpret_cast<u64>(*frame->hudless_hdr_image);
+            tag_hudless_view = reinterpret_cast<u64>(*frame->hudless_hdr_view);
+            tag_hudless_format = static_cast<u32>(target_format);
+            tag_hudless_usage = static_cast<u32>(hdr_hl_usage);
+            tag_hudless_flags = 0;
+        }
     }
 
     const vk::CommandBuffer cmdbuf{frame->cmdbuf};
@@ -986,7 +1150,6 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     });
 
     const VkImage image{swapchain.CurrentImage()};
-    const VkExtent2D extent = swapchain.GetExtent();
     std::array<VkPipelineStageFlags, 2> wait_stage_masks{
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1078,6 +1241,62 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         };
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, {}, {}, {}, src_post);
+
+        if (use_rtx_hdr_hudless) {
+            const VkImage src_hudless_img =
+                reinterpret_cast<VkImage>(static_cast<uintptr_t>(frame->hudless_image));
+            const VkImageMemoryBarrier hl_pre{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_hudless_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS},
+            };
+            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, {}, {}, {}, hl_pre);
+
+            const VkRenderPassBeginInfo hl_rp_begin{
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .pNext = nullptr,
+                .renderPass = *hdr_hudless_render_pass,
+                .framebuffer = *frame->hudless_hdr_fb,
+                .renderArea = {{0, 0}, extent},
+                .clearValueCount = 0,
+                .pClearValues = nullptr,
+            };
+            cmdbuf.BeginRenderPass(hl_rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+            cmdbuf.SetViewport(0, viewport);
+            cmdbuf.SetScissor(0, scissor);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *hdr_pipeline);
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *hdr_pipeline_layout, 0,
+                                      std::span{&frame->hudless_hdr_desc_set, 1}, {});
+            cmdbuf.PushConstants(*hdr_pipeline_layout,
+                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                 sizeof(push), &push);
+            cmdbuf.Draw(3, 1, 0, 0);
+            cmdbuf.EndRenderPass();
+
+            const VkImageMemoryBarrier hl_post{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .dstAccessMask = 0,
+                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = src_hudless_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS},
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, {}, {}, {}, hl_post);
+        }
     } else {
         const std::array pre_barriers{
             VkImageMemoryBarrier{
@@ -1180,6 +1399,33 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
         // on the shared graphics queue are never stalled.
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                {}, {}, {}, post_barriers);
+
+        if (tag_hudless_image != 0) {
+            wait_stage_masks[1] |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            const VkImageMemoryBarrier hl_ready{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                 VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(tag_hudless_image)),
+                .subresourceRange{
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            };
+            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, {}, {}, {},
+                                   hl_ready);
+        }
     }
 
     cmdbuf.End();
@@ -1226,8 +1472,13 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     // Count only accepted presentation requests, in both threaded and direct paths.
     // Retired/late frames and failed or out-of-date presents do not inflate FPS.
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
-    const bool same_extent = frame->width == extent.width && frame->height == extent.height;
-    NvnStreamline::BeforePresent(same_extent ? frame->nvn_fg_ticket : 0, frame->nvn_fg_region.data());
+    const NvnStreamline::HudlessImage hudless{
+        tag_hudless_image, tag_hudless_view, tag_hudless_format,
+        frame->width,      frame->height,    tag_hudless_usage,
+        tag_hudless_flags,
+    };   // mkhl
+    NvnStreamline::BeforePresent(same_extent ? frame->nvn_fg_ticket : 0, frame->nvn_fg_region.data(),
+                                 (tag_hudless_image && tag_hudless_view) ? &hudless : nullptr);
 #endif
     const bool accepted = swapchain.Present(render_semaphore);
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)

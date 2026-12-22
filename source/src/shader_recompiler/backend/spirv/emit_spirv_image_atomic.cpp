@@ -67,6 +67,19 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& inde
     return ImageAtomicU32(ctx, inst, index, coords, value, &Sirit::Module::OpAtomicUMax);
 }
 
+Id EmitBoundImageAtomicUMax64(EmitContext&) {
+    throw LogicError("Unresolved 64-bit image reduction");
+}
+
+Id EmitImageAtomicUMax64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
+                         Id value) {
+    const Id image{Image(ctx, inst->Flags<IR::TextureInstInfo>(), index)};
+    const Id pointer_type{ctx.TypePointer(spv::StorageClass::Image, ctx.U64)};
+    const Id pointer{ctx.OpImageTexelPointer(pointer_type, image, coords, ctx.u32_zero_value)};
+    const auto [scope, semantics]{AtomicArgs(ctx)};
+    return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
+}
+
 Id EmitImageAtomicInc32(EmitContext&, IR::Inst*, const IR::Value&, Id, Id) {
     // TODO: This is not yet implemented
     throw NotImplementedException("SPIR-V Instruction");

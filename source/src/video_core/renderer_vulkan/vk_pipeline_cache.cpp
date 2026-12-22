@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <condition_variable>
 #include <atomic>   // nanguard
+#include "common/scope_exit.h"
 #include <cstdlib>
 #include <chrono>   // pcache1
 #include <algorithm>
@@ -43,6 +45,9 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
+#include "video_core/native_lowering.h"
+#include "video_core/nvn/nvn_direct_first.h"
+#include "video_core/nvn/nvn_shader_bridge.h"
 #include "video_core/nvn/oot_foliage.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -212,10 +217,43 @@ void SeedRecipeCacheFromSiblings(const std::filesystem::path& base_dir,
 // cachever (NPARK 11-27: a build of another cache version deleted this one's caches at boot, and the whole game was compiled again in play, stalls of 1-58 s): the
 // recipe and driver caches are one file per cache version (vulkan.v20.bin, vulkan_pipelines.v20.bin), so builds of different versions sharing the folder keep each
 // other's. Switch 1 uses dedicated *.sw1.* filenames so Switch 1 changes never invalidate or pollute Switch 2 caches (AGENTS.md Rule 6).
+// amp (NXN1X_AMPERE=rescue): records of programs the direct frontend translates hold direct containers, which a legacy build must not read, so rescue keeps
+// files of its own (vulkan.v24.amp.bin, vulkan.v24.texsplit.amp.bin, and the same for the driver cache), started from the legacy file of this version,
+// which is left as it is. NXN1X_CACHE_FILES=shared does not apply to them.
+std::filesystem::path DirectFrontendCacheFile(const std::filesystem::path& base_dir, const char* stem,
+                                              const std::array<char, 8>& expected_magic) {
+    const char* const split = VideoCommon::NativeTexSplit() ? ".texsplit" : "";
+    const auto legacy = base_dir / fmt::format("{}.v{}{}.bin", stem, CACHE_VERSION, split);
+    const auto rescue = base_dir / fmt::format("{}.v{}{}.amp.bin", stem, CACHE_VERSION, split);
+    std::error_code ec;
+    u32 version{};
+    if (!std::filesystem::exists(rescue, ec) && std::filesystem::exists(legacy, ec)) {
+        if (ValidateCacheHeader(legacy, expected_magic, version) && AtomicSeedCacheFile(legacy, rescue)) {
+            LOG_INFO(Render_Vulkan, "amp: {} started from {}", Common::FS::PathToUTF8String(rescue),
+                     Common::FS::PathToUTF8String(legacy));
+        } else {
+            LOG_INFO(Render_Vulkan, "amp: {} is new; {} is cache version {}", Common::FS::PathToUTF8String(rescue),
+                     Common::FS::PathToUTF8String(legacy), version);
+        }
+    }
+    return rescue;
+}
+
 std::filesystem::path VersionedCacheFile(const std::filesystem::path& base_dir, const char* stem) {
     const bool is_sw2 = Settings::CurrentProgramIsSwitch2();
     const auto& expected_magic = std::strcmp(stem, "vulkan") == 0 ? RECIPE_CACHE_MAGIC_NUMBER
                                                                   : VULKAN_CACHE_MAGIC_NUMBER;
+    if (is_sw2 && VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst) {
+        return base_dir / VideoCommon::Nvn::DirectFirstCacheName(stem, CACHE_VERSION,
+                                                                 VideoCommon::NativeTexSplit());
+    }
+    if (is_sw2 && VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::Rescue) {
+        return DirectFrontendCacheFile(base_dir, stem, expected_magic);
+    }
+    // texsplit: lowered code cached with the old TEX operand split must not be reused, so its titles keep files of their own (vulkan.v24.texsplit.bin)
+    if (is_sw2 && VideoCommon::NativeTexSplit()) {
+        return base_dir / fmt::format("{}.v{}.texsplit.bin", stem, CACHE_VERSION);
+    }
     const char* const mode = std::getenv("NXN1X_CACHE_FILES");
     const auto shared = base_dir / fmt::format("{}.bin", stem);
     if (mode && std::strcmp(mode, "shared") == 0) {
@@ -244,6 +282,121 @@ std::filesystem::path VersionedCacheFile(const std::filesystem::path& base_dir, 
         return legacy_ver;
     }
     return base_dir / fmt::format("{}.sw1.v{}.bin", stem, SW1_CACHE_GENERATION);
+}
+
+// amp rescue (design section 10): a pipeline whose stages come from both frontends. Every generic input
+// component a stage reads next to a stage of the other frontend must be one that stage writes, else the
+// pipeline fails as it did before rescue (one of its stages was the lowering's refusal). Counted for the log.
+std::atomic<u64> g_mixed_pipelines{};
+std::atomic<u64> g_mixed_refused{};
+
+// A geometry passthrough stage forwards its passthrough inputs: it reads them and the next stage
+// receives them (as MakeRuntimeInfo gives the next stage).
+Shader::VaryingState InputsOf(const Shader::IR::Program& program) {
+    Shader::VaryingState inputs = program.info.loads;
+    if (program.is_geometry_passthrough) {
+        inputs.mask |= program.info.passthrough.mask;
+    }
+    return inputs;
+}
+
+Shader::VaryingState OutputsOf(const Shader::IR::Program& program) {
+    Shader::VaryingState outputs = program.info.stores;
+    if (program.is_geometry_passthrough) {
+        outputs.mask |= program.info.passthrough.mask;
+    }
+    return outputs;
+}
+
+// NVN2 vertex output masks can leave holes in a vector consumed by the next
+// stage. Resolve only constant-index float reads excluded by the guest OMAP.
+// Keep the interface check for declared outputs lost in translation.
+void ResolveNativeVertexInputs(const Shader::ProgramHeader& header,
+                               const Shader::IR::Program& vertex, Shader::IR::Program& next) {
+    using namespace Shader;
+    if (vertex.stage != Stage::VertexB || vertex.info.stores_indexed_attributes ||
+        next.info.loads_indexed_attributes || next.is_geometry_passthrough ||
+        (next.stage != Stage::Fragment && next.stage != Stage::Geometry)) {
+        return;
+    }
+    VaryingState missing;
+    for (size_t g = 0; g < IR::NUM_GENERICS; ++g) {
+        const auto declared = header.vtg.OutputGeneric(g);
+        for (size_t c = 0; c < 4; ++c) {
+            if (declared[c] != vertex.info.stores.Generic(g, c)) {
+                return;
+            }
+            if (!declared[c] && next.info.loads.Generic(g, c)) {
+                missing.Set(IR::Attribute::Generic0X + static_cast<u32>(4 * g + c));
+            }
+        }
+    }
+    if (missing.mask.none()) {
+        return;
+    }
+    VaryingState replaced;
+    for (auto* block : next.blocks) {
+        for (auto& inst : *block) {
+            if (inst.GetOpcode() == IR::Opcode::GetAttributeU32) {
+                missing.Set(inst.Arg(0).Attribute(), false);
+            }
+        }
+    }
+    for (auto* block : next.blocks) {
+        for (auto& inst : *block) {
+            if (inst.GetOpcode() != IR::Opcode::GetAttribute) {
+                continue;
+            }
+            const auto attr = inst.Arg(0).Attribute();
+            if (missing[attr]) {
+                // Same disabled component convention as SPIR-V EmitGetAttribute.
+                inst.ReplaceUsesWith(IR::Value{static_cast<u32>(attr) % 4 == 3 ? 1.0f : 0.0f});
+                replaced.Set(attr);
+            }
+        }
+    }
+    next.info.loads.mask &= ~replaced.mask;
+}
+
+
+void CheckMixedStageInterfaces(std::span<const Shader::IR::Program> programs, std::span<const bool> direct_stages) {
+    const bool any_direct = std::ranges::find(direct_stages, true) != direct_stages.end();
+    if (!any_direct) {
+        return;
+    }
+    std::optional<size_t> previous;
+    bool mixed{};
+    // From VertexB: a VertexA program is merged into it, not linked to it
+    for (size_t index = 1; index < programs.size(); ++index) {
+        if (programs[index].blocks.empty()) {
+            continue;
+        }
+        if (previous && (direct_stages[*previous] != direct_stages[index] ||
+                         (direct_stages[index] && VideoCommon::NativeFrontendMode() ==
+                                                      VideoCommon::NativeFrontend::DirectFirst))) {
+            mixed |= direct_stages[*previous] != direct_stages[index];
+            const Shader::VaryingState inputs = InputsOf(programs[index]);
+            const Shader::VaryingState outputs = OutputsOf(programs[*previous]);
+            for (size_t generic = 0; generic < Shader::IR::NUM_GENERICS; ++generic) {
+                for (size_t component = 0; component < 4; ++component) {
+                    if (inputs.Generic(generic, component) && !outputs.Generic(generic, component)) {
+                        g_mixed_refused.fetch_add(1, std::memory_order_relaxed);
+                        throw Shader::RuntimeError(
+                            "amp: stage {} reads generic {}.{}, which stage {} does not write",
+                            index, generic, component, *previous);
+                    }
+                }
+            }
+        }
+        previous = index;
+    }
+    if (mixed) {
+        const u64 count = g_mixed_pipelines.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((count & (count - 1)) == 0) {
+            LOG_INFO(Render_Vulkan, "amp: {} pipelines with stages of both frontends, {} refused for their interfaces",
+                     count, g_mixed_refused.load(std::memory_order_relaxed));
+        }
+    }
 }
 
 template <typename Container>
@@ -900,6 +1053,12 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
 PipelineCache::~PipelineCache() {
     serialization_thread.WaitForRequests();
     ReportCacheUsage("shutdown");
+    if (Settings::CurrentProgramIsSwitch2() &&
+        VideoCommon::NativeFrontendMode() != VideoCommon::NativeFrontend::Legacy) {
+        VideoCommon::LogNativeFrontendSummary();
+        LOG_INFO(Render_Vulkan, "amp: summary: {} pipelines with stages of both frontends, {} refused for their interfaces",
+                 g_mixed_pipelines.load(), g_mixed_refused.load());
+    }
     if (host_info.nvn2_gmem_map) {
         u64 no_binding{};
         const u64 with_table{Shader::Optimization::Nvn2GmemMapShaders(&no_binding)};
@@ -1035,22 +1194,20 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             }
         }
         const bool host_device = device.IsNvnHostDevice();
+        if (host_device) {
+            host_info.max_per_stage_descriptor_samplers =
+                device.GetPhysical().GetProperties().limits.maxPerStageDescriptorSamplers;
+        }
         const bool int64 = enabled.features.shaderInt64 != VK_FALSE && profile.support_int64;
-        // Per title: on by default for Donkey Kong Bananza only (NPARK 11-16: its terrain), other Switch 2 titles translate as before.
-        // DM_NVN2_GMEM=1 turns it on for any Switch 2 title, DM_NVN2_GMEM=0 off for all
+        // GPU addresses can escape through an NVN2 buffer table even when
+        // the program has no storage descriptor for the pointed-to range.
         const char* const gmem_env = std::getenv("DM_NVN2_GMEM");
         const bool env_off = gmem_env && gmem_env[0] == '0';
-        const bool env_on = gmem_env && gmem_env[0] == '1';
-        const bool title_on = title_id == 0x040074A01BF12000ULL ||   // Donkey Kong Bananza
-                              title_id == 0x04003F40232DE000ULL ||   // Donkey Kong Bananza (KR/JP)
-                              title_id == 0x0400486024DEC000ULL ||   // Zelda: Ocarina of Time (Switch 2)
-                              title_id == 0x0400D4201C6EA000ULL ||   // Mario Tennis Fever
-                              title_id == 0x0400569027BF4000ULL;     // Resident Evil 4 Gold Edition
-        host_info.nvn2_gmem_map = host_device && bda && int64 && !env_off && (title_on || env_on);
-        LOG_INFO(Render_Vulkan, "NVN2: global memory traced to no storage buffer {} (title {:016X}: {}; NVN host device {}, bridge attached {}, buffer device address {}, "
-                 "shaderInt64 {} / profile int64 {}, DM_NVN2_GMEM {}; DM_NVN2_GMEM=1 turns it on for any Switch 2 title, 0 off)",
+        host_info.nvn2_gmem_map = host_device && bda && int64 && !env_off;
+        LOG_INFO(Render_Vulkan, "NVN2: global memory traced to no storage buffer {} (title {:016X}, NVN host device {}, bridge attached {}, buffer device address {}, "
+                 "shaderInt64 {} / profile int64 {}, DM_NVN2_GMEM {})",
                  host_info.nvn2_gmem_map ? "goes through the host's memory pool table" : "is dropped as before: the pool table is off", title_id,
-                 title_on ? "on by default" : "off by default", host_device, NvnBridge::GetDevice() != nullptr, bda,
+                 host_device, NvnBridge::GetDevice() != nullptr, bda,
                  enabled.features.shaderInt64 != VK_FALSE, profile.support_int64, gmem_env ? gmem_env : "unset");
     }
     const auto shader_dir{Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir)};
@@ -1072,7 +1229,9 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         return;
     }
     pipeline_cache_filename = VersionedCacheFile(base_dir, "vulkan");
-    if (policy.GetEffectiveMode() == Settings::VulkanBackendMode::Adreno) {
+    const bool direct_first = Settings::CurrentProgramIsSwitch2() &&
+                              VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst;
+    if (!direct_first && policy.GetEffectiveMode() == Settings::VulkanBackendMode::Adreno) {
         SeedRecipeCacheFromSiblings(base_dir, pipeline_cache_filename);
     }
     LOG_INFO(Render_Vulkan, "Vulkan recipe cache: {} (policy {:016x})",
@@ -1096,7 +1255,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     std::unordered_set<GraphicsPipelineCacheKey> queued_graphics;
     u64 duplicate_graphics_recipes{};
     std::unordered_set<ComputePipelineCacheKey> queued_compute;
+    std::unordered_map<ComputePipelineCacheKey, std::vector<VideoCommon::Nvn::StorageSignature>>
+        queued_nvn2;
     size_t duplicate_compute_recipes{};
+    size_t queued_compute_recipes{};
 
     if (device.IsKhrPipelineExecutablePropertiesEnabled()) {
         state.statistics = std::make_unique<PipelineStatistics>(device);
@@ -1105,18 +1267,36 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         ComputePipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
         if (!file) return;
-        if (!queued_compute.emplace(key).second) {
+        const bool nvn2 = Settings::CurrentProgramIsSwitch2() && env.IsNativeProgram();
+        VideoCommon::Nvn::StorageSignature signature;
+        if (nvn2) {
+            signature = VideoCommon::Nvn::StorageSignatureOf(env);
+            auto& variants = queued_nvn2[key];
+            if (std::ranges::find(variants, signature) != variants.end()) {
+                ++duplicate_compute_recipes;
+                return;
+            }
+            variants.push_back(signature);
+        } else if (!queued_compute.emplace(key).second) {
             ++duplicate_compute_recipes;
             return;
         }
 
-        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback]() mutable {
+        ++queued_compute_recipes;
+        workers.QueueWork([this, key, direct_first, nvn2, signature = std::move(signature),
+                           env_ = std::move(env), &state, &callback]() mutable {
             ShaderPools pools;
             auto pipeline{CreateComputePipeline(pools, key, env_, state.statistics.get(), false)};
             std::scoped_lock lock{state.mutex};
-            if (pipeline) {
-                const auto [entry, inserted] = compute_cache.emplace(key, std::move(pipeline));
-                if (inserted) {
+            if (pipeline && (!direct_first || !env_.IsDirectNativeProgram() || pipeline->NvnPipeline())) {
+                if (nvn2) {
+                    pipeline->nvn2_storage = std::move(signature);
+                }
+                const auto [entry, inserted] = compute_cache.try_emplace(key, std::move(pipeline));
+                if (!inserted && nvn2) {
+                    entry->second->nvn2_variants.push_back(std::move(pipeline));
+                }
+                if (inserted || nvn2) {
                     disk_compute_recipes.fetch_add(1, std::memory_order_relaxed);
                     disk_shader_environments.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1166,7 +1346,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             return;
         }
 
-        workers.QueueWork([this, key, envs_ = std::move(envs), &state, &callback]() mutable {
+        workers.QueueWork([this, key, direct_first, envs_ = std::move(envs), &state, &callback]() mutable {
             ShaderPools pools;
             boost::container::static_vector<Shader::Environment*, 5> env_ptrs;
             for (auto& env : envs_) {
@@ -1176,7 +1356,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
                                                  state.statistics.get(), false)};
 
             std::scoped_lock lock{state.mutex};
-            if (pipeline) {
+            if (pipeline && (!direct_first || pipeline->NvnPipeline() ||
+                             !std::ranges::any_of(env_ptrs, [](const auto* env) {
+                                 return env->IsDirectNativeProgram();
+                             }))) {
                 const auto [entry, inserted] = graphics_cache.emplace(key, std::move(pipeline));
                 if (inserted) {
                     disk_graphics_recipes.fetch_add(1, std::memory_order_relaxed);
@@ -1199,7 +1382,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
              "Vulkan recipe normalization: {} equivalent graphics recipes skipped before build, {} unique graphics recipes queued",
              duplicate_graphics_recipes, queued_graphics.size());
     LOG_INFO(Render_Vulkan, "Compute recipe normalization: {} duplicates skipped, {} unique queued",
-             duplicate_compute_recipes, queued_compute.size());
+             duplicate_compute_recipes, queued_compute_recipes);
 
     std::unique_lock lock{state.mutex};
     callback(VideoCore::LoadCallbackStage::Build, 0, state.total);
@@ -1209,7 +1392,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     workers.WaitForRequests(stop_loading);
     ReportCacheUsage(stop_loading.stop_requested() ? "load_cancelled" : "loaded");
     LOG_INFO(Render_Vulkan, "cachever: {} of {} cached pipelines built before the title in {} ms ({} graphics, {} compute recipes queued)", state.built, state.total,
-             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - prebuild_start).count(), queued_graphics.size(), queued_compute.size());
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - prebuild_start).count(), queued_graphics.size(), queued_compute_recipes);
     if (host_info.nvn2_gmem_map) {
         u64 no_binding{};
         const u64 with_table{Shader::Optimization::Nvn2GmemMapShaders(&no_binding)};
@@ -1275,6 +1458,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 
     // Layer passthrough generation for devices without VK_EXT_shader_viewport_index_layer
     Shader::IR::Program* layer_source_program{};
+    // amp rescue: the stages the direct frontend translated
+    std::array<bool, Maxwell::MaxShaderProgram> direct_stages{};
 
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
         const bool is_emulated_stage = layer_source_program != nullptr &&
@@ -1283,6 +1468,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             auto topology = MaxwellToOutputTopology(key.state.topology);
             programs[index] = GenerateGeometryPassthrough(pools.inst, pools.block, host_info,
                                                           *layer_source_program, topology);
+            // amp rescue: the generated stage copies its source's interface, so it counts as its source's frontend
+            direct_stages[index] = direct_stages[static_cast<size_t>(layer_source_program - programs.data())];
             continue;
         }
         if (key.unique_hashes[index] == 0) {
@@ -1305,14 +1492,23 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             return nullptr;
         }
         const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
-        Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
+        // amp rescue (NXN1X_AMPERE=rescue): a Switch 2 program the lowering refused has no
+        // Maxwell code to follow; the direct frontend translates it
+        std::optional<Shader::Maxwell::Flow::CFG> cfg;
+        if (!env.IsDirectNativeProgram()) {
+            cfg.emplace(env, pools.flow_block, cfg_offset, index == 0);
+        }
+        const auto translate = [&] {
+            return cfg ? TranslateProgram(pools.inst, pools.block, env, *cfg, host_info)
+                       : VideoCommon::TranslateDirectNative(pools.inst, pools.block, env, host_info, profile);
+        };
         if (!uses_vertex_a || index != 1) {
             // Normal path
-            programs[index] = TranslateProgram(pools.inst, pools.block, env, cfg, host_info);
+            programs[index] = translate();
         } else {
             // VertexB path when VertexA is present.
             auto& program_va{programs[0]};
-            auto program_vb{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
+            auto program_vb{translate()};
             programs[index] = MergeDualVertexPrograms(program_va, program_vb, env, host_info);
         }
 
@@ -1323,7 +1519,42 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         if (programs[index].info.requires_layer_emulation) {
             layer_source_program = &programs[index];
         }
+        direct_stages[index] = !cfg.has_value();
     }
+    if (Settings::CurrentProgramIsSwitch2() && device.IsNvnHostDevice()) {
+        // The replay fills one set for all stages. The Vulkan device may
+        // allow a much larger set than the payload used by the NVN bridge.
+        std::array<Shader::IR::Program*, Maxwell::MaxShaderProgram> active{};
+        size_t count{};
+        u32 implicit{};
+        for (size_t i = uses_vertex_a && uses_vertex_b ? 1 : 0; i < programs.size(); ++i) {
+            if (key.unique_hashes[i] == 0 &&
+                !(layer_source_program && i == static_cast<u32>(Maxwell::ShaderType::Geometry))) {
+                continue;
+            }
+            auto& program = programs[i];
+            if (i == 1 && (program.info.is_mesh || program.info.is_task)) {
+                ++implicit;
+            }
+            active[count++] = &program;
+        }
+        auto limits = host_info;
+        limits.max_per_stage_resources =
+            std::min<u32>(limits.max_per_stage_resources, NVN_EDEN_PAYLOAD_ENTRIES);
+        Shader::Optimization::LimitSharedStageSampledTextureArrays(
+            std::span{active.data(), count}, limits, implicit);
+    }
+    if (!uses_vertex_a && uses_vertex_b && !key.unique_hashes[2] && !key.unique_hashes[3] &&
+        Settings::CurrentProgramIsSwitch2() && device.IsNvnHostDevice() &&
+        VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst &&
+        envs.front()->IsNativeProgram()) {
+        const size_t next = programs[4].blocks.empty() ? 5 : 4;
+        if (!programs[next].blocks.empty() && (direct_stages[1] || direct_stages[next])) {
+            ResolveNativeVertexInputs(envs.front()->SPH(), programs[1], programs[next]);
+        }
+    }
+
+    CheckMixedStageInterfaces(programs, direct_stages);
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<vk::ShaderModule, Maxwell::MaxShaderStage> modules;
     const auto varying_pack{MakeVaryingPack(programs, key, device)};
@@ -1435,7 +1666,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         ++env_index;
 
         const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
-        Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
+        if (!env.IsDirectNativeProgram()) {
+            Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
+        }
         env.Dump(hash, key.unique_hashes[index]);
     }
     LOG_ERROR(Render_Vulkan, "{}", exception.what());
@@ -1457,7 +1690,9 @@ catch (const std::exception& exception) {
         LOG_CRITICAL(Render_Vulkan, "PIPELINE_EXCEPTION stage={} shader={:#016x}", index,
                      key.unique_hashes[index]);
         const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
-        Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
+        if (!env.IsDirectNativeProgram()) {
+            Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
+        }
         env.Dump(hash, key.unique_hashes[index]);
     }
     return nullptr;
@@ -1475,29 +1710,86 @@ void PipelineCache::QueueNvnRecipe(std::span<const char> key, std::span<const Ge
 
 GraphicsPipeline* PipelineCache::NvnGraphicsPipeline(
     const GraphicsPipelineCacheKey& key, std::span<VideoCommon::GenericEnvironment* const> envs) {
-    std::scoped_lock lock{nvn_mutex};
+    const bool concurrent = Settings::CurrentProgramIsSwitch2();
+    // The predicate lives in this cache. condition_variable_any permits separate
+    // cache instances to wait with their own nvn_mutex.
+    static std::condition_variable_any published;
+    std::unique_lock lock{nvn_mutex};
     S22KeyNote('N', key);   // s22
-    auto [it, is_new] = graphics_cache.try_emplace(key);
-    if (!is_new) {
-        return it->second.get();
+    // A null entry reserves the key while its owner is building. A waiter must
+    // look it up again after waking: insertion can rehash and failure erases it.
+    for (;;) {
+        auto [it, inserted] = graphics_cache.try_emplace(key);
+        if (inserted) {
+            break;
+        }
+        if (!concurrent || it->second) {
+            return it->second.get();
+        }
+        published.wait(lock);
     }
+    bool committed = false;
+    SCOPE_EXIT {
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        if (!committed) {
+            graphics_cache.erase(key);
+        }
+        if (concurrent) {
+            published.notify_all();
+        }
+    };
     runtime_graphics_requests.fetch_add(1, std::memory_order_relaxed);
     nvn_graphics_requests.fetch_add(1, std::memory_order_relaxed);
     boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> shader_envs;
     for (VideoCommon::GenericEnvironment* const env : envs) {
         shader_envs.push_back(env);
     }
-    nvn_pools.ReleaseContents();
-    try {
-        it->second = CreateGraphicsPipeline(nvn_pools, key, shader_envs, nullptr, true);
-    } catch (...) {   // a non-shader exception (the Maxwell path's is caught only in diagnostics builds)
-        graphics_cache.erase(it);
-        throw;
+    const bool check_direct = Settings::CurrentProgramIsSwitch2() &&
+        VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst &&
+        std::ranges::any_of(envs, [](const auto* env) { return env->IsDirectNativeProgram(); });
+    // Respect the NVN draw path's opt-out from unoptimized pipelines.
+    const char* const quick = check_direct ? std::getenv("DM_VK_QUICK_PIPE") : nullptr;
+    const bool parallel = !quick || *quick != '0';
+    // Keep translation scratch private to each replay thread just as disk
+    // compilation uses private pools. No cache iterators survive the unlock.
+    ShaderPools* pools = &nvn_pools;
+    if (concurrent) {
+        static thread_local ShaderPools local_pools;
+        pools = &local_pools;
+        lock.unlock();
     }
-    if (!it->second) {
-        graphics_cache.erase(it);
+    pools->ReleaseContents();
+    auto created = CreateGraphicsPipeline(*pools, key, shader_envs, nullptr, parallel);
+    if (check_direct) {
+        // Validate a real handle before publishing or serializing the direct recipe.
+        // NvnQuickPipeline also returns the optimized handle if the worker won.
+        auto* const pipeline = created.get();
+        const bool ready = pipeline && parallel && pipeline->NvnQuickPipeline();
+        if (pipeline && parallel && !ready) {
+            // A timeout is not a build failure. The worker still owns a reference
+            // to this object, so it cannot be erased for fallback until it finishes.
+            while (!pipeline->NvnWaitForBuild()) {
+                LOG_WARNING(Render_Vulkan, "Still waiting for NVN graphics pipeline {:#016x}", key.Hash());
+            }
+        }
+        const bool valid = pipeline && (ready || pipeline->NvnPipeline());
+        VideoCommon::NoteNativePipeline(key.Hash(), valid,
+            created ? "graphics driver build" : "graphics translation or stage interface");
+        if (!valid) {
+            return nullptr;
+        }
+    }
+    if (!created) {
         return nullptr;
     }
+    if (concurrent) {
+        lock.lock();
+    }
+    auto* const result = created.get();
+    graphics_cache.find(key)->second = std::move(created);
+    committed = true;
     if (!pipeline_cache_filename.empty()) {
         boost::container::static_vector<const VideoCommon::GenericEnvironment*,
                                         Maxwell::MaxShaderProgram>
@@ -1508,28 +1800,62 @@ GraphicsPipeline* PipelineCache::NvnGraphicsPipeline(
         }
         QueueNvnRecipe({reinterpret_cast<const char*>(&key), sizeof(key)}, env_ptrs);
     }
-    return it->second.get();
+    return result;
 }
 
 ComputePipeline* PipelineCache::NvnComputePipeline(const ComputePipelineCacheKey& key,
                                                    VideoCommon::GenericEnvironment& env) {
     std::scoped_lock lock{nvn_mutex};
     auto [it, is_new] = compute_cache.try_emplace(key);
+    const bool nvn2 = Settings::CurrentProgramIsSwitch2() && env.IsNativeProgram();
     if (!is_new) {
-        return it->second.get();
+        auto* const head = it->second.get();
+        if (!nvn2 || !head || VideoCommon::Nvn::MatchesStorage(head->nvn2_storage, env)) {
+            return head;
+        }
+        for (const auto& variant : head->nvn2_variants) {
+            if (VideoCommon::Nvn::MatchesStorage(variant->nvn2_storage, env)) {
+                return variant.get();
+            }
+        }
     }
     runtime_compute_requests.fetch_add(1, std::memory_order_relaxed);
     nvn_compute_requests.fetch_add(1, std::memory_order_relaxed);
+    const bool check_direct = Settings::CurrentProgramIsSwitch2() && env.IsDirectNativeProgram() &&
+        VideoCommon::NativeFrontendMode() == VideoCommon::NativeFrontend::DirectFirst;
     nvn_pools.ReleaseContents();
+    std::unique_ptr<ComputePipeline> made;
     try {
-        it->second = CreateComputePipeline(nvn_pools, key, env, nullptr, true);
+        // A live NVN2 buffer specialization is requested by the dispatch
+        // that immediately consumes it. Complete this cache miss inline:
+        // handing it to a worker races the bridge's bounded build wait.
+        const bool required_now = nvn2 && !env.nvn2_buffer_fetches.empty();
+        made = CreateComputePipeline(nvn_pools, key, env, nullptr, !check_direct && !required_now);
     } catch (...) {
-        compute_cache.erase(it);
+        if (is_new) compute_cache.erase(it);
         throw;
     }
-    if (!it->second) {
-        compute_cache.erase(it);
+    if (check_direct) {
+        const bool valid = made && made->NvnPipeline();
+        VideoCommon::NoteNativePipeline(key.unique_hash, valid,
+            made ? "compute driver build" : "compute translation");
+        if (!valid) {
+            if (is_new) compute_cache.erase(it);
+            return nullptr;
+        }
+    }
+    if (!made) {
+        if (is_new) compute_cache.erase(it);
         return nullptr;
+    }
+    if (nvn2) {
+        made->nvn2_storage = VideoCommon::Nvn::StorageSignatureOf(env);
+    }
+    auto* const result = made.get();
+    if (is_new) {
+        it->second = std::move(made);
+    } else {
+        it->second->nvn2_variants.push_back(std::move(made));
     }
     if (!pipeline_cache_filename.empty()) {
         if (!env.CanBeSerialized()) {
@@ -1538,7 +1864,7 @@ ComputePipeline* PipelineCache::NvnComputePipeline(const ComputePipelineCacheKey
         }
         QueueNvnRecipe({reinterpret_cast<const char*>(&key), sizeof(key)}, std::array<const GenericEnvironment*, 1>{&env});
     }
-    return it->second.get();
+    return result;
 }
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline() {
@@ -1611,7 +1937,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 // starts ahead of the rest; Adreno, like Apple's GPUs, starts workgroups in no order, so entries appended before the reset were lost, a different few each
 // rebuild. The guarded stores leave the shader and the host makes them before each dispatch (gfx_vk_eden.inc eden_first_stores). Matched on the IR Eden makes
 // (_xfer/bak85/ir/nvn2_ir_2ce9071c2f22d74f.txt): `If (LogicalNot(INotEqual(INeg32(LocalInvocationId.x), ShiftLeftLogical32(WorkgroupId.x, #k))))` bodies holding only
-// address arithmetic and `WriteStorage32 #b, (cbuf address [+ #c]) - (cbuf address & ~3), value`, value a constant or a Phi taking a constant from a guarded
+// address arithmetic and `WriteStorage32 #b, (cbuf address [+ #c]) - aligned SSBO base, value`, value a constant or a Phi taking a constant from a guarded
 // body. Anything else under the guard leaves the shader as it is (logged). Only for the shaders the IR was read for, on NVN2 host boots (NXN1X_NVN2_HOST, set at
 // the boot's path decision); DM_NVN2_FIRST_STORE=0 off. 0823b08c2027a38d (2D guard, an address through a Phi) and 649e36162cad9e79 (refused by the record) are not taken
 namespace {
@@ -1774,7 +2100,8 @@ bool FsAddrLo(const Shader::IR::Value& v, u32& ci, u32& co, int depth = 0) {
     return any;
 }
 // Moves the stores out of the program; returns them (empty: the program is unchanged), why says what refused it
-std::vector<NvnFirstStore> FirstStorePass(Shader::IR::Program& program, std::string& why) {
+std::vector<NvnFirstStore> FirstStorePass(Shader::IR::Program& program, u64 ssbo_alignment,
+                                          std::string& why) {
     using Shader::IR::AbstractSyntaxNode;
     using Shader::IR::Opcode;
     std::vector<NvnFirstStore> out;
@@ -1783,6 +2110,12 @@ std::vector<NvnFirstStore> FirstStorePass(Shader::IR::Program& program, std::str
         why = "not a compute shader with a flat or 2D local size";
         return {};
     }
+    // Match StorageOffset's descriptor base. The store itself is still a 4-byte word.
+    if (!std::has_single_bit(ssbo_alignment) || ssbo_alignment > UINT32_MAX) {
+        why = "invalid storage buffer alignment";
+        return {};
+    }
+    const u32 base_mask = ~(static_cast<u32>(ssbo_alignment) - 1U);
     const std::array<u32, 3> wg = program.workgroup_size;
     std::vector<const Shader::IR::Block*> bodies;
     auto& list = program.syntax_list;
@@ -1828,12 +2161,16 @@ std::vector<NvnFirstStore> FirstStorePass(Shader::IR::Program& program, std::str
             }
             u32 b{};
             if (!FsImm(inst.Arg(0), b) || b >= sb.size()) { why = "a store to a storage buffer not named by an immediate"; return {}; }
-            // offset = (address.lo [+ #c]) - (address.lo & ~3), the address from the buffer's own constant buffer words
+            // The host writes at the original address + c, without the descriptor padding.
             Shader::IR::Inst* const sub = FsInst(inst.Arg(1), Opcode::ISub32);
             Shader::IR::Inst* const msk = sub ? FsInst(sub->Arg(1), Opcode::BitwiseAnd32) : nullptr;
             u32 mask{}, mci{}, mco{};
             Shader::IR::Inst* const mg = msk ? FsInst(msk->Arg(0), Opcode::GetCbufU32) : nullptr;
-            if (!mg || !FsImm(msk->Arg(1), mask) || mask != 0xfffffffcu || !FsImm(mg->Arg(0), mci) || !FsImm(mg->Arg(1), mco)) { why = "a store offset not of the aligned-address form"; return {}; }
+            if (!mg || !FsImm(msk->Arg(1), mask) || mask != base_mask ||
+                !FsImm(mg->Arg(0), mci) || !FsImm(mg->Arg(1), mco)) {
+                why = "a store offset not of the aligned-address form";
+                return {};
+            }
             u32 ci{}, co{}, c = 0;
             if (!FsAddrLo(sub->Arg(0), ci, co)) {
                 Shader::IR::Inst* const add = FsInst(sub->Arg(0), Opcode::IAdd32);
@@ -1888,7 +2225,11 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     const auto s67c_ms = [](S67Clock::time_point a, S67Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto s67c_t0 = S67Clock::now();
 
-    Shader::Maxwell::Flow::CFG cfg{env, pools.flow_block, env.StartAddress()};
+    // amp rescue: a Switch 2 program the lowering refused has no Maxwell code to follow
+    std::optional<Shader::Maxwell::Flow::CFG> cfg;
+    if (!env.IsDirectNativeProgram()) {
+        cfg.emplace(env, pools.flow_block, env.StartAddress());
+    }
 
     // Dump it before error.
     if (Settings::values.dump_guest_shaders) {
@@ -1899,7 +2240,9 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     const auto storage = device.IsNvnHostDevice()
         ? VideoCommon::Nvn::OotFoliageStorage(Settings::GetCurrentProgramID(), key.unique_hash)
         : Shader::Maxwell::ComputeStorageBufferLayout{};
-    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info, storage)};
+    auto program{cfg ? TranslateProgram(pools.inst, pools.block, env, *cfg, host_info, storage)
+                     : VideoCommon::TranslateDirectNative(pools.inst, pools.block, env, host_info,
+                                                          profile, storage.base, storage.count)};
     if (storage.count) {
         LOG_INFO(Render_Vulkan, "OoT foliage compute {:016x}: {} storage buffers at c0+{:#x}",
                  key.unique_hash, storage.count, storage.base);
@@ -1908,7 +2251,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     std::vector<NvnFirstStore> first_stores;   // bak86
     if (FsOn() && FsWanted(key.unique_hash)) {
         std::string why;
-        first_stores = FirstStorePass(program, why);
+        first_stores = FirstStorePass(program, host_info.min_ssbo_alignment, why);
         if (first_stores.empty()) {
             LOG_ERROR(Render_Vulkan, "[RED] first_store: compute shader {:016x}: left as it is ({}): its first-invocation race stays", key.unique_hash, why);   // bak87: RED
         } else {
@@ -1948,6 +2291,20 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         return nullptr;
     }
     const auto s67c_t3 = S67Clock::now();   // pcache1: before SPIR-V
+    if (Settings::CurrentProgramIsSwitch2() && device.IsNvnHostDevice()) {
+        auto limits = host_info;
+        limits.max_per_stage_resources =
+            std::min<u32>(limits.max_per_stage_resources, NVN_EDEN_PAYLOAD_ENTRIES);
+        std::array active{&program};
+        Shader::Optimization::LimitSharedStageSampledTextureArrays(active, limits, 0);
+    }
+    if (std::ranges::any_of(program.info.image_descriptors, [](const auto& desc) {
+            return desc.is_atomic64;
+        }) && !device.GetLoadedExtensions().contains(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
+        LOG_ERROR(Render_Vulkan, "64-bit image atomics unavailable for compute {:#016x}",
+                  key.unique_hash);
+        return nullptr;
+    }
     std::vector<u32> code{EmitSPIRV(profile, program)};
 #if NXN1X_DIAGNOSTICS
     if (ShaderRecord::Enabled()) [[unlikely]] {
@@ -2002,6 +2359,10 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     if (!first_stores.empty()) {   // bak86: the host makes them before each dispatch of this pipeline
         std::scoped_lock lock{g_fs_mutex};
         g_fs_map[made.get()] = std::move(first_stores);
+    } else {
+        // A new pipeline can reuse the address of a pipeline from a previous cache.
+        std::scoped_lock lock{g_fs_mutex};
+        g_fs_map.erase(made.get());
     }
     return made;
 

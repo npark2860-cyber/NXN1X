@@ -21,6 +21,24 @@ int main() {
             assert(cadence.Multiplier(120,5)==1);
         }
     }
+    for (auto gap : {278ms, 729ms, 739ms, 684ms}) {
+        OriginalCadence active{};
+        for (unsigned i = 0; i <= 30; ++i)
+            active.Observe(i + 1, OriginalCadence::Clock::time_point{} + nanoseconds(i * 1000000000LL / 30));
+        auto normal = active, lost = active, paused = active;
+        normal.Observe(32, normal.last + gap);
+        lost.ObserveFixed(33, lost.last + gap);
+        paused.ObserveFixed(32, paused.last + 1s);
+        assert(normal.fps == 0 && lost.fps == 0 && paused.fps == 0);
+        active.ObserveFixed(32, active.last + gap);
+        assert(active.intervals == 0 && active.Multiplier(60, 1) == 2);
+        for (unsigned i = 0; i < 20; ++i)
+            active.ObserveFixed(33 + i, active.last + 50ms);
+        assert(active.fps == 20 && active.Multiplier(60, 3) == 3);
+        OriginalCadence cold{};
+        cold.ObserveFixed(1, active.last);
+        assert(cold.fps == 0);
+    }
     using Vulkan::NvnStreamline::OpticalCadence;
     for (const unsigned native : {20u, 29u, 30u, 43u, 60u, 90u}) {
         OpticalCadence plan;

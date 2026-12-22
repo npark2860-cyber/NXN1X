@@ -35,6 +35,16 @@ public:
         last_acquired_pts = pts;
     }
 
+    // The client gave back the image holding pts: its own clock has reached that pts by now.
+    // Xenoblade 3 holds the first frame 0.57 s (until its audio starts); a clock started at the
+    // first acquire stayed that far ahead and dropped 17 of every 18 frames.
+    void Released(s64 now, u64 pts) {
+        const s64 released_offset = now - static_cast<s64>(pts);
+        if (offset && released_offset > *offset) {
+            offset = released_offset;
+        }
+    }
+
     // The pts the movie's audio has reached, unless the client hasn't acquired a frame yet or for
     // a while (paused; the next acquire restarts the clock).
     std::optional<u64> Due(s64 now, s64 pause_end) const {

@@ -14,7 +14,9 @@
 // Bayonetta 3 (Witch-Time runtime/nvn_vk_fsr.c, GPL-3, read for the frame's layout only): its scene draws have an HDR colour target (R11G11B10F or
 // RGBA16F) of the depth's size and the camera as c3 of the vertex stage (floats 0-15 view, 16-31 projection, 32-47 view-projection, rows; the
 // projection's row 3 is 0, 0, -1, 0); the depth is z/w itself (0..1); the scene ends at the first draw that samples that colour (the first bloom
-// downsample or the tonemap). The two titles differ in the profile below (policy fg_camera: 1 TotK, 2 Bayonetta 3).
+// downsample or the tonemap). The titles differ in the profile below (policy fg_camera: 1 TotK, 2 Bayonetta 3, 3 TotK Switch 2 Edition).
+// TotK's Switch 2 Edition keeps the same frame: the camera block c4 of 0x940 bytes with the view-projection at float 12, the light pass with the
+// D32F scene depth, a quarter-wide pass after it. Its dynamic resolution has a wider range (profile 3: wide_range).
 // Policy fg_camera (nvnh_policy.c), NXN1X_FG_CAMERA=0 off (live). Only while frame generation collects (nvn_fg_collecting)
 enum { FGC_DEPTH, FGC_MOTION, FGC_NIMG, FGC_SCENE_MIN_W = 640 };
 typedef struct {
@@ -27,15 +29,18 @@ typedef struct {
     int depth_gl;        // 1: OpenGL clip depth (depth = z/w * 0.5 + 0.5); 0: depth = z/w
     int one_colour;      // 1: the arming pass has exactly one colour target and a D32F depth; 0: colour 0 HDR of the depth's size, any depth
     int end_by_sample;   // 1: the scene ends at a draw sampling its colour; 0: at a pass at most a quarter as wide
+    int wide_range;      // 1: the dynamic resolution goes below 60 % of the widest scene: any depth wider than half the widest arms; 0: one at least 60 % as wide
 } fgc_profile;
-static const fgc_profile k_fgc_prof[3] = {
-    {"none", 0, 0, 0, 0, 0, 0, 0, 0},
-    {"Zelda: Tears of the Kingdom", 1, 0x940, 112, 12, 0, 1, 1, 0},
-    {"Bayonetta 3", 0, 0, 192, 32, 1, 0, 0, 1},
+enum { FGC_NPROF = 4 };
+static const fgc_profile k_fgc_prof[FGC_NPROF] = {
+    {"none", 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {"Zelda: Tears of the Kingdom", 1, 0x940, 112, 12, 0, 1, 1, 0, 0},
+    {"Bayonetta 3", 0, 0, 192, 32, 1, 0, 0, 1, 0},
+    {"Zelda: Tears of the Kingdom (Switch 2)", 1, 0x940, 112, 12, 0, 1, 1, 0, 1},
 };
 static const fgc_profile *fgc_prof(void) {
     const int v = nvnh_opt(NVNH_OPT_FG_CAMERA);
-    return &k_fgc_prof[v >= 1 && v <= 2 ? v : 1];
+    return &k_fgc_prof[v >= 1 && v < FGC_NPROF ? v : 1];
 }
 static const VkFormat k_fgc_fmt[FGC_NIMG] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT};
 static struct {
@@ -329,10 +334,12 @@ static void fgc_draw(void) {
     if (kind == 1 || kind == 2) fgc_note_camera();
     // the light target with the scene depth: this frame's depth. Another pass of that shape at half the scene's size (800x448 RGBA16F, 11-29 run) took it
     // 21 times: only a depth at least 60 % as wide as the widest so far arms (the dynamic resolution goes down to 80 %), and a wider one later in
-    // the frame takes over
+    // the frame takes over. The Switch 2 Edition's scene goes from 2560 down to 1480 wide (57.8 %): there any depth wider than half the widest arms
+    // (the half-size pass is never wider than that)
     const uint32_t dw = S.rt_dep.d.width;
     if (kind == 2 && dw > g_fgc.scene_max) g_fgc.scene_max = dw;
-    if (kind == 2 && dw * 10 >= g_fgc.scene_max * 6 && (g_fgc.arm_frame != g_tex_frame || dw > g_fgc.arm_w)) {
+    const int wide_enough = fgc_prof()->wide_range ? dw * 2 > g_fgc.scene_max : dw * 10 >= g_fgc.scene_max * 6;
+    if (kind == 2 && wide_enough && (g_fgc.arm_frame != g_tex_frame || dw > g_fgc.arm_w)) {
         g_fgc.arm_frame = g_tex_frame;
         g_fgc.dep = S.rt_dep;
         g_fgc.arm_col = vk_tex_peek(&S.rt_col[0]);

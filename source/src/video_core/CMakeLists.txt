@@ -455,6 +455,8 @@ if (TARGET nvn_host)
         renderer_vulkan/nvn_bridge_device.h
         renderer_vulkan/nvn_display.cpp
         renderer_vulkan/nvn_display.h
+        renderer_vulkan/nx2_vk_bypass.cpp
+        renderer_vulkan/nx2_vk_bypass.h
         vulkan_common/nvn_memory_coordinator.cpp
         vulkan_common/nvn_memory_coordinator.h
         vulkan_common/nvn_memory_ledger.h

@@ -307,7 +307,7 @@ void LowerGeometryPassthrough(const IR::Program& program, const HostTranslateInf
 // map enables, in attribute order (system values, then generics).
 void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32, 136>& lines) {
     const auto& c{sph.vtg.omap_systemc};
-    if (c.clip_distances != 0 || c.point_sprite_s != 0 || c.point_sprite_t != 0 ||
+    if (c.point_sprite_s != 0 || c.point_sprite_t != 0 ||
         c.fog_coordinate != 0 || c.tessellation_eval_point_u != 0 ||
         c.tessellation_eval_point_v != 0 || c.instance_id != 0 || c.vertex_id != 0) {
         throw NotImplementedException("Mesh outputs past the generic attributes");
@@ -324,6 +324,16 @@ void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32,
                 lines.push_back(static_cast<u32>(IR::Attribute::Generic0X) + generic * 4 + element);
             }
         }
+    }
+    // Clip distance bits follow the enabled generic components in the ISBE buffer.
+    for (u32 bit = 0; bit < 8; ++bit) {
+        if ((c.clip_distances & (1U << bit)) == 0) {
+            continue;
+        }
+        if (lines.size() == lines.capacity()) {
+            throw NotImplementedException("Too many mesh output components");
+        }
+        lines.push_back(static_cast<u32>(IR::Attribute::ClipDistance0) + bit);
     }
 }
 
@@ -436,6 +446,9 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
                                               program.mesh.topology, shader_a);
             }
             AddMeshLines(env.SPH(), program.mesh.vertex_lines);
+            if (env.MeshPrimitiveHeader().vtg.omap_systemc.clip_distances != 0) {
+                throw NotImplementedException("Per-primitive mesh clip distances");
+            }
             AddMeshLines(env.MeshPrimitiveHeader(), program.mesh.primitive_lines);
         }
         break;
@@ -448,6 +461,9 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     // Replace instructions before the SSA rewrite
     if (!normalized_host_info.support_float64) {
         Optimization::LowerFp64ToFp32(program);
+    } else if (env.IsNativeProgram()) {
+        // Only Switch 2 programs lowered to Maxwell need the Ampere rounding correction.
+        Optimization::LowerDirectedRounding(program);
     }
     if (!normalized_host_info.support_float16) {
         Optimization::LowerFp16ToFp32(program);
@@ -465,9 +481,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::PositionPass(env, program);
     Optimization::BlitConstantsPass(env, program);
 
-    Optimization::GlobalMemoryToStorageBufferPass(env, program, normalized_host_info);
-    Optimization::GeometryCompactionPass(program, normalized_host_info);
-    Optimization::TexturePass(env, program, normalized_host_info);
+    Optimization::ResolveMemoryAndTextures(env, program, normalized_host_info);
 
     if (Settings::values.resolution_info.active) {
         Optimization::RescalingPass(program);

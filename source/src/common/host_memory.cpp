@@ -421,7 +421,8 @@ public:
         Release();
     }
 
-    void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
+    void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms,
+             bool reuse_suffix) {
         AdjustMap(&virtual_offset, &length);
         // AdjustMap reports ranges outside the direct-mapped reservation as offset 0 / length 0.
         // Never forward that to Split/MapViewOfFile3: a zero-sized view maps the rest of the section.
@@ -431,7 +432,7 @@ public:
 
         std::unique_lock lock{placeholder_mutex};
         if (!IsNiechePlaceholder(virtual_offset, length)) {
-            Split(virtual_offset, length);
+            Split(virtual_offset, length, reuse_suffix);
         }
         ASSERT(placeholders.find({virtual_offset, virtual_offset + length}) == placeholders.end());
         TrackPlaceholder(virtual_offset, host_offset, length);
@@ -451,6 +452,8 @@ public:
         }
 
         std::scoped_lock lock{placeholder_mutex};
+        // Partial unmaps, coalescing and private leases can all change reservation boundaries.
+        reserved_suffixes.clear();
         noread_ranges.subtract(boost::icl::interval<size_t>::right_open(virtual_offset, virtual_offset + length));   // bak84: no mapping, no protection left
 
         // Unmap until there are no more placeholders. Private NCE leases must preserve the exact
@@ -737,8 +740,24 @@ private:
         }
     }
 
-    void Split(size_t virtual_offset, size_t length) {
+    // Exact [begin, end) offsets left by successful splits, under placeholder_mutex.
+    // Separate heap allocators can consume several reservations in interleaved order.
+    std::map<size_t, size_t> reserved_suffixes;
+
+    void Split(size_t virtual_offset, size_t length, bool reuse_suffix = false) {
         auto* const address = virtual_base + virtual_offset;
+        auto it = reserved_suffixes.upper_bound(virtual_offset);
+        if (it != reserved_suffixes.begin() && (--it)->second > virtual_offset) {
+            const size_t end = it->second;
+            auto suffix = reserved_suffixes.extract(it);
+            // Only consume a strict prefix. Other mappings into this interval invalidate it.
+            if (reuse_suffix && suffix.key() == virtual_offset && length < end - virtual_offset &&
+                VirtualFreeEx(process, address, length, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+                suffix.key() += length;
+                reserved_suffixes.insert(std::move(suffix));
+                return;
+            }
+        }
         MEMORY_BASIC_INFORMATION region{};
         const SIZE_T queried = VirtualQuery(address, &region, sizeof(region));
         MEMORY_BASIC_INFORMATION allocation_region{};
@@ -794,6 +813,8 @@ private:
                          "NCE_V18_SPLIT_END_FAIL addr={:#018x} length={:#x} error={} "
                          "region_end={:#018x}",
                          target_begin, length, error, region_end);
+        } else if (reuse_suffix && target_end < region_end) {
+            reserved_suffixes.emplace(virtual_offset + length, virtual_offset + (region_end - target_begin));
         }
     }
 
@@ -1324,7 +1345,13 @@ void HostMemory::Map(size_t virtual_offset, size_t host_offset, size_t length, M
         return;
     }
     nxn1x_map_ev_begin(NXN1X_MAP_EV_ADDR(virtual_offset), length);   // bak82
-    MapGenBump(); impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms); MapGenBump();
+    MapGenBump();
+#ifdef _WIN32
+    impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms, separate_heap);
+#else
+    impl->Map(virtual_offset + virtual_base_offset, host_offset, length, perms);
+#endif
+    MapGenBump();
     nxn1x_map_ev_end();
 #endif
 }

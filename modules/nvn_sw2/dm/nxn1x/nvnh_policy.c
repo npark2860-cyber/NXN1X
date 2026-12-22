@@ -26,7 +26,7 @@ typedef struct {
     const char    *name;
     nvnh_channel_t channel;
     nvnh_mode_t    mode;
-    nvnh_opt_kv_t  overrides[16];  // terminated by {.opt = NVNH_OPT_COUNT}
+    nvnh_opt_kv_t  overrides[17];  // terminated by {.opt = NVNH_OPT_COUNT}
 } nvnh_game_profile_t;
 
 #define OPT_END { NVNH_OPT_COUNT, 0 }
@@ -93,6 +93,17 @@ static const nvnh_game_profile_t g_game_profiles[] = {
 
     // ======================== Channel 2: Switch 2 (NVN2) ========================
     {
+        .id        = 0x040093D0233B0000ull,
+        .name      = "FINAL FANTASY VII REMAKE INTERGRADE",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            // Requests four 60 Hz ticks even during 30 Hz Bink playback. Keep faster requests.
+            { NVNH_OPT_MAX_PRESENT_ITV, 2 },
+            OPT_END,
+        },
+    },
+    {
         .id        = 0x040074A01BF12000ull,
         .name      = "Donkey Kong Bananza",
         .channel   = NVNH_CH_SWITCH2,
@@ -111,6 +122,9 @@ static const nvnh_game_profile_t g_game_profiles[] = {
             { NVNH_OPT_BARRIER_MODE,     3 },    // s63: a full barrier with no work since the last one left out; writes only made available
             { NVNH_OPT_WK_SECONDARY_CB,  1 },    // consecutive worker segments of one pass in one render pass (secfix: a run that cannot is recorded again as primaries)
             { NVNH_OPT_GPU_MEMCOND,      1 },    // mcond: its ~20 render conditions a frame on GPU-written memory gated on the GPU, their draws to the workers
+            { NVNH_OPT_OCC_KEYED_DEFAULT, 1 },   // Keep same-pass secondary command buffers eligible as in 2.5.
+            { NVNH_OPT_REPLAY_25,       1 },
+            { NVNH_OPT_DIRECT_FENCE_WAIT, 1 },   // Avoid a guest sleep on each frame's blocking fence wait.
             OPT_END,
         },
     },
@@ -145,6 +159,7 @@ static const nvnh_game_profile_t g_game_profiles[] = {
             { NVNH_OPT_PARALLEL_WORKERS, 4 },   // as nxn1x_gem's MKW entry and DK
             { NVNH_OPT_RENDER_COND,  1 },   // agl wraps its clears in render conditions
             { NVNH_OPT_APP_POOL_MB,  9216 },
+            { NVNH_OPT_MKW_DLAA,     1 },   // DLSS (DLAA) in place of its SMAA blend (adriadam10/mkw-recomp PR 462); NXN1X_MKW_DLAA=0 off
             OPT_END,
         },
     },
@@ -169,6 +184,19 @@ static const nvnh_game_profile_t g_game_profiles[] = {
         },
     },
     {
+        .id        = 0x0400F2C0115B6001ULL,
+        .name      = "Zelda: Tears of the Kingdom (Switch 2)",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_RENDER_COND,  1 },   // it calls SetRenderEnableConditional ("the host draws anyway"): its clears are skipped by conditional rendering, as the Switch 1 version's
+            { NVNH_OPT_OCC_S3,       1 },   // its render conditions read samples-passed reports, as Wonder's and RDR's
+            { NVNH_OPT_S56_RT_WB,    1 },   // terrain tiles written back into their storage, as the Switch 1 version
+            { NVNH_OPT_FG_CAMERA,    3 },   // DLSS-G from the scene depth and its camera block, as the Switch 1 version (gfx_vk_fg_camera.inc, profile 3)
+            OPT_END,
+        },
+    },
+    {
         .id        = 0x040015100B514001ULL,
         .name      = "Super Mario Bros. Wonder (Switch 2)",
         .channel   = NVNH_CH_SWITCH2,
@@ -176,6 +204,20 @@ static const nvnh_game_profile_t g_game_profiles[] = {
         .overrides = {
             { NVNH_OPT_RENDER_COND,  1 },   // agl, as Mario Tennis Fever: it calls SetRenderEnableConditional; drawn anyway, Mario's body and the scene came out dark
             { NVNH_OPT_OCC_S3,       1 },   // its render conditions read samples-passed reports, as Fever's (Mario a dark silhouette with the fixed value)
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x0400341027E14000ull,
+        .name      = "Stellar Blade (Switch 2)",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            // compute fa7d15f69a982266 adds atomically into a storage texel buffer: 130-190 ms a frame on imported pages, 0.54 ms on a
+            // device-local copy (12-09 runs). Hybrid converts only the chunks atomics reach; whole copy mode cost 10-13 fps
+            { NVNH_OPT_POOL_MODE,    2 },
+            // its converted chunks average 2.8 MB: compared whole at every sync they cost 38 ms a frame; write-tracked 0.4-1.0 ms with steady faults (12-10 run)
+            { NVNH_OPT_S28_UNTRACKED_MB, 0 },
             OPT_END,
         },
     },
@@ -278,6 +320,11 @@ static const char *const g_opt_names[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "oot_join_replay_present",
     [NVNH_OPT_PKG_LEVEL_UPLOAD]    = "pkg_level_upload",
     [NVNH_OPT_VS_MIRROR]           = "vs_mirror",
+    [NVNH_OPT_MKW_DLAA]            = "mkw_dlaa",
+    [NVNH_OPT_S28_UNTRACKED_MB]    = "s28_untracked_mb",
+    [NVNH_OPT_OCC_KEYED_DEFAULT]   = "occ_keyed_default",
+    [NVNH_OPT_DIRECT_FENCE_WAIT]   = "direct_fence_wait",
+    [NVNH_OPT_REPLAY_25]           = "replay_25",
 };
 
 static const char *const g_opt_env[NVNH_OPT_COUNT] = {
@@ -319,6 +366,8 @@ static const char *const g_opt_env[NVNH_OPT_COUNT] = {
     [NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = "NXN1X_OOT_JOIN_REPLAY_PRESENT",
     [NVNH_OPT_PKG_LEVEL_UPLOAD]    = "NXN1X_PKG_LEVEL_UPLOAD",
     [NVNH_OPT_VS_MIRROR]           = "NXN1X_VS_MIRROR",
+    [NVNH_OPT_MKW_DLAA]            = "NXN1X_MKW_DLAA",
+    [NVNH_OPT_S28_UNTRACKED_MB]    = "DM_VK_S28_UNTRACKED_MB",
 };
 
 // ---------------- Channel default builders (strictly separated) ----------------
@@ -364,6 +413,11 @@ static void policy_defaults_common(int v[NVNH_OPT_COUNT]) {
     v[NVNH_OPT_OOT_JOIN_REPLAY_PRESENT] = 0;
     v[NVNH_OPT_PKG_LEVEL_UPLOAD]    = 0;
     v[NVNH_OPT_VS_MIRROR]           = 0;
+    v[NVNH_OPT_MKW_DLAA]            = 0;
+    v[NVNH_OPT_S28_UNTRACKED_MB]    = 4;
+    v[NVNH_OPT_OCC_KEYED_DEFAULT]   = 0;
+    v[NVNH_OPT_DIRECT_FENCE_WAIT]   = 0;
+    v[NVNH_OPT_REPLAY_25]           = 0;
 }
 static void policy_defaults_sw1(int v[NVNH_OPT_COUNT]) {
     policy_defaults_common(v);

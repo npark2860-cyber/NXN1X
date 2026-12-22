@@ -18,6 +18,7 @@
 #include "nvn_fstep.h"
 #include "nvn_timestamp.h"
 #include "s46_fin.h"   // s46pc
+#include "nvn_guest_wait.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #if defined(DM_NXN1X)
@@ -99,6 +100,10 @@ static int g_log;
 static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
 // s46: the replay on a thread of its own (the block before nvnQueueSubmitCommands)
 static void s46_drain(int why);
+static _Atomic int g_event_waits, g_event_pending;
+static void ev_resume(void);
+static void ev_forget(uint64_t serial);
+static uint64_t queue_fence_ticket(const NVNqueue *q);
 static int s46_fin_queue(const void *t);   // s46pc: a texture's (tex_t) finalization queued behind the replay work (1), or 0: do it here
 uint64_t nvn_fence_now(void);
 static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns);
@@ -383,7 +388,21 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
     }
 #endif
 }
-NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) { return (NVNbufferAddress)((const pool_t *)p)->mem; }
+NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
+    const pool_t *pool = (const pool_t *)p;
+#if defined(DM_NXN1X)
+    // Shaders can dereference a published pool address without creating an
+    // NVNbuffer. SHADER_CODE pools can also hold data addressed by shaders.
+    // Virtual pools are covered by the page mappings instead.
+    if (dm_sdk_ounce() && !(pool->flags & (NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS |
+            NVN_MEMORY_POOL_FLAGS_PHYSICAL |
+            NVN_MEMORY_POOL_FLAGS_VIRTUAL))) {
+        extern void vk_pool_publish_address(uint64_t, uint64_t);
+        vk_pool_publish_address((uintptr_t)pool->mem, pool->size);
+    }
+#endif
+    return (NVNbufferAddress)pool->mem;
+}
 
 // ---------- Descriptor pools ----------
 // One ID space per pool. In NVN a texture or sampler ID indexes the pool the command buffer has bound (SetTexturePool / SetSamplerPool), and two pools may use the same IDs. The replay keeps
@@ -996,12 +1015,13 @@ static void acq_ensure_present_returned(uint64_t id);
 static void s46_queue_wait_acq(uint64_t id);
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
-    (void)q;
     sync_t *so = (sync_t *)s;
-    const uint64_t fv = nvn_fence_now();
+    // GateDrainHostWork passes no queue after draining the host replay.
+    // Queue continuations can finish in a different order from API tickets.
+    const uint64_t fv = q ? queue_fence_ticket(q) : mtl_last_fence();
     atomic_store_explicit(&so->fenced, 0u, memory_order_release);
     atomic_store_explicit(&so->fence, fv, memory_order_relaxed);
-    atomic_store_explicit(&so->fenced, 1u, memory_order_release);
+    atomic_store_explicit(&so->fenced, q ? 1u : SYNC_HOST_FENCE, memory_order_release);
     slog(c == NVN_SYNC_CONDITION_GRAPHICS_WORLD_SPACE_COMPLETE ? "QueueFenceSync world-space" : "QueueFenceSync all", s, f, fv, 0);
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
@@ -1089,8 +1109,8 @@ static void s53_present_wait(uint64_t tk) {   // before mtl_present_wait(tk)
     if (!f || !tk || !s53_on() || mtl_present_done(tk)) return;
     uint64_t t0 = now_ns(), n = 0;
     while (!mtl_present_done(tk)) {
-        if (now_ns() - t0 > 100000000ull) { atomic_fetch_add(&s53_capped, 1); break; }
-        if (!f(1000000ull)) { if (!n) atomic_fetch_add(&s53_refused, 1); break; }
+        if (now_ns() - t0 > NVN_GUEST_BUDGET_NS) { atomic_fetch_add(&s53_capped, 1); break; }
+        if (!f(NVN_GUEST_SLICE_NS)) { if (!n) atomic_fetch_add(&s53_refused, 1); break; }
         n++;
     }
     if (n) { atomic_fetch_add(&s53_acq, 1); atomic_fetch_add(&s53_sleeps, n); atomic_fetch_add(&s53_ns, now_ns() - t0); }
@@ -1218,7 +1238,7 @@ static NVNsyncWaitResult s49i_nvnSyncWait(const NVNsync *s, uint64_t timeout) {
         slog(ok ? "SyncWait acquire sync: BLOCKED" : "SyncWait acquire sync: TIMEOUT", s, (long long)timeout, gf, dt / 1e6);
         return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     }
-    int (*w)(uint64_t, uint64_t) = nvn_fence_wait;   // s46: tickets (mtl_wait_acq is the same wait on Windows)
+    int (*w)(uint64_t, uint64_t) = fn == SYNC_HOST_FENCE ? mtl_wait : nvn_fence_wait;
     if (w(fv, 0)) { slog(fn == 2 ? "SyncWait acquire sync: already done" : "SyncWait queue fence: already done", s, (long long)timeout, fv, 0); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
     uint64_t t0 = now_ns(); int ok = w(fv, timeout); uint64_t dt = now_ns() - t0; atomic_fetch_add(&g_sync_ns, dt); if (fn == 2) atomic_fetch_add(&g_sync_acq_ns, dt);   // r130: @sync_acq_ms, the acquire sync's part
     slog(fn == 2 ? "SyncWait acquire sync: BLOCKED" : "SyncWait queue fence: BLOCKED", s, (long long)timeout, fv, dt / 1e6);   // the frame's blocked SyncWait time (@sync_ms)
@@ -1232,8 +1252,12 @@ NVN(nvnEventInitialize, NVNboolean, NVNevent *e, const NVNeventBuilder *b) {
     *(ev_t *)e = (ev_t){MAGIC('E', 'V', 'N', 'T'), (volatile uint32_t *)(s->pool->mem + s->off)}; return 1;
 }
 NVN(nvnEventFinalize, void, NVNevent *e) { ((ev_t *)e)->magic = 0; }
-NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { return *((const ev_t *)e)->val; }
-static void ev_signal(const ev_t *e, int mode, uint32_t v) { if (mode == NVN_EVENT_SIGNAL_MODE_ADD) *e->val += v; else *e->val = v; }
+NVN(nvnEventGetValue, uint32_t, const NVNevent *e) { return __atomic_load_n(((const ev_t *)e)->val, __ATOMIC_ACQUIRE); }
+static void ev_signal(const ev_t *e, int mode, uint32_t v) {
+    if (mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, v, __ATOMIC_RELEASE);
+    else __atomic_store_n(e->val, v, __ATOMIC_RELEASE);
+    if (atomic_load(&g_event_pending)) ev_resume();
+}
 NVN(nvnEventSignal, void, NVNevent *e, NVNeventSignalMode m, uint32_t v) { ev_signal((const ev_t *)e, m, v); }
 
 // ---------- Queue ----------
@@ -1335,13 +1359,13 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
-    s46_drain(4); pthread_mutex_lock(&g_sub_mu); mtl_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
+    s46_drain(4); pthread_mutex_lock(&g_sub_mu); ev_forget(((queue_t *)q)->serial); mtl_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
 }
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
 NVN(nvnQueueFlush, void, NVNqueue *q) { slog("QueueFlush", q, 0, mtl_last_fence(), 0); }
-NVN(nvnQueueFinish, void, NVNqueue *q) { (void)q; uint64_t t49 = s49n_begin(); nvn_fence_wait(nvn_fence_now(), ~0ull); s49n_end(S49N_FINISH, t49); }   // s46: every ticket so far
+NVN(nvnQueueFinish, void, NVNqueue *q) { uint64_t t49 = s49n_begin(); nvn_fence_wait(queue_fence_ticket(q), ~0ull); s49n_end(S49N_FINISH, t49); }
 
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
@@ -2305,11 +2329,23 @@ static uint64_t *nvn_submit_lists(int n, const NVNcommandHandle *h, uint64_t api
     return l;
 }
 static void nvn_submit_free(int n, uint64_t *l) { for (int i = 0; i < n; i++) free((void *)(uintptr_t)l[i]); free(l); }
+static void record_event(NVNcommandBuffer *c, const NVNevent *e, uint32_t op, uint32_t mode, uint32_t value) {
+    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, op, 24);
+    volatile uint32_t *word = ((const ev_t *)e)->val;
+    memcpy(p + 8, &word, 8); memcpy(p + 16, &mode, 4); memcpy(p + 20, &value, 4);
+}
+NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode m, uint32_t v) {
+#if defined(DM_NXN1X)
+    // 2.5 recorded signals but no wait records. Keep the submission intact
+    // so replay_submit uses replay_lists once, including its normal fence.
+    if (nvnh_opt(NVNH_OPT_REPLAY_25)) return;
+#endif
+    atomic_store(&g_event_waits, 1);
+    record_event(c, e, OP_WAIT_EVENT, m, v);
+}
 NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventSignalMode m, NVNeventSignalLocation loc, int flags, uint32_t v) {
     (void)loc; (void)flags;
-    uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, OP_SIGNAL_EVENT, 24);
-    const ev_t *ev = (const ev_t *)e; volatile uint32_t *val = ev->val; uint32_t mm = m;
-    memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
+    record_event(c, e, OP_SIGNAL_EVENT, m, v);
 }
 // A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
 NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
@@ -2704,6 +2740,10 @@ NVN_NOPROTO(nvnCommandBufferDrawMeshTasks, void, NVNcommandBuffer *c, int first,
 NVN_NOPROTO(nvnCommandBufferBindShadingRateImage, void, NVNcommandBuffer *c, const void *view, const void *tex) { (void)c; (void)view; (void)tex; }
 NVN_NOPROTO(nvnCommandBufferShadingRateImagePalette, void, NVNcommandBuffer *c, int first, int n, const void *entries) { (void)c; (void)first; (void)n; (void)entries; }
 NVN_NOPROTO(nvnCommandBufferSetShadingRatePaletteMode, void, NVNcommandBuffer *c, int mode) { (void)c; (void)mode; }
+// NVN2 three-dimensional work counts are produced on the GPU and have no first-task word.
+NVN_NOPROTO(nvnCommandBufferDrawMeshTasks3DIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) {
+    if (ind) rec_draw(c, (p_draw){.prim = DM_PRIM_MESH_TASKS, .instances = 1, .ind = ind, .mesh_3d = 1});
+}
 NVN_NOPROTO(nvnCommandBufferDrawMeshTasksIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) {
     rec_draw(c, (p_draw){.prim = DM_PRIM_MESH_TASKS, .instances = 1, .ind = ind});
 }
@@ -2882,15 +2922,26 @@ void dm_gfx_suspend(int on) {
 // its commit, then for its fence. The syncs a list fences are marked with the submit's ticket on the game's thread. The record ops point at programs,
 // textures, pools and queues: changing or finalizing one waits until the queue is empty.
 enum { S46_Q = 64, S46_MAP = 1024 };
-typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, wait_acq, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
+#include "nvn_event_index.h"
+typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, wait_acq, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; nvn_event_index events; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
 static void acq_ensure_present_returned(uint64_t id);
 static s46_job g_s46_q[S46_Q]; static uint64_t g_s46_head, g_s46_tail, g_s46_ptk, g_s46_pdone;   // under g_s46_mu (g_s46_ptk: the last present ticket)
 static pthread_mutex_t g_s46_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_s46_cv = PTHREAD_COND_INITIALIZER;
 static volatile int g_s46_mode; static int g_s46_started, g_s46_bad;
 static _Atomic uint64_t g_api_issued, g_s46_busy_ns, g_s46_wait_ns, g_s46_marks, g_s46_jobs, g_s46_drains[6];
-static uint64_t g_api_top; static struct { uint64_t api, f; } g_api_map[S46_MAP];   // under g_api_mu: the committed tickets' Vulkan fences
+// Under g_api_mu. An event may leave a gap while another queue keeps submitting.
+typedef struct { uint64_t api, f; } api_slot;
+static uint64_t g_api_top;
+static size_t g_api_cap = S46_MAP;
+static api_slot g_api_base[S46_MAP], *g_api_map = g_api_base;
+extern uint64_t vk_fence_done(void);
 static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_api_cv = PTHREAD_COND_INITIALIZER;
 uint64_t nvn_fence_now(void) { return atomic_load(&g_api_issued); }   // "everything submitted so far"
+static uint64_t queue_fence_ticket(const NVNqueue *q) {
+    // With event dependencies, another queue can legitimately be waiting for
+    // work this caller has yet to submit. A queue fence covers only its queue.
+    return atomic_load(&g_event_waits) ? atomic_load(&((const queue_t *)q)->last_submit) : nvn_fence_now();
+}
 // regver (Astra 11-27, Kokiri's light probe: Longshot queues texture registrations in order with the submits; NXN1X registers at once and its replay, running
 // behind, looked texture IDs up by their newest registration). gfx_vk_tex.c keeps each ID's earlier registrations with the jobs queued when each was made and
 // gives a replayed job the newest made before it was queued, through these two; they were left at the weak 0 there, so every job got the newest.
@@ -2910,46 +2961,81 @@ uint64_t nvn_replaying_job(void) { return regver_on() ? atomic_load(&g_replaying
 static void api_committed(uint64_t api, uint64_t f) {
     pthread_mutex_lock(&g_api_mu);
     slog("ticket committed", NULL, (long long)api, f, 0);
-    g_api_map[api % S46_MAP].api = api; g_api_map[api % S46_MAP].f = f; if (api > g_api_top) g_api_top = api;
-    // g_api_done: every ticket up to it committed. Commits come in ticket order (the replay thread takes its jobs in order, a synchronous submit drains it first),
-    // so a gap waits for its ticket instead of being passed by a higher one (docs/resort-ctl v4, addition 1)
     uint64_t done = atomic_load_explicit(&g_api_done, memory_order_relaxed);
-    while (done < g_api_top && g_api_map[(done + 1) % S46_MAP].api == done + 1) done++;
+    // Do not overwrite a later ticket when an earlier wait spans an entire
+    // turn of the ring, or discard a fence that has only just been submitted.
+    while (api - done > g_api_cap || g_api_map[api % g_api_cap].f > vk_fence_done()) {
+        const size_t cap = 2 * g_api_cap;
+        api_slot *map = calloc(cap, sizeof *map);
+        if (!map) die("NVN submit ticket map");
+        for (size_t i = 0; i < g_api_cap; ++i) {
+            const api_slot s = g_api_map[i];
+            if (s.api) map[s.api % cap] = s;
+        }
+        if (g_api_map != g_api_base) free(g_api_map);
+        g_api_map = map; g_api_cap = cap;
+    }
+    g_api_map[api % g_api_cap] = (api_slot){api, f};
+    if (api > g_api_top) g_api_top = api;
+    while (done < g_api_top && g_api_map[(done + 1) % g_api_cap].api == done + 1) done++;
     atomic_store_explicit(&g_api_done, done, memory_order_release);
     pthread_cond_broadcast(&g_api_cv); pthread_mutex_unlock(&g_api_mu);
 }
-static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns) {   // 1 once the ticket's commit is done on the GPU (mtl_wait's contract)
+static int nvn_fence_wait_host(uint64_t api, uint64_t timeout_ns) {   // 1 once the ticket's commit is done on the GPU (mtl_wait's contract)
     if (!api) return 1;
     uint64_t t0 = now_ns(), lim = timeout_ns > 3600ull * 1000000000ull ? 3600ull * 1000000000ull : timeout_ns, f = 0;
     pthread_mutex_lock(&g_api_mu);
     for (;;) {
-        if (g_api_top >= S46_MAP && api <= g_api_top - S46_MAP) break;   // long committed: its entry was reused, so the GPU is past it (the submission slots wait for it)
-        if (g_api_map[api % S46_MAP].api == api) { f = g_api_map[api % S46_MAP].f; break; }
+        const api_slot slot = g_api_map[api % g_api_cap];
+        if (slot.api == api) { f = slot.f; break; }
+        if (api <= atomic_load(&g_api_done)) break;   // old entry retired after GPU completion
         uint64_t el = now_ns() - t0; if (el >= lim) { pthread_mutex_unlock(&g_api_mu); return 0; }
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); uint64_t ns = (uint64_t)dl.tv_nsec + (lim - el);
+        const uint64_t remaining = lim - el;
+        const uint64_t wait = atomic_load(&g_event_pending) && remaining > NVN_GUEST_SLICE_NS ? NVN_GUEST_SLICE_NS : remaining;
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); uint64_t ns = (uint64_t)dl.tv_nsec + wait;
         dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull);
-        pthread_cond_timedwait(&g_api_cv, &g_api_mu, &dl);
+        if (pthread_cond_timedwait(&g_api_cv, &g_api_mu, &dl) && wait < remaining) {
+            pthread_mutex_unlock(&g_api_mu);
+            ev_resume();
+            pthread_mutex_lock(&g_api_mu);
+        }
     }
     pthread_mutex_unlock(&g_api_mu);
     if (!f) return 1;
     uint64_t el = now_ns() - t0; return mtl_wait(f, el >= lim ? 0 : lim - el);
 }
-static void s46_mark(const uint8_t *p, const uint8_t *end, int depth, uint64_t api) {   // the syncs a list fences get the submit's ticket (as ind_prescan walks a list; end: a piece's)
+static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns) {
+#if defined(DM_NXN1X)
+    if (timeout_ns == UINT64_MAX && nvnh_opt(NVNH_OPT_DIRECT_FENCE_WAIT))
+        return nvn_fence_wait_host(api, timeout_ns);
+#endif
+    return nvn_wait_fence_guest(api, timeout_ns, nvn_fence_wait_host, atomic_load(&s52_ksleep_fn), now_ns);
+}
+static void s46_mark_indexed(const uint8_t *p, const uint8_t *end, int depth, uint64_t api, nvn_event_index *events, const uint8_t *piece) {   // the syncs a list fences get the submit's ticket (as ind_prescan walks a list; end: a piece's)
     for (int guard = 0; guard < 1 << 22; guard++) {
         op_hdr hd;
         if (end) { if (nvn_piece_next(p, (uint64_t)(end - p), &hd) <= 0) return; }   // (the replay reports a bad one)
         else { memcpy(&hd, p, sizeof hd); if (hd.op >= OP_COUNT_ || hd.size < 8 || (hd.size & 7) || hd.size > (1u << 20)) return; }
         const uint8_t *a = p + 8;
         switch (hd.op) {
-        case OP_END: return;
-        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }   // jumpchk
-        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) s46_mark((const uint8_t *)(uintptr_t)t, NULL, depth + 1, api); break; }
-        case OP_PIECE: { p_piece pc; memcpy(&pc, a, sizeof pc); if (depth < 8) s46_mark((const uint8_t *)(uintptr_t)pc.addr, (const uint8_t *)(uintptr_t)(pc.addr + pc.len), depth + 1, api); break; }
+        case OP_WAIT_EVENT: case OP_SIGNAL_EVENT:
+            if (events && piece && hd.size == 24) nvn_event_note(events, piece, p);
+            break;
+        case OP_END:
+            if (events && piece) events->indexed = 0;
+            return;
+        case OP_JUMP: { if (events) events->indexed = 0; const uint8_t *t; memcpy(&t, a, 8); if (!dm_nvn_jump_ok(t)) return; p = t; continue; }   // jumpchk
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth < 8 && dm_nvn_call_check((const void *)(uintptr_t)t)) s46_mark_indexed((const uint8_t *)(uintptr_t)t, NULL, depth + 1, api, NULL, NULL); break; }
+        case OP_PIECE: { p_piece pc; memcpy(&pc, a, sizeof pc); if (depth < 8) s46_mark_indexed((const uint8_t *)(uintptr_t)pc.addr, (const uint8_t *)(uintptr_t)(pc.addr + pc.len), depth + 1, api, depth ? NULL : events, p); break; }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); atomic_store_explicit(&s->fenced, 0u, memory_order_release); atomic_store_explicit(&s->fence, api, memory_order_relaxed); atomic_store_explicit(&s->fenced, 1u, memory_order_release); atomic_fetch_add(&g_s46_marks, 1); break; }
         default: break;
         }
         p += hd.size;
     }
+    if (events) events->indexed = 0; // guard exhausted: replay walks the original lists
+}
+static void s46_mark(const uint8_t *p, const uint8_t *end, int depth, uint64_t api) {
+    s46_mark_indexed(p, end, depth, api, NULL, NULL);
 }
 // s46pc: the replay thread as the guest-core threads run (NXN1X: priority, the fastest cores' CPU sets, no power throttling; common/thread.cpp), and where it runs.
 // OoT 11-21 (DM_VK_ASYNC=1): the same replay took 1.5x as long on this thread as on the game's (every part alike: a slower core), it was busy the whole frame
@@ -2960,6 +3046,8 @@ static _Atomic uint64_t g_s46_fast, g_s46_slow, g_s46_finq; static _Atomic int g
 // replaydiag (DM_VK_REPLAYDIAG=1): the replay thread's time by step, ns (replay thread only; read at s46_tick): 0 waiting for a job, 1 the submission lock + mtl_prepare,
 // 2 gfx_enter, 3 mtl_sub_begin, 4 nvn_ft_poll + mtl_sub_index, 5 the lists, 6 mtl_sub_commit, 7 gfx_leave + ticket, 8 a present, 9 a texture finalization
 static uint64_t g_s46_rd[12];
+#include "nvn_event_replay.inc"
+
 static void *s46_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "dm-nvn-replay");
     if (nvnh_replay_thread_hook) nvnh_replay_thread_hook();
@@ -2982,26 +3070,10 @@ static void *s46_main(void *arg) {
             S46RD(1);
             gfx_enter();
             S46RD(2);
-            atomic_store(&g_replaying_job, j.api);   // regver
-            mtl_queue_activate(j.serial);
-            mtl_set_queue_origin_lower_left(j.ll);
-            nvn_cap_submit(j.n, j.h);
-            mtl_sub_begin();
-            S46RD(3);
-            nvn_ft_poll();
-            mtl_sub_index(j.h, j.n);
-            S46RD(4);
-            g_nvn_fs_ticket = j.api; g_nvn_fs_skip = 1;
-            for (int i = 0; i < j.n; i++) { mtl_exec_rest(j.h + i + 1, j.n - i - 1); mtl_exec((const uint8_t *)(uintptr_t)j.h[i]); }
-            mtl_exec_rest(NULL, 0);
-            S46RD(5);
-            uint64_t f = mtl_sub_commit(); g_nvn_fs_skip = 0;
-            atomic_store(&g_replaying_job, 0);   // regver
+            replay_submit(j, 1, rd ? &tr : NULL);
             S46RD(6);
             pthread_mutex_unlock(&g_sub_mu);
             gfx_leave();
-            api_committed(j.api, f);
-            nvn_submit_free(j.n, j.h);
             S46RD(7);
         } else if (j.kind == 1) {
             gfx_enter();
@@ -3102,8 +3174,10 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
         s46_job j = {0}; j.serial = ((const queue_t *)q)->serial; j.ll = ((const queue_t *)q)->origin_ll; j.n = n > 0 ? n : 0; j.wait_acq = wait_acq;
         dm_host_mutex_lock(&g_s46_mu);
         j.api = atomic_fetch_add(&g_api_issued, 1) + 1;
+        atomic_store(&((queue_t *)q)->last_submit, j.api);
         j.h = nvn_submit_lists(j.n, h, j.api);
-        for (int i = 0; i < j.n; i++) s46_mark((const uint8_t *)(uintptr_t)j.h[i], NULL, 0, j.api);   // before the game can wait on them
+        j.events.indexed = atomic_load(&g_event_waits);
+        for (int i = 0; i < j.n; i++) s46_mark_indexed((const uint8_t *)(uintptr_t)j.h[i], NULL, 0, j.api, &j.events, NULL);   // before the game can wait on them
         s46_start(); s46_push(&j);
         pthread_mutex_unlock(&g_s46_mu);
         atomic_fetch_add(&g_nvn_ns, now_ns() - t46);
@@ -3116,18 +3190,11 @@ static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHand
     gfx_enter();
     uint64_t t0 = now_ns(), c0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), i0, y0, s0 = thr_sys_ns(); thr_counts(&i0, &y0);
     ((queue_t *)q)->submits++;
-    mtl_queue_activate(((const queue_t *)q)->serial);
-    mtl_set_queue_origin_lower_left(((const queue_t *)q)->origin_ll);
-    uint64_t s46_api = atomic_fetch_add(&g_api_issued, 1) + 1; g_nvn_fs_ticket = s46_api; g_nvn_fs_skip = 0;   // s46: this submit's ticket
-    uint64_t *l = nvn_submit_lists(n, h, s46_api);
-    nvn_cap_submit(n, l);   // DM_NVN_CAPTURE (nvn_capture.inc)
-    mtl_sub_begin();
-    nvn_ft_poll();
-    mtl_sub_index(l, n);
-    for (int i = 0; i < n; i++) { mtl_exec_rest(l + i + 1, n - i - 1); mtl_exec((const uint8_t *)(uintptr_t)l[i]); }
-    mtl_exec_rest(NULL, 0);
-    { uint64_t f46 = mtl_sub_commit(); api_committed(s46_api, f46); }
-    nvn_submit_free(n, l);
+    s46_job j = {0}; j.serial = ((const queue_t *)q)->serial; j.ll = ((const queue_t *)q)->origin_ll; j.n = n > 0 ? n : 0;
+    j.api = atomic_fetch_add(&g_api_issued, 1) + 1;
+    atomic_store(&((queue_t *)q)->last_submit, j.api);
+    j.h = nvn_submit_lists(j.n, h, j.api);
+    replay_submit(j, 0, NULL);
     pthread_mutex_unlock(&g_sub_mu);
     uint64_t dw = now_ns() - t0;
     atomic_fetch_add(&g_nvn_ns, dw); atomic_fetch_add(&g_sub_wall_ns, dw); slog("QueueSubmitCommands", q, n, mtl_last_fence(), dw / 1e6);
@@ -3159,7 +3226,6 @@ static const char *const g_nops[] = {
     "nvnCommandBufferPopDebugGroupGraphics",
     "nvnCommandBufferSetComputeWorkloadPriority",
     "nvnCommandBufferSetGraphicsWorkloadPriority",
-    "nvnCommandBufferWaitEvent",
 };
 __attribute__((constructor)) static void nvn_nops_register(void) {
     // Empty implementations overwrite the unimplemented stubs after the slot table is initialized; a misspelled name (not in main's name table) reports a failure and aborts at startup
@@ -3265,8 +3331,8 @@ static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the fi
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
 extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the UIMSG timestamps)
 // fg2x (NPARK 11-29: the games that cannot hold 60 run at 30 with frame generation to 60): NXN1X_FPS_CAP=<fps> holds the game to at most that many frames a
-// second. Each acquire waits until one frame time after the previous frame's start; a frame that ran late starts the next interval from now, so no debt builds
-// up. Frame generation's even spacing needs originals that come at a steady rate. Unset or 0: no cap
+// second. An explicit limit spaces actual starts. The automatic DLSS-G hold follows scheduled starts to avoid accumulating wake-up latency.
+// Rebase after a missed interval so long stalls cannot build up debt. An explicit zero disables both limits.
 double nvn_fg_hold_fps(void);   // nvn_streamline.cpp fghold: half the frame generation target while DLSS-G has the game's inputs, else 0
 static pthread_mutex_t g_fcap_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_fcap_step = ~0ull, g_fcap_next;
@@ -3307,7 +3373,8 @@ static int fps_cap_wait_until(uint64_t deadline, int *waited) {
     if (g_fcap_step == step) {
         const uint64_t end = now_ns();
         const uint64_t base = target > end ? target : end;
-        g_fcap_next = base + step;
+        const int keep_phase = !getenv("NXN1X_FPS_CAP") && target && end >= target && end - target < step;
+        g_fcap_next = (keep_phase ? target : base) + step;
     }
     pthread_mutex_unlock(&g_fcap_mu);
     return 1;
@@ -3338,13 +3405,19 @@ static void det_pace_init_locked(void) {
         g_det_pace = (e && atoi(e) && g_det_step) ? 1 : 0;
     }
 }
-static int defer_acq_on(void) {
+static int defer_acq_on(int active) {
     const char *e = getenv("DM_NVN_DEFER_ACQUIRE");
     const uint64_t tid = nvnh_title_id();
-    // Scope deferred WindowAcquireTexture strictly to Super Mario Bros. Wonder S2 (040015100B514001)
-    // unless explicitly overridden by DM_NVN_DEFER_ACQUIRE, preserving 054bb87 synchronous acquire
-    // pacing on Zelda: Ocarina of Time S2 (0400486024DEC000) and all other Switch 2 titles.
-    const int on = (e && *e) ? (e[0] != '0') : (tid == 0x040015100B514001ULL);
+    // A paced FG producer can prepare commands while the compositor owns
+    // an older buffer. Use the existing acquire sync to guard its first use.
+    // Keep two-buffer render fences and asynchronous replay on their own paths.
+    int on = tid == 0x040015100B514001ULL;
+    if (e && *e) {
+        on = e[0] != '0';
+    } else if (!on && active >= 3 && active <= 4 && !g_s46_mode &&
+               !getenv("NXN1X_FPS_CAP") && nvn_fg_hold_fps() > 0) {
+        on = 1;
+    }
     static uint64_t logged_tid = ~0ull;
     static int logged_on = -1;
     if (tid != logged_tid || on != logged_on) {
@@ -3606,7 +3679,7 @@ static NVNwindowAcquireTextureResult s49i_nvnWindowAcquireTexture(NVNwindow *w, 
         if (pf < af) af = pf;
     }
 
-    if (!s || !defer_acq_on()) {
+    if (!s || !defer_acq_on(nact)) {
         const uint64_t p0 = now_ns();
         int dummy = 0;
         acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
@@ -4712,6 +4785,16 @@ struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's chang
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
+// Under g_vp_mu. A scatter read normally stays in one reservation for many
+// pages. Remember its slot, never its pointer or physical page translation.
+static int g_vp_hint, g_vp_partial;
+static int vpool_first_locked(uint64_t a) {
+    if (!g_vp_partial && g_vp_hint < g_nvp) {
+        const struct vpool *v = g_vp[g_vp_hint];
+        if (a - (uintptr_t)v->base < v->size) return g_vp_hint;
+    }
+    return 0;
+}
 // NVN2 s24 guard (nxn1x/nvnh_rt.c nvnh_map_gen): moved before and after this file's own unmaps of a virtual pool's range, which do not go through HostMemory
 static _Atomic uint64_t g_vp_unmap_gen;
 uint64_t nvn_vpool_unmap_gen(void) { return atomic_load(&g_vp_unmap_gen); }
@@ -4746,6 +4829,9 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     v->pool = o; v->base = a; v->len = len; v->size = o->size;
     pthread_mutex_lock(&g_vp_mu);
     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
+    // A capped reservation can overlap another pool's logical address
+    // range. In that case retain the original first-match search order.
+    g_vp_partial += v->size > v->len;
     g_vp[g_nvp++] = v; o->vp = v;
     {
         uint64_t vlo = (uint64_t)(uintptr_t)a, vhi = vlo + o->size;
@@ -4755,6 +4841,11 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
         while (vhi > cur_hi && !atomic_compare_exchange_weak_explicit(&g_vp_max_hi, &cur_hi, vhi, memory_order_release, memory_order_relaxed)) {}
     }
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
+#if defined(DM_NXN1X)
+    // NVN2 may publish a virtual buffer address before the first mapping,
+    // including a single mapping covering the entire pool. Keep that VA.
+    if (dm_sdk_ounce()) o->vmode = 2;
+#endif
     pthread_mutex_unlock(&g_vp_mu);
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
     return a;
@@ -4765,6 +4856,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     VP_EV_BEGIN(v->base, v->len); atomic_fetch_add(&g_vp_unmap_gen, 1); munmap(v->base, v->len); atomic_fetch_add(&g_vp_unmap_gen, 1); VP_EV_END();
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
+    g_vp_partial -= v->size > v->len;
     free(v->pt); free(v->log); free(v); o->vp = NULL;
 }
 static void vpool_release(pool_t *o) { pthread_mutex_lock(&g_vp_mu); vpool_drop(o); pthread_mutex_unlock(&g_vp_mu); }
@@ -5429,7 +5521,7 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
 // NVN2 push constants: (command buffer, stage/block index, byte offset, size, data). The bytes form per-stage graphics blocks (c[24..29]) or the compute block
 // (c[24] / NVN2 compute c[0] + 0x10). Donkey Kong Bananza pushes w=0; Resident Evil 4 pushes w=0 (vertex, c[25]) and w=1 (fragment, c[29]).
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
-    if (w >= 6) { static int once; if (!once++) LOG("[RED] push constants with unexpected block %#llx (compute=%d off=%#llx size=%#llx)", (unsigned long long)w, compute, (unsigned long long)off, (unsigned long long)n); }
+    if (w >= 8) { static int once; if (!once++) LOG("[RED] push constants with unexpected block %#llx (compute=%d off=%#llx size=%#llx)", (unsigned long long)w, compute, (unsigned long long)off, (unsigned long long)n); return; }
     if (off + n > DMSH_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
     {
         static uint64_t seen[12]; static int nseen;
@@ -5581,7 +5673,15 @@ static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int 
     pthread_mutex_unlock(&g_vp_mu); return r;
 }
 static _Thread_local const void *t_rw_span;   // the dirty tracker's range of the last run (nvn_dirty_since_cached)
-static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
+static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) {
+    if (!nvn_dirty_since_cached(&t_rw_span, p, n, stamp)) return 0;
+    // vpt_walk coalesces adjacent physical pages even across tracking ranges.
+    // Subdivide only a span with no single owner. A tracked write or an
+    // untracked page still requires the upload.
+    if (t_rw_span || n <= 0x1000) return 1;
+    const uint64_t half = (n / 2) & ~0xfffull;
+    return run_written(p, half, stamp) || run_written(p + half, n - half, stamp);
+}
 static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
 static int run_any(const uint8_t *p, uint64_t n, uint64_t unused) { (void)p; (void)n; (void)unused; return 1; }
@@ -5624,10 +5724,11 @@ uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
     if (a < min_lo || a >= max_hi) return 0;
     uint64_t res = 0, run = 0;
     pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp; k++) {
+    for (int k = vpool_first_locked(a); k < g_nvp; k++) {
         const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;
         if (a < base || a - base >= v->size) continue;
+        g_vp_hint = k;
         uint64_t off = a - base, o0 = off & ~0xFFFull;
         const vpte *e = vpt_get(v, o0);
         if (e && e->phys) {
@@ -5652,16 +5753,73 @@ uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
     if (avail) *avail = run;
     return res;
 }
+// Capture one input's page bases at a single mapping instant. Do not call
+// the Vulkan pool registry under g_vp_mu. A zero page denotes a hole, not
+// a failed lookup. Return the required capacity without a partial result.
+size_t nvn_vpool_snapshot(uint64_t a, uint64_t n, uint64_t *pages, size_t capacity) {
+    if (!n || n > UINT64_MAX - a) return 0;
+    size_t count = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = vpool_first_locked(a); k < g_nvp; ++k) {
+        const struct vpool *v = g_vp[k];
+        const uint64_t off = a - (uintptr_t)v->base;
+        if (off >= v->size) continue;
+        if (n > v->size - off) break;
+        g_vp_hint = k;
+        count = 1 + (((off & 4095) + n - 1) >> 12);
+        if (count <= capacity) {
+            const uint64_t first = off & ~4095ull;
+            for (size_t j = 0; j < count; ++j) {
+                const vpte *e = vpt_get(v, first + j * 4096);
+                pages[j] = e ? (uintptr_t)e->phys : 0;
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return count;
+}
+// An unchanged virtual address can still refer to data modified via a
+// physical pool. The callback only inspects this submission's write ranges.
+int nvn_vpool_written(uint64_t a, uint64_t n, int (*written)(uint64_t, uint64_t)) {
+    int result = 1;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp; ++k) {
+        const struct vpool *v = g_vp[k];
+        const uint64_t base = (uintptr_t)v->base;
+        if (a < base || a - base >= v->size || n > v->size - (a - base)) continue;
+        uint64_t first = 0, size = 0;
+        for (uint64_t off = a - base; off < a - base + n;) {
+            const uint64_t in_page = off & 4095;
+            const vpte *e = vpt_get(v, off - in_page);
+            const uint64_t physical = e && e->phys ? (uintptr_t)e->phys + in_page : 0;
+            const uint64_t left = a - base + n - off;
+            const uint64_t bytes = left < 4096 - in_page ? left : 4096 - in_page;
+            if (physical != first + size) {
+                if (size && written(first, size)) goto done;
+                first = physical;
+                size = 0;
+            }
+            if (physical) size += bytes;
+            off += bytes;
+        }
+        result = size && written(first, size);
+        break;
+    }
+done:
+    pthread_mutex_unlock(&g_vp_mu);
+    return result;
+}
 int nvn_in_vpool(uint64_t a) {
     uint64_t min_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_acquire);
     uint64_t max_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_acquire);
     if (a < min_lo || a >= max_hi) return 0;
     int hit = 0;
     pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp; k++) {
+    for (int k = vpool_first_locked(a); k < g_nvp; k++) {
         const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;
-        if (a >= base && a - base < v->size) { hit = 1; break; }
+        if (a >= base && a - base < v->size) { g_vp_hint = k; hit = 1; break; }
     }
     pthread_mutex_unlock(&g_vp_mu);
     return hit;

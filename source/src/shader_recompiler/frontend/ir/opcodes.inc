@@ -598,3 +598,6 @@ OPCODE(DPdxFine,                                            F32,            F32,
 OPCODE(DPdyFine,                                            F32,            F32,                                                                            )
 OPCODE(DPdxCoarse,                                          F32,            F32,                                                                            )
 OPCODE(DPdyCoarse,                                          F32,            F32,                                                                            )
+// NVN2 bound 64-bit image reduction. Append to preserve existing opcode numbers.
+OPCODE(BoundImageAtomicUMax64,                              U64,            U32,            Opaque,         U64,                                            )
+OPCODE(ImageAtomicUMax64,                                   U64,            Opaque,         Opaque,         U64,                                            )

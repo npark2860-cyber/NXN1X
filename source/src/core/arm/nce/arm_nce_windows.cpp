@@ -43,6 +43,8 @@
 #if NXN1X_DIAGNOSTICS
 #include <algorithm>
 #include <bit>
+#include <functional>
+#include <vector>
 #include <fmt/format.h>
 #endif
 #include "core/arm/nce/windows_cross_thread_break.h"
@@ -80,6 +82,9 @@ namespace Core {
 namespace NCE {
 extern std::atomic<std::uint64_t> g_tebfix3_bind_other, g_tebfix3_x18_other;   // windows_nce_transition.cpp (tebfix5: counted, printed here)
 void WindowsNceRefreshGuestStackBounds(GuestContext& guest) noexcept;   // nceresume R8 (defined below, called by windows_x18_fallback_runner.cpp)
+#if NXN1X_DIAGNOSTICS
+void LogX18Sites() noexcept;   // windows_x18_fallback_runner.cpp: every x18 instruction run on the slow path, by site
+#endif
 }
 
 namespace {
@@ -1110,6 +1115,58 @@ struct StackFaultTotals {
     std::atomic<u64> last_depth{};
 };
 StackFaultTotals g_stack_fault{};
+
+// Guest BRK traps by site (Galaxy 12-11: brk climbed to 8193 by 25 s; which sites, and which path served them). Fixed open-addressed
+// table, lock-free; the top sites print with NCE_STACK_FAULT. Map a pc to its module with the NSO_LAYOUT lines.
+enum TrapPath : u32 { TrapRedirect, TrapEmulated, TrapX18Redirect, TrapX18Unserved, TrapGuestAbort, TrapHostSeam, TrapPaths };
+constexpr std::array<const char*, TrapPaths> TrapPathNames{"redirect", "emulated", "x18-redirect", "x18-unserved", "guest-abort",
+                                                           "host-seam"};
+constexpr std::size_t TrapSiteSlots = 1024;
+constexpr std::size_t TrapSitesShown = 16;
+struct TrapSite {
+    std::atomic<u64> pc{};
+    std::atomic<u64> count{};
+    std::atomic<u32> path{};
+    std::atomic<u32> insn{};   // the original instruction, when the path knows it
+};
+std::array<TrapSite, TrapSiteSlots> g_trap_sites{};
+std::atomic<u64> g_trap_sites_full{};
+
+void NoteTrapSite(u64 pc, TrapPath path, u32 insn) noexcept {
+    for (std::size_t probe = 0; probe < TrapSiteSlots; ++probe) {
+        TrapSite& site = g_trap_sites[((pc >> 2) + probe) % TrapSiteSlots];
+        u64 expected = 0;
+        if (site.pc.load(std::memory_order_relaxed) == pc ||
+            site.pc.compare_exchange_strong(expected, pc, std::memory_order_relaxed) || expected == pc) {
+            site.count.fetch_add(1, std::memory_order_relaxed);
+            site.path.store(path, std::memory_order_relaxed);
+            if (insn != 0) {
+                site.insn.store(insn, std::memory_order_relaxed);
+            }
+            return;
+        }
+    }
+    g_trap_sites_full.fetch_add(1, std::memory_order_relaxed);
+}
+
+void LogTrapSites() noexcept {
+    std::vector<std::pair<u64, std::size_t>> used;
+    for (std::size_t i = 0; i < TrapSiteSlots; ++i) {
+        const u64 count = g_trap_sites[i].count.load(std::memory_order_relaxed);
+        if (count != 0) {
+            used.emplace_back(count, i);
+        }
+    }
+    std::sort(used.begin(), used.end(), std::greater<>{});
+    std::string text;
+    for (std::size_t k = 0; k < used.size() && k < TrapSitesShown; ++k) {
+        const TrapSite& site = g_trap_sites[used[k].second];
+        text += fmt::format(" [pc {:#x} x{} {} insn {:08x}]", site.pc.load(std::memory_order_relaxed), used[k].first,
+                            TrapPathNames[site.path.load(std::memory_order_relaxed)], site.insn.load(std::memory_order_relaxed));
+    }
+    LOG_INFO(Render_Vulkan, "NCE_TRAP_SITES sites={} untracked={}:{}", used.size(), g_trap_sites_full.load(std::memory_order_relaxed), text);
+}
+
 std::atomic<u64> g_stack_fault_pending_sp{};
 std::atomic<u64> g_stack_fault_pending_depth{};
 constexpr std::size_t FirstFaultRecords = 8;
@@ -1289,6 +1346,8 @@ void LogDeferredNceFaults() noexcept {
                  get(t.switched), get(t.tight), get(t.over), get(t.max_depth),
                  room_or_none(t.min_room_stack), room_or_none(t.min_room_other),
                  last_where != nullptr ? last_where : "none", get(t.last_depth));
+        LogTrapSites();
+        Core::NCE::LogX18Sites();
     }
 }
 
@@ -1520,6 +1579,31 @@ static void CrashRingRecord(u32 phase, u32 result, const EXCEPTION_POINTERS* e, 
     }
 #endif
 }
+
+#if NXN1X_DIAGNOSTICS
+// illcall (diagnostic builds only): Galaxy 0400FD8022DAA000 dies in its printf-style logger calling a hook the game set to a non-code address
+// (main text 0x5e8ee0). To name the message and its caller, an illegal instruction the handler cannot emulate leaves crash-ring notes (phase 3,
+// result 0x111..0x114; no logging in the handler): x0..x2, three frame-chain return addresses, and 48 bytes at x0.
+static void CrashNoteIllegalCaller(const EXCEPTION_POINTERS* e, const ARM64_NT_CONTEXT& c, Kernel::KProcess* process) {
+    auto& memory = process->GetMemory();
+    const auto read64 = [&memory](u64 address) -> u64 {
+        if (!memory.IsValidVirtualAddressRange(address, sizeof(u64))) return 0;
+        u64 value{};
+        std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+        return value;
+    };
+    CrashRingRecord(3, 0x111, e, c.X[0], c.X[1], c.X[2]);
+    std::array<u64, 3> returns{};
+    u64 fp = c.Fp;
+    for (std::size_t k = 0; k < returns.size() && fp != 0; ++k) {
+        returns[k] = read64(fp + 8);
+        fp = read64(fp);
+    }
+    CrashRingRecord(3, 0x112, e, returns[0], returns[1], returns[2]);
+    CrashRingRecord(3, 0x113, e, read64(c.X[0]), read64(c.X[0] + 8), read64(c.X[0] + 16));
+    CrashRingRecord(3, 0x114, e, read64(c.X[0] + 24), read64(c.X[0] + 32), read64(c.X[0] + 40));
+}
+#endif
 
 // tebfix5 (11-20): one rule for the TEB stack bounds, by SP alone. Replaces tebfix2 (refit when the PC is not in an image) and tebfix4 (and when
 // the PC is in the asm ranges that run on a guest SP), which classified by PC and needed a new exception for each resume path found:
@@ -1943,6 +2027,9 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
         const auto& post_handlers = process->GetPostHandlers();
         if (const auto redir = post_handlers.find(NCE::X18SitePatcher::RedirectKey(context.Pc));
             redir != post_handlers.end()) {
+#if NXN1X_DIAGNOSTICS
+            NoteTrapSite(context.Pc, TrapRedirect, 0);
+#endif
             context.Pc = redir->second;
             context.X[18] = reinterpret_cast<u64>(NtCurrentTeb());
             ContinueChecked(exception, context);   // nceresume R3
@@ -1957,7 +2044,13 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
             context.Pc, process->GetPostHandlers()).has_value()) {
         // rangefb: a system register access or SVC trapped because no patch area reaches it, run here
         const u32 orig_insn = *NCE::WindowsX18FallbackTrap::FindOriginalInstruction(context.Pc, process->GetPostHandlers());
+#if NXN1X_DIAGNOSTICS
+        const u64 trap_pc = context.Pc;
+#endif
         if (EmulateTrappedSystemInstruction(orig_insn, context, *guest, *params)) {
+#if NXN1X_DIAGNOSTICS
+            NoteTrapSite(trap_pc, TrapEmulated, orig_insn);
+#endif
             context.X[18] = reinterpret_cast<u64>(NtCurrentTeb());
             ContinueChecked(exception, context);   // nceresume R3
         }
@@ -1966,10 +2059,16 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
             exception, *guest, process->GetPostHandlers());
         if (redirected) {
             NCE::Stats::Add(NCE::Stats::RedirectX18Trap);
+#if NXN1X_DIAGNOSTICS
+            NoteTrapSite(trap_pc, TrapX18Redirect, orig_insn);
+#endif
             context.X[18] = reinterpret_cast<u64>(NtCurrentTeb());
             ContinueChecked(exception, context);   // nceresume R3
         }
         params->lock.store(SpinLockUnlocked, std::memory_order_release);
+#if NXN1X_DIAGNOSTICS
+        NoteTrapSite(trap_pc, TrapX18Unserved, orig_insn);
+#endif
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -1988,6 +2087,9 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
 
         params->lock.store(SpinLockLocked, std::memory_order_release);
         NCE::Stats::Add(NCE::Stats::RedirectVehBreakpoint);
+#if NXN1X_DIAGNOSTICS
+        NoteTrapSite(context.Pc, breakpoint_pc_is_guest ? TrapGuestAbort : TrapHostSeam, 0);
+#endif
         // Save guest state for a breakpoint at a real guest PC so diagnostics and any debugger see
         // the faulting instruction instead of the PC of the previous host transition.
         NCE::WindowsNceTransition::RedirectToHost(context, *guest, breakpoint_pc_is_guest,
@@ -2030,6 +2132,9 @@ static LONG WindowsNceVectoredExceptionHandlerImpl(PEXCEPTION_POINTERS exception
             ContinueChecked(exception, context);   // nceresume R3
         }
         NoteForLater(g_note_illegal, context.Pc, context.Sp, 0, instruction);   // tebfix5: printed by LogTebFitCounters (no logging in the handler)
+#if NXN1X_DIAGNOSTICS
+        CrashNoteIllegalCaller(exception, context, process);   // illcall
+#endif
     }
 
     if (NCE::WindowsExceptionContext::IsAccessViolation(*exception->ExceptionRecord)) {

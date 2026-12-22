@@ -52,8 +52,19 @@ struct Frame {
     VkFormat override_format{};
     VkDescriptorSet hdr_desc_set{};
     VkImageView hdr_bound_view{};
+    VkDescriptorSet hudless_hdr_desc_set{};
+    VkImageView hudless_hdr_bound_view{};
+    u32 hudless_hdr_width{};
+    u32 hudless_hdr_height{};
+    VkFormat hudless_hdr_format{VK_FORMAT_UNDEFINED};
+    vk::Image hudless_hdr_image;
+    vk::ImageView hudless_hdr_view;
+    vk::Framebuffer hudless_hdr_fb;
     u64 nvn_fg_ticket{}, nvn_original_ticket{};
     std::array<u32, 4> nvn_fg_region{}; // top, left, width, height in final color
+    // mkhl: this frame's picture without the HUD, composited as the frame (RendererVulkan::DrawHudless), for DLSS-G (0: none)
+    u64 hudless_image{}, hudless_view{}, hudless_sl_view{};
+    u32 hudless_format{}, hudless_usage{}, hudless_flags{};
 };
 
 class PresentManager {
@@ -165,7 +176,6 @@ private:
     std::atomic<VkResult> failure{VK_SUCCESS};
     std::jthread present_thread;
     bool blit_supported;
-    bool storage_supported;
     bool use_present_thread;
     std::size_t image_count{};
 
@@ -174,6 +184,7 @@ private:
     vk::DescriptorSetLayout hdr_descriptor_layout;
     vk::PipelineLayout hdr_pipeline_layout;
     vk::RenderPass hdr_render_pass;
+    vk::RenderPass hdr_hudless_render_pass;
     vk::ShaderModule hdr_vert_shader;
     vk::ShaderModule hdr_frag_shader;
     vk::Pipeline hdr_pipeline;

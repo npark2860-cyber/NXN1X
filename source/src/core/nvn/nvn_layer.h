@@ -7,6 +7,7 @@
 
 #include <functional>   // NVN2 output (SetNx2Compose)
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "common/common_types.h"
@@ -155,5 +156,29 @@ void ClearNx2Compose(u64 owner);
 struct NativeImage { u8* mem; u64 size; u32 width, height, pitch; int gob_h; };
 u64 SetNx2NativeImages(std::function<bool(u32 handle, NativeImage& out)> lookup);
 void ClearNx2NativeImages(u64 owner);
+
+// ---- Switch 2 Vulkan bypass (video_core/renderer_vulkan/nx2_vk_bypass.cpp) ----
+// A Switch 2 game that ships NVIDIA's Vulkan driver (Super Mario Galaxy: subsdk2 defines vkCreateInstance) calls it instead of NVN. The gate
+// takes over every vk* definition of that module, and the bypass sends the calls to the host's Vulkan driver on NXN1X's device.
+// Extra gate entries: a name, a host function the bypass sets, and whether it runs in the S gate (it waits). Indices stay for the process
+constexpr size_t GateExtraMax = 1024;
+// The index of name, added on first use (GetProcAddr of a name no module defines). GateExtraMax when the gate is not built or full
+size_t GateExtraIndex(std::string_view name, bool slow);
+size_t GateExtraCount();
+std::string GateExtraName(size_t index);
+// What guest code calls for extra index (its H or S entry)
+void* GateExtraEntry(size_t index);
+void GateExtraSetFn(size_t index, void* fn);
+// The bypass took a call: a frame now is not a sign of a non-NVN game (OnFrame)
+void GateNoteExtraUsed();
+// Inside an S-gate call: wait ns as a guest-kernel sleep (the core runs other threads meanwhile). False elsewhere (nothing waited)
+bool GateKernelSleep(u64 ns);
+// Inside an H-gate call: the guest SP at the call (stack arguments past x7 are there). 0 elsewhere
+u64 GateGuestSp();
+// Bypass presents: frames whose ticket has this bit go back to the hook (SetExternalOutputDone) instead of the host NVN layer
+constexpr u64 ExternalTicketBit = u64{1} << 62;
+void SetExternalOutputDone(void (*done)(u64 ticket));
+// Composes a bypass present as an NVN2 present (nx2:vi2 session); given back at once when no session composes
+void PushExternalFrame(const OutputFrame& frame);
 
 } // namespace Core::NvnLayer

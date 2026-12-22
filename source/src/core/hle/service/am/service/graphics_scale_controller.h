@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/nx2_graphics_scale.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/service.h"
@@ -29,15 +30,16 @@ private:
     // The reply is 12 bytes; only the first word (the scale) is known. The other two used to be
     // left to the message buffer's leftovers.
     Result GetCurrentGraphicsScale(Out<u32> out_scale, Out<u32> out_unknown1, Out<u32> out_unknown2) {
-        LOG_WARNING(Service_AM, "(STUBBED) called, returning 10");
-        *out_scale = 10;
+        const bool docked = Settings::CurrentProgramIsSwitch2() && Settings::IsDockedMode();
+        const u32 index = docked ? Settings::nx2_docked_graphics_scale.GetValue() : 0;
+        *out_scale = 10 * (index + 1);
+        LOG_INFO(Service_AM, "docked={} scale={}", docked, *out_scale);
         *out_unknown1 = 0;
         *out_unknown2 = 0;
         R_SUCCEED();
     }
 
-    // nn::oe::SetGraphicsScaleChangedNotificationEnabled(bool). The scale never changes here, so
-    // there is nothing to notify.
+    // nn::oe::SetGraphicsScaleChangedNotificationEnabled(bool). The preference is boot-only.
     Result SetGraphicsScaleChangedNotificationEnabled(bool enabled) {
         LOG_INFO(Service_AM, "called, enabled={}", enabled);
         R_SUCCEED();

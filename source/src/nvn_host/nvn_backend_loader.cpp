@@ -79,6 +79,7 @@ struct BackendDispatchTable {
     void (*nvnh_policy_set_channel)(nvnh_channel_t){};
     void (*nvnh_present_done)(uint64_t){};
     void (*nvnh_res_info)(unsigned[3]){};
+    int (*nvnh_native_fg_x2)(){};
     void (*nvnh_set_core_state)(int (*)(int*)){};
     void (*nvnh_set_defer_call)(nvnh_defer_fn){};
     void (*nvnh_set_defer_pending)(int (*)(void)){}; // Optional (SW2 only)
@@ -361,6 +362,9 @@ bool SelectAndLoad(bool is_switch2) {
     ok &= BindSymbol(mod, "nvnh_policy_set_channel", t.nvnh_policy_set_channel);
     ok &= BindSymbol(mod, "nvnh_present_done", t.nvnh_present_done);
     ok &= BindSymbol(mod, "nvnh_res_info", t.nvnh_res_info);
+    if (desired == BackendKind::Switch2) {
+        BindSymbol(mod, "nvnh_native_fg_x2", t.nvnh_native_fg_x2, false);
+    }
     ok &= BindSymbol(mod, "nvnh_set_core_state", t.nvnh_set_core_state);
     ok &= BindSymbol(mod, "nvnh_set_defer_call", t.nvnh_set_defer_call);
     ok &= BindSymbol(mod, "nvnh_set_defer_pending", t.nvnh_set_defer_pending, false);
@@ -603,6 +607,9 @@ void nvnh_present_done(uint64_t n) {
     if (Core::NvnBackend::IsLoaded() && g_api.nvnh_present_done) {
         g_api.nvnh_present_done(n);
     }
+}
+int nvnh_native_fg_x2() {
+    return Core::NvnBackend::IsLoaded() && g_api.nvnh_native_fg_x2 && g_api.nvnh_native_fg_x2();
 }
 void nvnh_res_info(unsigned out[3]) {
     if (Core::NvnBackend::IsLoaded() && g_api.nvnh_res_info) {

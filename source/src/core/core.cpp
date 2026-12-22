@@ -514,7 +514,12 @@ struct System::Impl {
         SetShuttingDown(true);
         Common::ADPF::Shutdown();
 
-        is_powered_on = false;
+        // HLE skips writing IPC replies once power is off. Switch 2 callers can still
+        // resume with a successful SVC result until SuspendEmulation has returned.
+        const bool switch2 = Settings::CurrentProgramIsSwitch2();
+        if (!switch2) {
+            is_powered_on = false;
+        }
         Core::Sv1::StopWatchdog();   // combined1120: its threads hold this system
         Core::NvnLayer::OnShutdown();
         exit_locked = false;
@@ -526,6 +531,9 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
+        if (switch2) {
+            is_powered_on = false;
+        }
         Core::NvnLayer::DrainHostWork();
         kernel.CloseServices();
         kernel.ShutdownCores();

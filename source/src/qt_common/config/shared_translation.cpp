@@ -13,6 +13,7 @@
 #include <memory>
 #include <utility>
 #include <QCoreApplication>
+#include "common/nx2_shader_setting.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/settings_setting.h"
@@ -265,6 +266,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Preserves uniform data needed by queued draws to prevent objects from moving or "
               "disappearing when the game reuses their memory. Enabled by default.\n"
               "Changes apply the next time a game starts; the current game is unchanged."));
+    translations->emplace(
+        Settings::nx2_direct_shaders.Id(),
+        std::pair{tr("Use direct shader translation for Switch 2 (experimental)"),
+                  tr("Try direct Ampere translation first. Incompatible shaders and pipelines "
+                     "use the Maxwell path. Uses a separate cache. Applies on next game launch.")});
     INSERT(Settings, use_vulkan_driver_pipeline_cache, tr("Use Vulkan pipeline cache"),
            tr("Enables GPU vendor-specific pipeline cache.\nThis option can improve shader loading "
               "time significantly in cases where the Vulkan driver does not store pipeline cache "

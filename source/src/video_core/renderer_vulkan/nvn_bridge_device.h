@@ -29,6 +29,9 @@ void FinishShutdown(VkResult idle_result);
 /// nullptr outside RendererVulkan's lifetime.
 const Device* GetDevice();
 Scheduler* GetScheduler();
+/// The instance the device was made on and its vkGetInstanceProcAddr (the Switch 2 Vulkan bypass resolves the host's functions with them).
+VkInstance GetInstance();
+PFN_vkGetInstanceProcAddr GetInstanceProcAddr();
 PipelineCache* GetPipelineCache();
 
 /// The program the pipeline cache loaded its disk resources for (RasterizerVulkan::LoadDiskResources); 0 before that.

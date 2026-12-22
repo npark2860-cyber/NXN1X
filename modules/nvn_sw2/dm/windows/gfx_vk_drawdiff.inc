@@ -75,7 +75,39 @@ static void dd_nvn_uniform(dd_record *record, unsigned stage, unsigned bank,
         if (pool && size && size != VK_WHOLE_SIZE) dd_queries_for_buffer(record, shader, bank, address, size, data, data ? size : 0);
         else *queries_known = 0;
     }
-    if (!data) dd_note(record, "constant buffer contents unavailable at replay");
+    if (!data) {
+        dd_note(record, "constant buffer contents unavailable at replay");
+        // Diagnostic (TotK S2 dark title background, 12-08): why this binding could not be read, and the game's first bytes there
+        const uint64_t at = slot ? slot->addr : 0;
+        const int gpu_pending = at && size && size != VK_WHOLE_SIZE ? vk_gpu_pending(at, size) : -1;
+        const int sub_gw = at && size && size != VK_WHOLE_SIZE ? vk_sub_gw_overlaps(at, size) : -1;
+        const int is_pool_buf = pool && !dbuf && entry->buffer.buffer == pool->buf;
+        char head[33] = "-";
+        if (pool && at >= pool->lo && at + 16 <= pool->hi && pool->zero_copy) {
+            for (unsigned i = 0; i < 16; i++) snprintf(head + 2 * i, 3, "%02x", ((const uint8_t *)(uintptr_t)at)[i]);
+        }
+        char why[384];
+        snprintf(why, sizeof why,
+                 "cbuf %u:c%u unread: size %llu (limit %u), %s, slot address %#llx, descriptor %s offset %llu; pool %s (chunk %#llx-%#llx dl %d zero_copy %d synced %d noncoh %d); "
+                 "GPU write pending %d, written in this submission %d; head %s",
+                 shader, bank, (unsigned long long)size, 65536 + 256, dbuf ? "descriptor buffer" : "buffer descriptor", (unsigned long long)at,
+                 dbuf ? "address" : is_pool_buf ? "is its pool buffer" : "another buffer", (unsigned long long)(dbuf ? va : entry->buffer.offset),
+                 pool ? "found" : "NONE", (unsigned long long)(pool ? pool->lo : 0), (unsigned long long)(pool ? pool->hi : 0),
+                 pool ? pool->dl : -1, pool ? pool->zero_copy : -1, pool ? pool->synced : -1, pool ? pool->noncoh : -1, gpu_pending, sub_gw, head);
+        dd_note(record, why);
+        // In the same run: arm the existing watches on the first GPU-written binding found, so the frames after the capture log who writes it
+        // (inline update / copy / shader write, DM_VK_UBD_WATCH) and the words the reading shader gets against memory (DM_VK_UBO_LOG)
+        static int armed;
+        if (!armed && at && gpu_pending > 0 && S.sh[stage]) {
+            armed = 1;
+            char watch[64], ubolog[64];
+            snprintf(watch, sizeof watch, "%llx#400", (unsigned long long)at);
+            snprintf(ubolog, sizeof ubolog, "%016llx#40", (unsigned long long)S.sh[stage]->key);
+            setenv("DM_VK_UBD_WATCH", watch, 1);   // setenv bumps dm_env_gen, so x_read takes both at the next submission
+            setenv("DM_VK_UBO_LOG", ubolog, 1);
+            VKLOG("drawdiff: armed %s and %s (c%u read by shader %016llx, GPU-written in the capture)", watch, ubolog, bank, (unsigned long long)S.sh[stage]->key);
+        }
+    }
     free(padded);
 }
 

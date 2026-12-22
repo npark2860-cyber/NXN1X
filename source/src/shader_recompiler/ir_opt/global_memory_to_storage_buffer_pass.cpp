@@ -50,6 +50,7 @@ struct StorageInst {
     StorageBufferAddr storage_buffer;
     IR::Inst* inst;
     IR::Block* block;
+    bool split_address{};
 };
 
 /// Bias towards a certain range of constant buffers when looking for storage buffers
@@ -1754,6 +1755,12 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
         .storage_buffer{*storage_buffer},
         .inst = &inst,
         .block = &block,
+        // A computed table entry can yield a pointer that competes with
+        // the direct cbuf address on another path. Record that join before
+        // any load is rebased, while Origins can still see both sources.
+        .split_address = native && env.ShaderStage() == Stage::Compute &&
+                         !IsGlobalMemoryWrite(inst) && IsRuntimeRoutable(inst) &&
+                         Origins(low_addr, info.origins).split,
     });
     return true;
 }
@@ -1819,14 +1826,99 @@ struct IdBound {
     }
 };
 
+/// One path through the predicated loads of a native compute pointer table.
+/// Only follow structured two-way merges outside loops. Repeated predicates must
+/// select the same incoming value throughout one address computation.
+struct RawStorePath {
+    const TrackingConditions& conditions;
+    std::vector<TrackingConditions::Predicate> choices;
+    std::optional<IR::Value> split;
+    const IR::Inst* record{};
+    const IR::Inst* low_sum{};
+    bool high_word{};
+    u32 bank{}, shift{}, count_offset{};
+
+    IR::Value Resolve(IR::Value value) {
+        for (u32 depth = 0; depth < 64 && !value.IsImmediate(); ++depth) {
+            const IR::Inst* phi = value.InstRecursive();
+            if (phi->GetOpcode() != IR::Opcode::Phi || phi->NumArgs() != 2) break;
+            const auto owner = conditions.owners.find(phi);
+            if (owner == conditions.owners.end() || !conditions.loops.contains(owner->second) ||
+                conditions.loops.at(owner->second) || conditions.IsBackEdge(phi, 0) ||
+                conditions.IsBackEdge(phi, 1)) break;
+            const auto merge = conditions.merges.find(owner->second);
+            if (merge == conditions.merges.end() || merge->second.size() != 1) break;
+            const auto& branch = merge->second.front();
+            if ((phi->PhiBlock(0) == branch.header) == (phi->PhiBlock(1) == branch.header)) break;
+            const size_t bypass = phi->PhiBlock(0) == branch.header ? 0 : 1;
+            const auto [predicate, positive] = branch.condition;
+            auto taken = TrackingConditions::Constant(branch.condition);
+            if (!taken) {
+                for (const auto& [known, truth] : choices) {
+                    if (known == predicate) {
+                        taken = truth == positive;
+                        break;
+                    }
+                }
+            }
+            if (!taken) {
+                split = predicate;
+                break;
+            }
+            value = phi->Arg(*taken ? 1 - bypass : bypass);
+        }
+        return value.Resolve();
+    }
+
+    std::optional<IdBound> Field(const IR::Inst& inst) {
+        if (inst.Arg(0).IsImmediate() || !inst.Arg(1).IsImmediate() || inst.Arg(1).U32() > 1)
+            return std::nullopt;
+        const auto* load = inst.Arg(0).InstRecursive();
+        if (load->GetOpcode() != IR::Opcode::GetCbufU32x2 || !load->Arg(0).IsImmediate())
+            return std::nullopt;
+        const u32 index = load->Arg(0).U32();
+        if (index < 3 || index >= 17) return std::nullopt; // exclude packed push banks
+        auto offset = Resolve(load->Arg(1));
+        u32 field = 0;
+        if (!offset.IsImmediate() && offset.InstRecursive()->GetOpcode() == IR::Opcode::IAdd32) {
+            const auto* add = offset.InstRecursive();
+            if (!add->Arg(1).IsImmediate()) return std::nullopt;
+            field = add->Arg(1).U32();
+            offset = Resolve(add->Arg(0));
+        }
+        if (offset.IsImmediate()) return std::nullopt;
+        const auto* slot = offset.InstRecursive();
+        if (slot->GetOpcode() != IR::Opcode::ShiftLeftLogical32 || !slot->Arg(1).IsImmediate() ||
+            (record && (record != slot || bank != index))) return std::nullopt;
+        record = slot;
+        bank = index;
+        shift = slot->Arg(1).U32();
+        if (shift < 3 || shift > 10) return std::nullopt;
+        if (!field) {
+            if (inst.Arg(1).U32() != unsigned(high_word)) return std::nullopt;
+            return IdBound{.base = 1};
+        }
+        if (inst.Arg(1).U32() != 0) return std::nullopt;
+        if (field < 8 || field > 255 || field % 8 || field + 8 > (1U << shift) ||
+            (count_offset && count_offset != field)) return std::nullopt;
+        count_offset = field;
+        // The group-x coefficient represents the record's unsigned scalar in this
+        // analysis only. Real workgroup IDs in the arithmetic are rejected below.
+        IdBound bound;
+        bound.coef[3] = 1;
+        return bound;
+    }
+};
+
 /// Proves where a program's stores to one storage buffer can land relative to its pointer word.
 /// Anything not provably affine in the invocation and workgroup ids with constant non-negative
 /// strides (a value loaded from memory or read from another constant buffer word, a loop-carried
 /// index, a signed or 64-bit computation) leaves the extent unknown.
 class StoreExtentAnalysis {
 public:
-    explicit StoreExtentAnalysis(StorageBufferAddr buffer_, const std::array<u32, 3>& workgroup_)
-        : buffer{buffer_}, workgroup{workgroup_} {}
+    explicit StoreExtentAnalysis(StorageBufferAddr buffer_, const std::array<u32, 3>& workgroup_,
+                                 RawStorePath* path_ = nullptr)
+        : buffer{buffer_}, workgroup{workgroup_}, path{path_} {}
 
     /// Extent of one store, merged into `extent`
     void AddStore(IR::Inst& inst, StorageWriteExtent& extent) {
@@ -1851,6 +1943,23 @@ private:
         const std::optional<IdBound> low{Evaluate(addr->value, 0)};
         if (!low || low->base != 1 || guard_failed) {
             return std::nullopt;
+        }
+        if (path) {
+            // A raw store needs both halves of the address, not just the low
+            // offset used by a rebased SSBO. Only accept the same record's high
+            // word plus the carry of this exact low-word sum.
+            const auto* address = inst.Arg(0).InstRecursive();
+            if (address->GetOpcode() == IR::Opcode::IAdd64 &&
+                address->Arg(1).U64() > 0x7fffffffU) return std::nullopt;
+            const auto sum = path->Resolve(addr->value);
+            if (sum.IsImmediate() || low->c < 0) return std::nullopt;
+            path->low_sum = sum.InstRecursive();
+            path->high_word = true;
+            memo.clear();
+            const auto high = Evaluate(addr->high, 0);
+            if (!high || high->base != 1 || high->c != 0 || guard_failed ||
+                std::ranges::any_of(high->coef, [](u64 x) { return x != 0; }))
+                return std::nullopt;
         }
         // Below zero, invocation 0's offset wraps modulo 2^32 (see IdBound).
         const s64 start{low->c + addr->imm_offset};
@@ -2066,6 +2175,27 @@ private:
     }
 
     std::optional<IdBound> EvaluateInst(const IR::Inst& inst, u32 depth) {
+        if (path) {
+            if (inst.GetOpcode() == IR::Opcode::Phi) {
+                const auto selected = path->Resolve(IR::Value{const_cast<IR::Inst*>(&inst)});
+                if (path->split || (!selected.IsImmediate() && selected.InstRecursive() == &inst))
+                    return std::nullopt;
+                return Evaluate(selected, depth + 1);
+            }
+            if (inst.GetOpcode() == IR::Opcode::CompositeExtractU32x2) return path->Field(inst);
+            if (path->high_word && inst.GetOpcode() == IR::Opcode::SelectU32) {
+                const auto flag = path->Resolve(inst.Arg(0));
+                if (!flag.IsImmediate() && flag.InstRecursive()->GetOpcode() == IR::Opcode::GetCarryFromOp &&
+                    inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == 1 &&
+                    inst.Arg(2).IsImmediate() && inst.Arg(2).U32() == 0) {
+                    const auto sum = path->Resolve(flag.InstRecursive()->Arg(0));
+                    if (!sum.IsImmediate() && sum.InstRecursive() == path->low_sum &&
+                        path->low_sum->GetOpcode() == IR::Opcode::IAdd32) return Constant(0);
+                }
+                return std::nullopt;
+            }
+            if (CbufWord(&inst)) return std::nullopt;
+        }
         if (const std::optional<StorageBufferAddr> word{CbufWord(&inst)}) {
             if (*word == buffer) {
                 return IdBound{.base = 1};
@@ -2083,7 +2213,7 @@ private:
             IdBound result;
             if (vector == IR::Opcode::LocalInvocationId) {
                 result.coef[element] = 1;
-            } else if (vector == IR::Opcode::WorkgroupId) {
+            } else if (!path && vector == IR::Opcode::WorkgroupId) {
                 result.coef[3 + element] = 1;
             } else {
                 return std::nullopt;
@@ -2217,11 +2347,61 @@ private:
 
     StorageBufferAddr buffer;
     std::array<u32, 3> workgroup;
+    RawStorePath* path;
     std::unordered_map<const IR::Inst*, std::optional<IdBound>> memo;
     std::unordered_set<const IR::Inst*> active;
     std::optional<IdBound> guard;
     bool guard_failed{};
 };
+
+/// All remaining raw stores must be accounted for, including stores from banks
+/// with no live SSBO at translation time. Never add a Vulkan binding for a slot.
+void DescribeRawStores(IR::Program& program, const TrackingConditions& conditions,
+                       StorageBufferDescriptor& desc) {
+    StorageWriteExtent extent{.bounded = true};
+    u32 banks = 0, shift = 0, field = 0;
+    for (IR::Block* block : program.post_order_blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (!IsGlobalMemory(inst) || !IsGlobalMemoryWrite(inst)) continue;
+            if (!conditions.loops.contains(block) || conditions.loops.at(block) ||
+                !conditions.scopes.contains(block)) return;
+            RawStorePath path{.conditions = conditions, .choices = {}, .split = {}};
+            for (const auto& scope : conditions.scopes.at(block))
+                path.choices.push_back(scope.condition);
+            // Bound compile cost. Any unsupported expression retains the broad fallback.
+            unsigned budget = 16;
+            const auto visit = [&](auto&& self, RawStorePath current) -> bool {
+                if (!budget) return false;
+                --budget;
+                StoreExtentAnalysis analysis{{}, program.workgroup_size, &current};
+                StorageWriteExtent store{.bounded = true};
+                analysis.AddStore(inst, store);
+                if (current.split) {
+                    for (const bool truth : {false, true}) {
+                        RawStorePath branch{.conditions = conditions, .choices = current.choices,
+                                            .split = {}};
+                        branch.choices.emplace_back(*current.split, truth);
+                        if (!self(self, std::move(branch))) return false;
+                    }
+                    return true;
+                }
+                if (!store.bounded || !current.record || (shift && shift != current.shift) ||
+                    (field && current.count_offset && field != current.count_offset)) return false;
+                shift = current.shift;
+                if (current.count_offset) field = current.count_offset;
+                banks |= 1U << (current.bank - 3);
+                MergeStorageWriteExtent(extent, store);
+                return true;
+            };
+            if (!visit(visit, std::move(path))) return;
+        }
+    }
+    if (!banks) return;
+    desc.raw_banks = static_cast<u16>(banks);
+    desc.raw_stride_log2 = static_cast<u8>(shift);
+    desc.raw_count_offset = static_cast<u8>(field);
+    desc.write_extent = extent;
+}
 
 /// Returns the offset in indices (not bytes) for an equivalent storage instruction
 IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
@@ -2351,10 +2531,18 @@ void Replace(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index,
 namespace {
 std::atomic<u64> g_nvn2_gmem_shaders{0};      // NVN2: shaders given the memory pool table descriptor (Nvn2GmemMapShaders)
 std::atomic<u64> g_nvn2_gmem_no_binding{0};   // ... and native ones with global accesses left but no free binding for it
-} // Anonymous namespace
+
+// TexturePass needs the storage binding and byte offset to trace handles. Preserve the
+// original guest address until that analysis has finished, scoped to one translation.
+struct PackedLoad {
+    IR::Inst* load;
+    IR::Opcode opcode;
+    IR::Value address;
+};
 
 void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
-                                     const HostTranslateInfo& host_info) {
+                                     const HostTranslateInfo& host_info,
+                                     std::vector<PackedLoad>& packed_loads) {
     const bool has_global_memory =
         std::ranges::any_of(program.post_order_blocks, [](const auto* block) {
             return std::ranges::any_of(block->Instructions(), IsGlobalMemory);
@@ -2458,25 +2646,54 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             .is_atomic = info.atomics.contains(storage_buffer),
         });
     }
+    // NVN2 packs push banks 24..29 in host bank 17. A pointer there can span
+    // distinct physical allocations, while the bound VkBuffer covers only the first.
+    constexpr u32 packed_push_bank = 17;
+    const bool can_map = host_info.nvn2_gmem_map && env.HasNativeInstructions() &&
+                         program.info.storage_buffers_descriptors.size() < max_ssbos;
     for (const StorageInst& storage_inst : info.to_replace) {
         const StorageBufferAddr storage_buffer{storage_inst.storage_buffer};
         const auto it{info.set.find(storage_inst.storage_buffer)};
         const IR::U32 index{IR::Value{static_cast<u32>(info.set.index_of(it))}};
         IR::Block* const block{storage_inst.block};
         IR::Inst* const inst{storage_inst.inst};
+        // Keep accesses sharing an atomic binding on the same staged allocation.
+        // NVN2 compute also packs buffer ranges in c0, immediately after the
+        // dispatch header. A direct range can cross independent imported
+        // allocations even when its virtual pages are contiguous.
+        const bool compute_range = env.ShaderStage() == Stage::Compute &&
+                                   storage_buffer.index == 0 && IsRuntimeRoutable(*inst) &&
+                                   env.nvn2_buffer_fetches.contains(
+                                       Environment::NvnC0RangeTag | storage_buffer.offset);
+        const bool mapped = can_map &&
+                            (storage_buffer.index == packed_push_bank || compute_range ||
+                             storage_inst.split_address) &&
+                            storage_buffer.indirect == ~0U && !info.atomics.contains(storage_buffer);
+        if (mapped && compute_range) {
+            program.has_mapped_compute_range = true;
+        }
+        if (mapped && IsGlobalMemoryWrite(*inst)) {
+            continue;
+        }
         const IR::U32 offset{
             StorageOffset(*block, *inst, storage_buffer, u32(host_info.min_ssbo_alignment))};
-        Replace(*block, *inst, index, offset);
+        if (mapped) {
+            const auto opcode = inst->GetOpcode();
+            const auto address = inst->Arg(0);
+            ReplaceLoad(*block, *inst, index, offset);
+            packed_loads.push_back({inst->Arg(0).InstRecursive(), opcode, address});
+        } else {
+            Replace(*block, *inst, index, offset);
+        }
     }
     // NVN2 (Switch 2 programs on NXN1X's NVN host layer): accesses still global (traced to no storage buffer, or kept global among several candidates) reach
     // the address itself through the host's pool table (the backend's DefineGlobalMemoryFunctions), as the old host's GlobalToStorage.TryGenerateRawStorageOp:
     // Donkey Kong Bananza's gsys vertex shader c9a56f796ea4a4cd resets its terrain's indirect draw records through pointers it loads from memory, and without those
     // stores the records kept instance count 0 (the terrain drew black; its README, Rendering 7)
-    if (host_info.nvn2_gmem_map && env.HasNativeInstructions() &&
-        program.info.storage_buffers_descriptors.size() < max_ssbos &&
-        std::ranges::any_of(program.post_order_blocks, [](const auto* block) {
-            return std::ranges::any_of(block->Instructions(), IsGlobalMemory);
-        })) {
+    if (can_map &&
+        (!packed_loads.empty() || std::ranges::any_of(program.post_order_blocks, [](const auto* block) {
+             return std::ranges::any_of(block->Instructions(), IsGlobalMemory);
+         }))) {
         program.info.storage_buffers_descriptors.push_back({
             .cbuf_index = GMEM_MAP_CBUF_INDEX,
             .cbuf_offset = 0,
@@ -2487,6 +2704,9 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                 return std::ranges::any_of(block->Instructions(), IsGlobalAtomic);
             }),
         });
+        if (env.ShaderStage() == Stage::Compute) {
+            DescribeRawStores(program, conditions, program.info.storage_buffers_descriptors.back());
+        }
         g_nvn2_gmem_shaders.fetch_add(1, std::memory_order_relaxed);
     } else if (host_info.nvn2_gmem_map && env.HasNativeInstructions() &&
                program.info.storage_buffers_descriptors.size() >= max_ssbos &&
@@ -2498,6 +2718,22 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
                         "they are dropped as before (further shaders counted, not logged)", env.StartAddress(),
                         program.info.storage_buffers_descriptors.size(), max_ssbos);
         }
+    }
+}
+} // Anonymous namespace
+
+void ResolveMemoryAndTextures(Environment& env, IR::Program& program,
+                              const HostTranslateInfo& host_info) {
+    std::vector<PackedLoad> packed_loads;
+    GlobalMemoryToStorageBufferPass(env, program, host_info, packed_loads);
+    GeometryCompactionPass(program, host_info);
+    TexturePass(env, program, host_info);
+    // Restore the guest address on the temporary load instead of trying to
+    // reconstruct its high bits from a rebased 32-bit offset.
+    for (const auto& [load, opcode, address] : packed_loads) {
+        load->Invalidate();
+        load->ReplaceOpcode(opcode);
+        load->SetArg(0, address);
     }
 }
 

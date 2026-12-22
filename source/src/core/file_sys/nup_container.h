@@ -55,6 +55,7 @@ public:
         u32 romfs_dir{};
         u64 meta_offset{};
         u32 meta_size{};
+        u32 supported_languages{};
 
         std::vector<u8> npdm;
         std::string title_name;

@@ -102,6 +102,15 @@ ISelfController::ISelfController(Core::System& system_, std::shared_ptr<Applet> 
 void ISelfController::GetNx2GraphicsSystemSession(HLERequestContext& ctx) {
     // nn::gsv::BootWithRemoteMemory sends TIPC on the handle this returns.
     LOG_WARNING(Service_AM, "(STUBBED) Switch 2 ISelfController::2000, returning a nx2:gsv session");
+    // Super Mario Galaxy + Super Mario Galaxy 2 only for now (NPARK's call): serve the session on
+    // a host-thread server so the per-frame GPU wait does not hold emulated core 3.
+    constexpr u64 GalaxyProgramId = 0x0400FD8022DAA000ULL;
+    if (system.GetApplicationProcessProgramID() == GalaxyProgramId) {
+        LOG_INFO(Service_AM, "nx2:gsv served on a host thread (nx2gsv)");
+        ReturnRawSessionOnHostServer(system, ctx, std::make_shared<INx2GraphicsSystemSession>(system),
+                                     "nx2gsv");
+        return;
+    }
     ReturnRawSession(system, ctx, std::make_shared<INx2GraphicsSystemSession>(system));
 }
 

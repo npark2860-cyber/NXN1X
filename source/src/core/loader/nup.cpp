@@ -61,7 +61,8 @@ std::unique_ptr<FileSys::NACP> BuildNacp(const NupContainer::PackageInfo& base,
         return nullptr;
     }
     auto nacp = std::make_unique<FileSys::NACP>();
-    nacp->raw.supported_languages = static_cast<FileSys::SupportedLanguage>(0x3FFFF);
+    nacp->raw.supported_languages = static_cast<FileSys::SupportedLanguage>(
+        base.supported_languages ? base.supported_languages : 0x3FFFF);
 
     for (const auto& [lang, name] : base.localized_titles) {
         for (const auto& slot : LanguageSlots) {
@@ -147,6 +148,10 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
 
     NupContainer::PackageInfo meta;
     meta.title_id = program.title_id;
+    meta.supported_languages = program.supported_languages;
+    if (update_index && nup->GetPackages()[*update_index].supported_languages != 0) {
+        meta.supported_languages = nup->GetPackages()[*update_index].supported_languages;
+    }
     meta.title_name = program.title_name;
     meta.localized_titles = program.localized_titles;
     meta.source_dump = program.source_dump;

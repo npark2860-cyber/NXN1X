@@ -832,6 +832,51 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                  loaded_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME));
     }
 
+    if (nvn_host_device && Settings::CurrentProgramIsSwitch2() &&
+        supported_extensions.contains(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+        loaded_extensions.insert(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+    };
+    if (nvn_host_device && Settings::CurrentProgramIsSwitch2() &&
+        supported_extensions.contains(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&
+        dld.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR")) {
+        VkPhysicalDeviceFeatures2 support{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &maintenance,
+        };
+        physical.GetFeatures2(support);
+        if (maintenance.swapchainMaintenance1) {
+            loaded_extensions.insert(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            maintenance.pNext = const_cast<void*>(first_next);
+            first_next = &maintenance;
+        }
+    }
+#endif
+
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic64{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
+    };
+    if (nvn_host_device && Settings::CurrentProgramIsSwitch2() &&
+        supported_extensions.contains(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 support{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &image_atomic64,
+        };
+        physical.GetFeatures2(support);
+        const auto tiling = physical.GetFormatProperties(VK_FORMAT_R64_UINT).optimalTilingFeatures;
+        if (image_atomic64.shaderImageInt64Atomics && support.features.shaderInt64 &&
+            (tiling & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)) {
+            loaded_extensions.insert(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+            image_atomic64.sparseImageInt64Atomics = VK_FALSE;
+            image_atomic64.pNext = const_cast<void*>(first_next);
+            first_next = &image_atomic64;
+        }
+    }
+
     const bool has_bary_khr =
         supported_extensions.contains(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     const bool has_bary_nv =
@@ -1784,6 +1829,33 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix, features.cooperative_matrix,
                                        VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 }
+
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+bool Device::SupportsHalfScalePresent(VkSurfaceKHR surface, VkPresentModeKHR mode,
+                                      VkExtent2D full) const {
+    if (!loaded_extensions.contains(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ||
+        !full.width || !full.height || (full.width | full.height) % 2 != 0) {
+        return false;
+    }
+    const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+        dld.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    VkSurfacePresentModeEXT present{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT, nullptr, mode};
+    VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+                                         &present, surface};
+    VkSurfacePresentScalingCapabilitiesEXT caps{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT,
+    };
+    VkSurfaceCapabilities2KHR result{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &caps};
+    return query && query(physical, &info, &result) == VK_SUCCESS &&
+           (caps.supportedPresentScaling & VK_PRESENT_SCALING_STRETCH_BIT_EXT) &&
+           (caps.supportedPresentGravityX & VK_PRESENT_GRAVITY_CENTERED_BIT_EXT) &&
+           (caps.supportedPresentGravityY & VK_PRESENT_GRAVITY_CENTERED_BIT_EXT) &&
+           full.width / 2 >= caps.minScaledImageExtent.width &&
+           full.height / 2 >= caps.minScaledImageExtent.height &&
+           full.width / 2 <= caps.maxScaledImageExtent.width &&
+           full.height / 2 <= caps.maxScaledImageExtent.height;
+}
+#endif
 
 void Device::SetupFamilies(VkSurfaceKHR surface) {
     const std::vector queue_family_properties = physical.GetQueueFamilyProperties();

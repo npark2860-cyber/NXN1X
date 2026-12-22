@@ -32,6 +32,7 @@
 
 // resoverlay: the NVN host's last presented frame: largest render target width, height, render scale (gfx_vk_tex.c; weak: builds without the host)
 extern "C" __attribute__((weak)) void nvnh_res_info(unsigned out[3]);
+extern "C" __attribute__((weak)) int nvnh_native_fg_x2();
 extern "C" __attribute__((weak)) void nvnh_dlss_info(unsigned out[6]);   // dlsstoggle (gfx_vk_exec.c): on, running, render w h, DLSS input w, output h
 
 namespace {
@@ -289,8 +290,14 @@ void PerformanceOverlay::updateLines(double native_fps) {
     const auto mode = !Settings::IsNceEnabled()     ? QStringLiteral("Dynamic")
                       : Core::NvnLayer::Wanted()     ? QStringLiteral("NCE (NVN)")
                                                      : QStringLiteral("NCE (EMULATED)");
-    m_show_game = Settings::dlss_frame_generation.GetValue() && Core::NvnLayer::Wanted();
-    m_game_fps = QStringLiteral("Game %1").arg(Number(native_fps, 1));
+    namespace F = VideoCommon::FgStatus;
+    const u32 fg_mode = F::mode.load(std::memory_order_relaxed);
+    const bool native_pair = Core::NvnLayer::Wanted() && nvnh_native_fg_x2 &&
+                             fg_mode != F::Dlssg && fg_mode != F::Optical &&
+                             native_fps > 0.0 && nvnh_native_fg_x2();
+    const double scene_fps = native_pair ? native_fps / 2.0 : native_fps;
+    m_show_game = (native_pair || Settings::dlss_frame_generation.GetValue()) && Core::NvnLayer::Wanted();
+    m_game_fps = QStringLiteral("Game %1").arg(Number(scene_fps, 1));
     m_tag.clear();
     if (m_fps_only) {
         m_rows = {{QStringLiteral("GPU"), Percent(sample.gpu_percent, 0), {}}};
@@ -353,9 +360,10 @@ void PerformanceOverlay::updateLines(double native_fps) {
                 m_rows.push_back({QStringLiteral("DLSS5"), nr_text, {}});
             }
             {   // fgtoggle (NPARK 11-21): frame generation's state over the presenter's last two-second window (F10 turns it on and off)
-                namespace F = VideoCommon::FgStatus;
-                const u32 mode = F::mode.load(std::memory_order_relaxed);
-                const QString state = mode == F::Off ? QStringLiteral("off")
+                const u32 mode = fg_mode;
+                const QString state = native_pair ? QStringLiteral("Native x2 %1>%2")
+                                                       .arg(Number(scene_fps, 0), Number(native_fps, 0))
+                                    : mode == F::Off ? QStringLiteral("off")
                                     : mode == F::Waiting ? QStringLiteral("on (idle)")
                                     : mode == F::Optical ? QStringLiteral("optical")
                                     : QStringLiteral("DLSS-G x%1").arg(F::multiplier.load(std::memory_order_relaxed));

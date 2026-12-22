@@ -32,10 +32,12 @@ EXPORTS
     nvn_eden_cmd_vertex_table
     nvn_eden_color_is_integer
     nvn_eden_compute_pipeline
+    nvn_eden_compute_pipeline_buffers
     nvn_eden_dbuf_alignment
     nvn_eden_dump_ir
     nvn_eden_eval_handle
     nvn_eden_graphics_pipeline
+    nvn_eden_mesh_pipeline_buffers
     nvn_eden_pipeline_color_writes
     nvn_eden_pipeline_counts
     nvn_eden_pipeline_full
@@ -47,7 +49,10 @@ EXPORTS
     nvn_eden_shader_hash
     nvn_eden_shader_new
     nvn_eden_shader_nvn2_c0
+    nvn_eden_shader_nvn2_c0_blocks
+    nvn_eden_shader_nvn2_c0_layout
     nvn_eden_shader_stage
+    nvn_eden_shader_storage_read_only
     nvn_eden_ssbo_reach
     nvn_eden_update_set
     nvn_eden_write_dbuf
@@ -56,6 +61,8 @@ EXPORTS
     nvn_fg_explicit_source
     nvn_fg_get_profile
     nvn_fg_hold_fps
+    nvn_fg_hudless
+    nvn_fg_hudless_wanted
     nvn_fg_keep_history_on_resize
     nvn_fg_seal
     nvn_fg_tag

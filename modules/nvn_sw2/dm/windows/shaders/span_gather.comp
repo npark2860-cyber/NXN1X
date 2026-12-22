@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// One workgroup per complete 4 KiB page. Zero denotes an unmapped page.
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Page {
+    uvec4 data[256];
+};
+layout(set = 0, binding = 0, std430) readonly buffer Sources { uvec2 base[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Destination { uvec4 dest[]; };
+
+void main() {
+    uint page = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationIndex;
+    uvec2 address = base[page];
+    uvec4 a = uvec4(0), b = uvec4(0);
+    if (address != uvec2(0)) {
+        a = Page(address).data[i];
+        b = Page(address).data[i + 128];
+    }
+    dest[page * 256 + i] = a;
+    dest[page * 256 + i + 128] = b;
+}

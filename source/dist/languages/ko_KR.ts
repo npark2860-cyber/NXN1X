@@ -915,6 +915,14 @@ Increasing this can improve throughput on high-end GPUs but may cause TDR or dri
 이 값을 높이면 고성능 GPU에서 처리량이 향상될 수 있지만, 성능이 낮은 하드웨어에서는 TDR 오류나 드라이버 시간 초과가 발생할 수 있습니다.</translation>
     </message>
     <message>
+        <source>Use direct shader translation for Switch 2 (experimental)</source>
+        <translation>Switch 2 다이렉트 셰이더 번역 사용 (실험적)</translation>
+    </message>
+    <message>
+        <source>Try direct Ampere translation first. Incompatible shaders and pipelines use the Maxwell path. Uses a separate cache. Applies on next game launch.</source>
+        <translation>Ampere 직접 번역을 우선합니다. 호환되지 않는 셰이더와 파이프라인은 기존 Maxwell 경로로 자동 복귀합니다. 별도 캐시를 사용하며 다음 게임 실행부터 적용됩니다.</translation>
+    </message>
+    <message>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="250"/>
         <source>Use Vulkan pipeline cache</source>
         <translation>Vulkan 파이프라인 캐시 사용</translation>

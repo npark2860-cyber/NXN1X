@@ -1,3 +1,4 @@
+#include "core/nvn/nvn_layer.h"
 #include "video_core/renderer_vulkan/nvn_streamline.h"
 #include "video_core/renderer_vulkan/nvn_dlss_nr.h"
 #include "video_core/renderer_vulkan/fg_status.h"
@@ -57,6 +58,9 @@ struct Inputs {
     sl::float4x4 world{}, projection{};
     sl::float2 scale{}, jitter{};
     bool camera{}, tagged{}, nr_snapshotted{}, ambiguous{}, multiple_inputs{}, explicit_inputs{}, reset{};
+    nvn_fg_image hudless{};   // mkhl: the present's picture without the HUD (nvn_fg_hudless), in the window texture's space
+    bool has_hudless{};
+    bool sr_evaluated{};
 };
 Inputs pending{}, previous{}, presenting{};
 uint64_t generation{};
@@ -119,6 +123,7 @@ uint64_t FgQuitLimit() {
     return limit;
 }
 bool enabled{};
+std::array<bool, sl::MAX_FRAMES_IN_FLIGHT> hudless_tagged{};
 using Clock = std::chrono::steady_clock;
 Clock::time_point sample_start{};
 unsigned sample_originals{}, sample_optical{};
@@ -132,6 +137,8 @@ unsigned monitor_hz{};
 Clock::time_point next_monitor_query{}, retry_auto{};
 double native_baseline{};
 bool supports_dynamic{}, dynamic_active{};
+bool parallel_active{}, parallel_unavailable{}, input_fence_supported{};
+InputCompletion input_completion{};
 bool dlssg_failed{}, prev_fg_setting{}, prev_nr_setting{};
 uint32_t range_ow{}, range_oh{}, rmin[5][2]{}, rmax[5][2]{};
 bool have_ranges{};
@@ -269,6 +276,11 @@ std::shared_ptr<Common::DynamicLibrary> Open() {
     // got no frame generation from F10 at all under "DLSS-G only" (Ocarina 11-29: F10 on, DLSS-G never loaded, the optical path refused)
     fg_requested = requested ? std::string_view(requested) == "1"
                              : Settings::dlss_frame_generation.GetValue() || Settings::dlss_fg_source.GetValue() != 2;
+    // Direct Vulkan presents have no NVN FG inputs. Loading DLSS-G still
+    // interposes on this swapchain and submits work with invalid layouts.
+    if (Settings::CurrentProgramIsSwitch2() && Core::NvnLayer::GateExtraCount() != 0) {
+        fg_requested = false;
+    }
     const auto dir = Common::FS::GetExeDirectory() / L"streamline";
     const auto mod = LoadLibraryExW((dir / L"sl.interposer.dll").c_str(), nullptr,
                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -344,7 +356,9 @@ void Shutdown() {
         discovery_presents.store(0, std::memory_order_relaxed);
         VideoCommon::FgStatus::mode.store(VideoCommon::FgStatus::Off, std::memory_order_relaxed);
         shutdown_sl();
-        enabled = false; presenting = previous = pending = {}; sealed = {}; profile = {}; generation = last_ticket = 0;
+        parallel_active = parallel_unavailable = input_fence_supported = false;
+        input_completion = {};
+        enabled = false; hudless_tagged = {}; presenting = previous = pending = {}; sealed = {}; profile = {}; generation = last_ticket = 0;
     }
 #endif
 }
@@ -364,6 +378,7 @@ void Configure(void* physical_device, void* window) {
     sample_optical = 0;
     sample_shown = sample_gen_presents = zero_run = 0;
     dlssg_failed = false;
+    hudless_tagged = {};
     prev_fg_setting = Settings::dlss_frame_generation.GetValue();
     prev_nr_setting = Settings::dlss_nr.GetValue();
     present_stage = "startup";
@@ -497,7 +512,12 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
     // and the first pick is Performance, the middle of OoT's 33 % to 75 % range, while its largest size takes the input
     const auto fits_max = [&](int m) { return iw <= rmax[m][0] && ih <= rmax[m][1] && rmax[m][0] > 0; };
     sl::DLSSMode pick = sl::DLSSMode::eOff;
-    if (iw == ow && ih == oh) pick = sl::DLSSMode::eDLAA;
+    // Remake switches between native and sub-native inputs during cutscenes.
+    // Keep one SR history only within the runtime's advertised Quality range.
+    const bool remake_quality = configured_title_id.load(std::memory_order_relaxed) == 0x040093D0233B0000ULL &&
+                                have_ranges && fits_max(0) && iw >= rmin[0][0] && ih >= rmin[0][1];
+    if (remake_quality) pick = sl::DLSSMode::eMaxQuality;
+    else if (iw == ow && ih == oh) pick = sl::DLSSMode::eDLAA;
     else if (have_ranges) {
         for (int m = 0; m < 4; ++m) if (order[m] == cur_mode && fits_max(m)) pick = cur_mode;
         if (pick == sl::DLSSMode::eOff && fits_max(2)) pick = order[2];   // Performance
@@ -527,7 +547,15 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
     c.cameraAspectRatio = static_cast<float>(ow) / oh;
     c.cameraPinholeOffset = {0, 0};
     c.jitterOffset = {jitter[0], jitter[1]};
-    c.mvecScale = {mv[0] / iw, mv[1] / ih};
+    // NGX MVLowRes is clear for vectors in output pixels. Keep depth on the render grid.
+    const auto& motion = images[2];
+    constexpr uint32_t guest_sr = 1u << 31; // Set only by the NVN2 guest SR caller.
+    const bool output_motion = (flags & guest_sr) && !(flags & 2u) && ow && oh &&
+        uint64_t(motion.x) + ow == motion.width && uint64_t(motion.y) + oh == motion.height &&
+        Settings::CurrentProgramIsSwitch2();
+    const auto mw = output_motion ? ow : iw;
+    const auto mh = output_motion ? oh : ih;
+    c.mvecScale = {mv[0] / mw, mv[1] / mh};
     c.depthInverted = flags & 8 ? sl::eTrue : sl::eFalse;
     c.cameraMotionIncluded = sl::eTrue;
     c.motionVectors3D = sl::eFalse;
@@ -548,14 +576,17 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
         r = sl::Resource(sl::ResourceType::eTex2d, im.image, im.memory, im.view, im.layout);
         r.width = im.width; r.height = im.height; r.nativeFormat = im.format;
         r.usage = im.usage; r.flags = im.flags; r.mipLevels = r.arrayLayers = 1;
-        extents[i] = {im.y, im.x, i == 5 ? 1u : i == 3 ? ow : iw, i == 5 ? 1u : i == 3 ? oh : ih};
+        const bool output_grid = i == 3 || (i == 2 && output_motion);
+        extents[i] = {im.y, im.x, i == 5 ? 1u : output_grid ? ow : iw,
+                      i == 5 ? 1u : output_grid ? oh : ih};
         tags[i] = sl::ResourceTag(&r, roles[i], sl::ResourceLifecycle::eValidUntilEvaluate, &extents[i]);
         inputs[count++] = &tags[i];
     }
     discovery_quit.store(false, std::memory_order_relaxed);
     if ((!pending.nr_snapshotted || !pending.explicit_inputs) && images[1].image &&
         images[2].image) {
-        if (NvnDlssNr::RecordInputsSnapshot(cmd, &images[1], &images[2], iw, ih, mv, reset != 0,
+        if (NvnDlssNr::RecordInputsSnapshot(cmd, &images[1], &images[2], iw, ih, mw, mh,
+                                            mv, reset != 0,
                                             (flags & 8u) != 0)) {
             pending.nr_snapshotted = true;
             pending.explicit_inputs = true;
@@ -563,6 +594,7 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
     }
     if (result == sl::Result::eOk) result = evaluate(sl::kFeatureDLSS, *frame, inputs, count, cmd);
     sr_history = result == sl::Result::eOk;
+    pending.sr_evaluated |= sr_history;
     sr_network = network;
     return int(result);
 #else
@@ -634,6 +666,55 @@ extern "C" void nvn_fg_seal(uint64_t ticket) {
 #endif
 }
 
+// mkhl (NPARK 12-07, Mario Kart World): DLSS-G tells the HUD from the scene by a picture without it (kBufferTypeHUDLessColor); without one the HUD is
+// interpolated with the scene. The game module re-records its last pass from the scene before the HUD (gfx_vk_mkdl.inc) and hands the picture over here; the
+// composite draws it the way it draws the window texture (RendererVulkan::DrawHudless) and BeforePresent tags it. Only with DLSS 5 Neural Rendering off
+// (NPARK: its output is not the picture the HUD-less one would match)
+extern "C" int nvn_fg_hudless_wanted(void) {
+#ifdef NXN1X_STREAMLINE_SDK
+    return Active() && ready.load(std::memory_order_acquire) && Settings::dlss_frame_generation.GetValue() &&
+           !Settings::dlss_nr.GetValue() && Settings::dlss_fg_source.GetValue() != 2;
+#else
+    return 0;
+#endif
+}
+extern "C" void nvn_fg_hudless(const nvn_fg_image* image) {
+#ifdef NXN1X_STREAMLINE_SDK
+    if (!image || !image->image) return;
+    std::scoped_lock lock{mutex};
+    if (!ready) return;
+    pending.hudless = *image;
+    pending.has_hudless = true;
+#else
+    (void)image;
+#endif
+}
+bool SuperResolved(uint64_t ticket) {
+#ifdef NXN1X_STREAMLINE_SDK
+    std::scoped_lock lock{mutex};
+    const auto& inputs = sealed[ticket % sealed.size()];
+    return ticket && inputs.ticket == ticket && inputs.sr_evaluated;
+#else
+    (void)ticket;
+    return false;
+#endif
+}
+
+bool HudlessOf(uint64_t ticket, HudlessImage& out) {
+#ifdef NXN1X_STREAMLINE_SDK
+    if (!ticket || !nvn_fg_hudless_wanted()) return false;
+    std::scoped_lock lock{mutex};
+    const auto& f = sealed[ticket % sealed.size()];
+    if (f.ticket != ticket || !f.has_hudless) return false;
+    out = {reinterpret_cast<uint64_t>(f.hudless.image), reinterpret_cast<uint64_t>(f.hudless.view),
+           f.hudless.format, f.hudless.width, f.hudless.height, f.hudless.usage, f.hudless.flags};
+    return true;
+#else
+    (void)ticket; (void)out;
+    return false;
+#endif
+}
+
 extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_image* motion,
                            uint32_t width, uint32_t height, const float* scale, const float* jitter, int reset,
                            int explicit_inputs) {
@@ -644,6 +725,11 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
     if (!width || !height || !depth || !motion ||
         !std::isfinite(scale[0]) || !std::isfinite(scale[1]) ||
         !std::isfinite(jitter[0]) || !std::isfinite(jitter[1])) return;
+    // Tag mode 2 is the explicit NVN2 output grid validated by fg_tag_guest_inputs.
+    const bool output_motion = explicit_inputs == 2 && motion->x < motion->width &&
+        motion->y < motion->height && Settings::CurrentProgramIsSwitch2();
+    const auto mw = output_motion ? motion->width - motion->x : width;
+    const auto mh = output_motion ? motion->height - motion->y : height;
     if ((!pending.nr_snapshotted || (explicit_inputs && !pending.explicit_inputs)) &&
         NvnDlssNr::Want3DInputs()) {
         bool depth_inv = false;
@@ -654,7 +740,8 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
                              (pending.projection[2].z - pending.projection[2].w);
             depth_inv = std::isfinite(z0) && std::isfinite(z1) && std::abs(z0) > std::abs(z1);
         }
-        if (NvnDlssNr::RecordInputsSnapshot(cmd, depth, motion, width, height, scale, reset != 0,
+        if (NvnDlssNr::RecordInputsSnapshot(cmd, depth, motion, width, height, mw, mh,
+                                            scale, reset != 0,
                                             depth_inv)) {
             pending.nr_snapshotted = true;
         }
@@ -688,19 +775,19 @@ extern "C" void nvn_fg_tag(void* cmd, const nvn_fg_image* depth, const nvn_fg_im
         r.usage = in.usage;
         r.flags = in.flags;
         r.mipLevels = r.arrayLayers = 1;
-        extents[i] = {in.y, in.x, width, height};
+        extents[i] = {in.y, in.x, i ? mw : width, i ? mh : height};
         tags[i] = sl::ResourceTag(&r, i ? sl::kBufferTypeMotionVectors : sl::kBufferTypeDepth,
                                   sl::ResourceLifecycle::eOnlyValidNow, &extents[i]);
     }
     const auto result = set_tags(*frame, sl::ViewportHandle{0}, tags, 2, cmd);
     pending.tagged = result == sl::Result::eOk;
-    pending.scale = {scale[0]/float(width), scale[1]/float(height)};
+    pending.scale = {scale[0]/float(mw), scale[1]/float(mh)};
     pending.jitter = {jitter[0], jitter[1]};
     pending.reset = reset != 0;
     static unsigned reports{};
     if (reports++ < 4)
-        LOG_INFO(Render_Vulkan, "DLSS-G guest depth and motion {}x{}, tagging result {}", width,
-                 height, int(result));
+        LOG_INFO(Render_Vulkan, "DLSS-G guest depth {}x{}, motion {}x{}, tagging result {}",
+                 width, height, mw, mh, int(result));
 #endif
 }
 
@@ -714,7 +801,7 @@ void ResetHistory() {
     cadence = {};
     sealed = {};
     if (enabled && fg_options(sl::ViewportHandle{0}, sl::DLSSGOptions{}) == sl::Result::eOk)
-        enabled = false;
+        enabled = parallel_active = false;
 #endif
 }
 
@@ -730,14 +817,36 @@ unsigned OpticalTarget(uint64_t ticket) {
     // only, so with the originals at 45-58 fps under the 60 target it generated nothing (multiplier 1) and the optical interpolation stood aside too: 45-58
     // fps went to a 60 Hz present unevenly, where before the inputs existed the optical interpolation filled each frame pair up to 60. Now the optical
     // interpolation fills whenever DLSS-G is not generating (enabled above), inputs or not
-    (void)sealed; (void)f;
-    return target ? target : MonitorHz(Clock::now());
+    const unsigned want = target ? target : MonitorHz(Clock::now());
+    // fgprio (NPARK 12-07, Mario Kart World: DLSS-G in the replay, never in races): DLSS-G comes first. An optical frame clears the original's DLSS-G
+    // ticket, so with optical frames after every 30 fps original DLSS-G never reached "ready" again once off. An original with all of DLSS-G's inputs,
+    // at a rate DLSS-G can multiply (2x or more), is left to DLSS-G; fgfill's case (multiplier 1) still gets optical frames.
+    // With a fixed target the rate is not measured here: fghold (nvn_fg_hold_fps) holds the game to half the target only while DLSS-G sees ready
+    // inputs, so in the 23:12 run the optical frames kept "ready" rare, the hold came and went, the race ran at 31-32 fps and the measured multiple
+    // stayed 1 (60 / 31.5): the optical frames kept themselves in place
+    sl::Constants c{};
+    const bool inputs = ticket && f.ticket == ticket && ticket > last_ticket && f.camera && !f.ambiguous && f.tagged && !f.multiple_inputs &&
+                        f.token && generation - f.generation < sealed.size() && uint32_t(*f.token) == f.index && CameraConstants(f, c);
+    const bool multiplies = target ? Settings::dlss_fg_source.GetValue() != 2 : cadence.Multiplier(want, max_generated) > 1;
+    if (inputs && multiplies) return 0;
+    return want;
 #else
     return target;
 #endif
 }
 
-void BeforePresent(uint64_t ticket, const uint32_t* region) {
+InputCompletion TakeInputCompletion() {
+#ifdef NXN1X_STREAMLINE_SDK
+    std::scoped_lock lock{mutex};
+    const auto completion = input_completion;
+    input_completion = {};
+    return completion;
+#else
+    return {};
+#endif
+}
+
+void BeforePresent(uint64_t ticket, const uint32_t* region, const HudlessImage* hudless) {
 #ifdef NXN1X_STREAMLINE_SDK
     if (!Active()) return;
     std::scoped_lock lock{mutex};
@@ -764,20 +873,107 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
         !f.token || generation - f.generation >= sealed.size() || uint32_t(*f.token) != f.index ? "token" :
         !CameraConstants(f, c) ? "camera-constants" :
         constants(c, *f.token, sl::ViewportHandle{0}) != sl::Result::eOk ? "sdk-constants" : "ready";
+    {   // fgstage (log only): which checks held DLSS-G back, as counts every 2 s while any present was not ready (the optical-flow window lines do not name it)
+        static std::array<std::pair<const char*, unsigned>, 16> counts{};
+        static Clock::time_point window{};
+        for (auto& [name, n] : counts) {
+            if (name && name != present_stage) continue;
+            name = present_stage;
+            ++n;
+            break;
+        }
+        const auto now = Clock::now();
+        if (window == Clock::time_point{}) window = now;
+        if (now - window >= std::chrono::seconds(2)) {
+            std::string line;
+            bool held = false;
+            for (const auto& [name, n] : counts) {
+                if (!name) break;
+                held |= std::string_view(name) != "ready";
+                line += fmt::format("{}{} {}", line.empty() ? "" : ", ", name, n);
+            }
+            if (held) LOG_INFO(Render_Vulkan, "fgstage: last 2 s: {} (DLSS-G {})", line, enabled ? "generating" : "off");
+            counts = {};
+            window = now;
+        }
+    }
     bool valid = std::string_view(present_stage) == "ready";
     if (valid) last_ready_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+    const bool has_hl = hudless && hudless->image && hudless->view;
     if (valid) {
+        const size_t hl_slot = uint32_t(*f.token) % hudless_tagged.size();
         sl::Extent area{region[0], region[1], region[2], region[3]};
-        sl::ResourceTag color{nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &area};
-        if (set_tags(*f.token, sl::ViewportHandle{0}, &color, 1, nullptr) != sl::Result::eOk) {
+        sl::ResourceTag tags[2]{{nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &area}};
+        uint32_t ntags = 1;
+        sl::Resource hl{};
+        if (has_hl) {   // mkhl: the composited picture without the HUD, the backbuffer's size and format, read before the present
+            hl = sl::Resource(sl::ResourceType::eTex2d, reinterpret_cast<void*>(hudless->image), nullptr, reinterpret_cast<void*>(hudless->view), VK_IMAGE_LAYOUT_GENERAL);
+            hl.width = hudless->width;
+            hl.height = hudless->height;
+            hl.nativeFormat = hudless->format;
+            hl.flags = hudless->flags;
+            hl.usage = hudless->usage ? hudless->usage
+                                      : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            hl.mipLevels = hl.arrayLayers = 1;
+            tags[ntags++] = sl::ResourceTag(&hl, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &area);
+        } else if (hudless_tagged[hl_slot]) {
+            tags[ntags++] = sl::ResourceTag(nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, nullptr);
+        }
+        auto tagged = set_tags(*f.token, sl::ViewportHandle{0}, tags, ntags, nullptr);
+        if (tagged == sl::Result::eOk && ntags > 1) {
+            if (has_hl) {
+                hudless_tagged.fill(true);
+            } else {
+                hudless_tagged[hl_slot] = false;
+            }
+        } else if (tagged != sl::Result::eOk && ntags > 1) {   // (refused with the picture without the HUD: the backbuffer alone, as before; said once)
+            if (has_hl) {
+                static bool said{};
+                if (!said) { said = true; LOG_WARNING(Render_Vulkan, "mkhl: the picture without the HUD was refused (tag result {}): DLSS-G gets the backbuffer alone", int(tagged)); }
+            } else {
+                static bool said_clear{};
+                if (!said_clear) { said_clear = true; LOG_WARNING(Render_Vulkan, "mkhl: clearing the HUD-less tag returned {}", int(tagged)); }
+            }
+            ntags = 1;
+            tagged = set_tags(*f.token, sl::ViewportHandle{0}, tags, ntags, nullptr);
+        }
+        {   // mkhl (log only): presents with the HUD-less tag, every 1800
+            static uint64_t with{}, all{};
+            with += (has_hl && ntags > 1 && tagged == sl::Result::eOk);
+            if (++all % 1800 == 0) LOG_INFO(Render_Vulkan, "mkhl: {} of the last 1800 ready presents carried a picture without the HUD (last tag result {})", with, int(tagged));
+            if (all % 1800 == 0) with = 0;
+        }
+        if (tagged != sl::Result::eOk) {
             valid = false;
             present_stage = "backbuffer-region";
+        }
+    } else if (ticket && f.ticket == ticket && f.token &&
+               generation - f.generation < sealed.size() && uint32_t(*f.token) == f.index) {
+        const size_t hl_slot = uint32_t(*f.token) % hudless_tagged.size();
+        if (hudless_tagged[hl_slot]) {
+            sl::ResourceTag clear_hl{nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, nullptr};
+            if (set_tags(*f.token, sl::ViewportHandle{0}, &clear_hl, 1, nullptr) == sl::Result::eOk) {
+                hudless_tagged[hl_slot] = false;
+            }
         }
     }
     const auto now = Clock::now();
     const unsigned preset = Settings::dlss_target_fps.GetValue();
     const unsigned target = preset ? preset : MonitorHz(now);
     unsigned requested = valid && target ? cadence.Multiplier(target, max_generated) : 1;
+    // A new fixed-rate session starts at the producer's half-target pace.
+    // Loading and untagged presents must not choose its first multiplier.
+    if (valid && preset && f.explicit_inputs && max_generated && (cadence.fps > 0 || enabled) &&
+        Settings::CurrentProgramIsSwitch2() && !std::getenv("NXN1X_FPS_CAP") &&
+        nvn_fg_hold_fps() > 0) {
+        if (!previous.ticket) {
+            cadence = {};
+        }
+        // The producer is paced at half the target. Generate one frame per
+        // original even when a slow sample would select a higher multiplier.
+        requested = 2;
+    }
     bool dynamic = !preset && supports_dynamic && valid && cadence.fps > 0 &&
                    cadence.fps < target * .99;
     if (!preset) {
@@ -787,7 +983,12 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
         if (!enabled) native_baseline = cadence.fps;
     }
     const bool generate = dynamic || requested > 1;
-    if (generate != enabled || (enabled && (dynamic != dynamic_active || (!dynamic && requested != multiplier)))) {
+    // Motion and depth are copied at tagging time. Keep the default queue ordering
+    // for HUD-less images, which can be reused outside the presentation thread.
+    bool parallel = generate && preset && nr_on && !has_hl && input_fence_supported &&
+                    !parallel_unavailable && Settings::CurrentProgramIsSwitch2();
+    if (parallel != parallel_active || generate != enabled ||
+        (enabled && (dynamic != dynamic_active || (!dynamic && requested != multiplier)))) {
         sl::DLSSGOptions o{};
         o.mode = dynamic ? sl::DLSSGMode::eDynamic : generate ?
             (preset ? sl::DLSSGMode::eOn : sl::DLSSGMode::eAuto) : sl::DLSSGMode::eOff;
@@ -795,8 +996,17 @@ void BeforePresent(uint64_t ticket, const uint32_t* region) {
         // (NX2navi nx2_sl.cpp: off without this flag frees the generator's resources and on makes them again inside the present, a 100-150 ms frame each time;
         // with it off only suspends. The cadence turns generation on and off as the original rate crosses the target: those were stutters too)
         o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-        const auto result = fg_options(sl::ViewportHandle{0}, o);
+        if (parallel)
+            o.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockNoClientQueues;
+        auto result = fg_options(sl::ViewportHandle{0}, o);
+        if (parallel && result != sl::Result::eOk) {
+            parallel_unavailable = true;
+            parallel = false;
+            o.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+            result = fg_options(sl::ViewportHandle{0}, o);
+        }
         if (result == sl::Result::eOk) {
+            parallel_active = parallel;
             enabled = generate;
             dynamic_active = dynamic;
             multiplier = requested;
@@ -869,8 +1079,16 @@ void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool
         ov_start = now; ov_orig = ov_out = 0;
     };
     if (generated) { if (accepted) { ++sample_optical; ++ov_out; ov_optical = now; ov_publish(false); } return; }
-    if (accepted && original_ticket) cadence.Observe(original_ticket, now);
-    else cadence = {};
+    if (accepted && original_ticket) {
+        if (enabled && f.ticket == ticket && f.token && !dynamic_active &&
+            Settings::dlss_target_fps.GetValue() && Settings::CurrentProgramIsSwitch2()) {
+            cadence.ObserveFixed(original_ticket, now);
+        } else {
+            cadence.Observe(original_ticket, now);
+        }
+    } else {
+        cadence = {};
+    }
     previous = {};
     bool ov_dlssg = false; u32 ov_shown = accepted ? 1u : 0u;   // fgoverlay: this present's frames shown
     if (enabled && f.ticket == ticket && f.token) {
@@ -884,12 +1102,26 @@ void AfterPresent(uint64_t ticket, uint64_t original_ticket, bool accepted, bool
         // nothing (or a status other than OK) twice in a row is output under the originals: DLSS-G goes off for the run at once, with the reason logged
         sl::DLSSGState ps{};
         const auto pr = fg_state(sl::ViewportHandle{0}, ps, nullptr);
+        input_fence_supported = pr == sl::Result::eOk && ps.inputsProcessingCompletionFence &&
+                                ps.lastPresentInputsProcessingCompletionFenceValue;
+        if (parallel_active) {
+            if (accepted && input_fence_supported) {
+                input_completion = {ps.inputsProcessingCompletionFence,
+                                    ps.lastPresentInputsProcessingCompletionFenceValue};
+            } else {
+                // No reliable timeline point. Drain once before fallback or recreation.
+                input_completion.drain = true;
+                parallel_unavailable = true;
+            }
+        }
         ++sample_gen_presents;
         if (pr == sl::Result::eOk && ps.status == sl::DLSSGStatus::eOk && ps.numFramesActuallyPresented > 0) { sample_shown += ps.numFramesActuallyPresented; zero_run = 0;
             ov_shown = ps.numFramesActuallyPresented; ov_dlssg = ps.numFramesActuallyPresented > 1; }
         else if (++zero_run >= 2 && !dlssg_failed) {
             dlssg_failed = true;
-            if (fg_options(sl::ViewportHandle{0}, sl::DLSSGOptions{}) == sl::Result::eOk) enabled = false;
+            // In parallel mode BeforePresent turns FG off after consuming the fence.
+            if (!parallel_active && fg_options(sl::ViewportHandle{0}, sl::DLSSGOptions{}) == sl::Result::eOk)
+                enabled = false;
             LOG_WARNING(Render_Vulkan, "dlssgcheck: DLSS-G present at ticket {} showed {} frames (result {}, status {:#x}), {} such presents in a row: output under the originals, DLSS-G off for this run",
                         ticket, ps.numFramesActuallyPresented, int(pr), unsigned(ps.status), zero_run);
         }

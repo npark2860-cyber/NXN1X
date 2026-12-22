@@ -219,6 +219,10 @@ Swapchain::Swapchain(
     , scheduler{scheduler_}
 {
     Create(surface, width_, height_);
+    if (extent.width > 0 && extent.height > 0) {
+        width = extent.width;
+        height = extent.height;
+    }
 }
 
 Swapchain::~Swapchain() {
@@ -229,7 +233,8 @@ Swapchain::~Swapchain() {
 void Swapchain::Create(
     VkSurfaceKHR_T* surface_,
     u32 width_,
-    u32 height_)
+    u32 height_,
+    bool fg_frame)
 {
     shutting_down.store(false, std::memory_order_relaxed);
     is_outdated = false;
@@ -246,7 +251,7 @@ void Swapchain::Create(
 
     Destroy();
 
-    CreateSwapchain(capabilities);
+    CreateSwapchain(capabilities, fg_frame);
     CreateSemaphores();
 
     resource_ticks.clear();
@@ -401,7 +406,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore) {
     return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
 }
 
-void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
+void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities, bool fg_frame) {
     const auto physical_device{device.GetPhysical()};
     const auto formats{physical_device.GetSurfaceFormatsKHR(VkSurfaceKHR(surface))};
     const auto present_modes = physical_device.GetSurfacePresentModesKHR(VkSurfaceKHR(surface));
@@ -488,6 +493,23 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     // Request the size again to reduce the possibility of a TOCTOU race condition.
     const auto updated_capabilities = physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface));
     swapchain_ci.imageExtent = ChooseSwapExtent(updated_capabilities, width, height);
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    const auto full = swapchain_ci.imageExtent;
+    const bool supported = Settings::CurrentProgramIsSwitch2() &&
+                           device.SupportsHalfScalePresent(surface, present_mode, full);
+    can_scale_present.store(supported, std::memory_order_relaxed);
+    VkSwapchainPresentScalingCreateInfoEXT scaling{
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT,
+        .pNext = swapchain_ci.pNext,
+        .scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT,
+        .presentGravityX = VK_PRESENT_GRAVITY_CENTERED_BIT_EXT,
+        .presentGravityY = VK_PRESENT_GRAVITY_CENTERED_BIT_EXT,
+    };
+    if (supported && fg_frame && width == full.width / 2 && height == full.height / 2) {
+        swapchain_ci.pNext = &scaling;
+        swapchain_ci.imageExtent = {width, height};
+    }
+#endif
     // Don't add code within this and the swapchain creation.
     swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
 

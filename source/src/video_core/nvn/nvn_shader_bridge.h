@@ -11,6 +11,9 @@
 extern "C" {
 #endif
 
+// Maximum entries of a single NVN replay payload, across all shader stages.
+enum { NVN_EDEN_PAYLOAD_ENTRIES = 4096 };
+
 // What a translation asks the replay about the draw it happens in. Called only during
 // nvn_eden_translate, on the calling thread.
 typedef struct nvn_eden_query {
@@ -94,6 +97,8 @@ void nvn_eden_shader_free(nvn_eden_shader* s);
 
 // The NVN stage (as above), -1 while the code area is not copied or not recognised
 int nvn_eden_shader_stage(const nvn_eden_shader* s);
+// Switch 2 preflight for worker recording. Unknown and image accesses return zero.
+int nvn_eden_shader_storage_read_only(nvn_eden_shader* s);
 
 // The Eden shader hash (the value the Maxwell path puts in GraphicsPipelineCacheKey::unique_hashes
 // for the same code). 0 when the code could not be sized (no self branch within 1 MiB).
@@ -119,6 +124,8 @@ enum {
     NVN_EB_TEX = 4,        // combined image sampler: handle at c[cbuf][offset], OR secondary
     NVN_EB_IMG = 5,        // storage image: handle at c[cbuf][offset]
 };
+// ImageFormat occupies the low bits. The storage access width is independent of the backing.
+enum { NVN_EDEN_IMAGE_ATOMIC64 = 0x80 };
 typedef struct nvn_eden_bind {
     uint8_t nvn_stage, kind;
     uint8_t dim, arrayed;            // TEX / IMG: 0 1D, 1 2D, 2 3D, 3 cube (gfx_vk_exec.c's dim); rect is 2D
@@ -136,6 +143,8 @@ typedef struct nvn_eden_bind {
     uint8_t is_atomic;               // SSBO: the program runs an atomic on it (Eden StorageBufferDescriptor::is_atomic; cbuf 0xFF: an atomic stayed global). hybrid1
     const void* ssbo_desc;           // SSBO: its Shader::StorageBufferDescriptor (immutable while the pipeline lives), for nvn_eden_ssbo_reach. hybrid2
     uint32_t wg[3];                  // compute SSBO: the program's workgroup size (0: not a compute pipeline). hybrid2
+    uint16_t raw_banks;              // NVN2 raw write table, c3..c18. Zero if unproved.
+    uint8_t raw_stride_log2, raw_count_offset;
 } nvn_eden_bind;
 
 // hybrid2: how far a compute dispatch's stores and atomics into storage buffer `bind` reach past its pointer (Eden StorageBufferDescriptor::write_extent,
@@ -196,6 +205,19 @@ nvn_eden_pipeline* nvn_eden_graphics_pipeline(nvn_eden_shader* const shaders[5],
                                               const nvn_eden_draw_state* draw,
                                               const nvn_eden_query* query);
 nvn_eden_pipeline* nvn_eden_compute_pipeline(nvn_eden_shader* shader, const nvn_eden_query* query);
+// NVN2 buffer specializations. A tagged program denotes a c0 byte offset
+// whose SSBO requires the guest address map. No guest addresses in the key.
+#define NVN_C0_RANGE_TAG (1u << 31)
+enum { NVN_TEXEL_FLOAT, NVN_TEXEL_UINT, NVN_TEXEL_SINT };
+typedef struct nvn_eden_buffer_fetch {
+    uint32_t program;
+    uint32_t scalar;
+} nvn_eden_buffer_fetch;
+nvn_eden_pipeline* nvn_eden_mesh_pipeline_buffers(nvn_eden_shader* const shaders[5],
+    const nvn_eden_draw_state* draw, const nvn_eden_query* query,
+    const nvn_eden_buffer_fetch* fetches, uint32_t count);
+nvn_eden_pipeline* nvn_eden_compute_pipeline_buffers(nvn_eden_shader* shader,
+    const nvn_eden_query* query, const nvn_eden_buffer_fetch* fetches, uint32_t count);
 // bak85 (diagnostic): the IR Eden makes of a compute shader, its storage buffer descriptors and hash, into the log folder's nvn2_ir_<host_key>.txt; 1 when written
 int nvn_eden_dump_ir(nvn_eden_shader* shader, const nvn_eden_query* query, uint64_t host_key);
 // NVN2 memory report (host gfx_vk_core.c): graphics and compute pipelines the bridge has recorded so far (they are kept for the run)
@@ -269,6 +291,13 @@ const void* nvn_eden_shader_c1(const nvn_eden_shader* s, uint32_t* size);
 // NVN2 compute: the per-shader c[0] layout of its control section (nvn_shader_env.h Control2): out[0] push constant bytes, out[1..6] uniform buffer, storage
 // buffer, texture, separate texture, separate sampler and image slots, out[7] the size. 0 for any other shader
 int nvn_eden_shader_nvn2_c0(const nvn_eden_shader* s, uint32_t out[8]);
+// NVN2 compute declares a word count per push block starting at control + 0xa9.
+// Keep the original eight-word callback intact for existing host modules.
+int nvn_eden_shader_nvn2_c0_blocks(const nvn_eden_shader* s, uint32_t out[8],
+                                  uint32_t* second_push_bytes);
+// The block number is the index in the control section, even if earlier blocks are empty.
+int nvn_eden_shader_nvn2_c0_layout(const nvn_eden_shader* s, uint32_t out[8],
+                                  uint32_t push_bytes[8]);
 
 #ifdef __cplusplus
 }

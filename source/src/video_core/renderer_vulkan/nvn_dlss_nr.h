@@ -25,7 +25,8 @@ bool Want3DInputs();
 /// Records a device-local snapshot copy of guest depth and motion vectors on the NVN replay cmdbuf.
 /// Returns true only when the snapshot copy was actually recorded.
 bool RecordInputsSnapshot(void* cmd, const nvn_fg_image* depth, const nvn_fg_image* motion,
-                          u32 width, u32 height, const float scale[2], bool reset,
+                          u32 width, u32 height, u32 motion_width, u32 motion_height,
+                          const float scale[2], bool reset,
                           bool depth_inverted);
 
 /// Associates the latest recorded 3D Depth/Motion snapshot (if any) with the presented ticket.
@@ -37,11 +38,13 @@ void ResetHistory();
 /// Copies src_image -> copy_image and, when DLSS 5 Neural Rendering is active and ready,
 /// evaluates NVSDK_NGX_Feature_DLSSNR into an owned output texture for display/compositing.
 /// Returns true if this function recorded the frame copy + DLSS 5 evaluation and populated out_*.
+/// A nonzero source_tick marks the last GPU read of src_image, not completion of out_image.
 /// Returns false if DLSS 5 is off/inactive so the caller should perform its normal copy path.
 bool ProcessDisplayFrame(const Device& device, Scheduler& scheduler, VkImage src_image,
                          VkImage copy_image, VkImageView copy_view, u32 width, u32 height,
                          VkFormat format, bool copy_fresh, u64 ticket, VkImage& out_image,
-                         VkImageView& out_view, u32& out_width, u32& out_height);
+                         VkImageView& out_view, u32& out_width, u32& out_height,
+                         u64& source_tick);
 
 /// Releases all owned Vulkan resources and NGX handles after the device is idle and before slShutdown().
 void Shutdown();

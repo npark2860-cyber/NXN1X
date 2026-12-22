@@ -960,3 +960,158 @@ switch	source/src/video_core/renderer_opengl/gl_texture_cache.cpp:184	자동 후
 환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_openssl.cpp	422	422	SSLKEYLOGFILE	getenv
 환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_schannel.cpp	55	55	SSLKEYLOGFILE	getenv
 환경 변수	SSLKEYLOGFILE	복수 판독	source/src/core/hle/service/ssl/ssl_backend_securetransport.cpp	67	67	SSLKEYLOGFILE	getenv
+계측 조건	DLSSMap	2026-12-13 활성 시 영향	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	8859	8859	seg_worker_refuse	g_vk_dlm_serial이 켜지면 기록 작업을 워커에 넘기지 않음. 캡처 상태의 성능 대조 주의.
+계측 조건	DLSSMap	2026-12-13 활성 시 영향	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	9458	9458	seg_worker_refuse	g_vk_dlm_serial이 켜지면 기록 작업을 워커에 넘기지 않음. 캡처 상태의 성능 대조 주의.
+계측 조건	DM_VK_SHADOWDIAG	2026-12-13 활성 시 영향	modules/nvn_sw2/dm/windows/gfx_vk_core.c	8702	8702	mtl_sub_commit	모드 2에서 제출마다 mtl_wait에 2초 제한값 전달. 모드 1의 로그와 분리.
+계측 함수	마지막 GPU 작업	2026-12-13 계측 위치	source/src/video_core/last_work_diag.h	145	196	LogSubmission	제출 내역의 수집과 출력. 일반 로그와 분리 확인.
+계측 함수	마지막 GPU 작업	2026-12-13 계측 위치	source/src/video_core/last_work_diag.h	198	255	Dump	제출 내역의 수집과 출력. 일반 로그와 분리 확인.
+계측 함수	셰이더 진단	2026-12-13 계측 위치	source/src/video_core/native_lowering.cpp	400	415	LogNativeFrontendSummary	번역 통계, 코퍼스 또는 실패 셰이더 기록. 서로 다른 출력 조건 구분.
+계측 함수	셰이더 진단	2026-12-13 계측 위치	source/src/video_core/nvn/nvn_shader_bridge.cpp	159	197	CollectCorpusProfile	번역 통계, 코퍼스 또는 실패 셰이더 기록. 서로 다른 출력 조건 구분.
+계측 함수	셰이더 진단	2026-12-13 계측 위치	source/src/video_core/nvn/nvn_shader_bridge.cpp	743	774	DumpFailedShader	번역 통계, 코퍼스 또는 실패 셰이더 기록. 서로 다른 출력 조건 구분.
+계측 함수	셰이더 진단	2026-12-13 계측 위치	source/src/video_core/nvn/nvn_shader_bridge.cpp	969	1031	nvn_eden_dump_ir	번역 통계, 코퍼스 또는 실패 셰이더 기록. 서로 다른 출력 조건 구분.
+계측 함수	프레임 드로우	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp	634	671	GraphicsPipeline::LogFrameDrawDiag	파이프라인과 래스터라이저의 드로우 기록. 값 덤프와 일반 집계 구분.
+계측 함수	프레임 드로우	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/vk_rasterizer.cpp	816	902	RasterizerVulkan::LogFrameDrawValues	파이프라인과 래스터라이저의 드로우 기록. 값 덤프와 일반 집계 구분.
+계측 함수	Ampere	2026-12-13 계측 위치	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	158	173	DumpExpr	구조화 제어 흐름 디버그 출력. 프런트엔드별 독립 유지. 본문 대조 D261213-M004.
+계측 함수	Ampere	2026-12-13 계측 위치	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	175	231	DumpTree	구조화 제어 흐름 디버그 출력. 프런트엔드별 독립 유지.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	503	545	dlm_sample	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인. 본문 대조 D261213-D024.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1331	1342	dlm_manifest	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1378	1405	vk_dlm_poll	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인. 본문 대조 D261213-D068.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	503	545	dlm_sample	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인. 본문 대조 D261213-D024.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1331	1342	dlm_manifest	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인.
+계측 함수	DLSSMap	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1378	1405	vk_dlm_poll	모듈별 독립 기록기. 세부 캡처가 병렬 기록과 이미지 배리어에 미치는 영향 확인. 본문 대조 D261213-D068.
+계측 함수	Go 합성	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/renderer_vulkan.cpp	409	420	LogGoComposite	화면 합성 기록. Go 세션의 호출 조건 대조.
+계측 함수	NCE	2026-12-13 계측 위치	source/src/core/arm/nce/arm_nce_windows.cpp	1152	1168	LogTrapSites	트랩·예외·X18 기록. 빌드 조건과 실제 진입 조건을 구분.
+계측 함수	NCE	2026-12-13 계측 위치	source/src/core/arm/nce/arm_nce_windows.cpp	1283	1352	LogDeferredNceFaults	트랩·예외·X18 기록. 빌드 조건과 실제 진입 조건을 구분.
+계측 함수	NCE	2026-12-13 계측 위치	source/src/core/arm/nce/windows_x18_fallback_runner.cpp	61	67	X18TraceOn	트랩·예외·X18 기록. 빌드 조건과 실제 진입 조건을 구분.
+계측 함수	NCE	2026-12-13 계측 위치	source/src/core/arm/nce/windows_x18_fallback_runner.cpp	69	86	X18TraceLogDispatch	트랩·예외·X18 기록. 빌드 조건과 실제 진입 조건을 구분.
+계측 함수	NCE	2026-12-13 계측 위치	source/src/core/arm/nce/windows_x18_fallback_runner.cpp	153	181	LogX18Sites	트랩·예외·X18 기록. 빌드 조건과 실제 진입 조건을 구분.
+계측 함수	NVDRV	2026-12-13 계측 위치	source/src/core/hle/service/nvdrv/nvdrv_interface.cpp	76	82	LogFailedIoctl	IOCTL 실패 또는 입출력 기록. 호출 조건 구분.
+계측 함수	NVDRV	2026-12-13 계측 위치	source/src/core/hle/service/nvdrv/nvdrv_interface.cpp	104	132	LogIoctlIo	IOCTL 실패 또는 입출력 기록. 호출 조건 구분.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw1/dm/windows/gfx_vk_drawdiff.inc	116	129	dd_pool_state	드로우 비교용 메모리 풀 상태 추적.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	3295	3393	vk_pass_dump_poll	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_core.c	2056	2065	vk_crumbs_chunk_state	버퍼의 청크 세대와 현 소유자를 확인하는 진단.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	699	707	ir_dump_parse	셰이더 IR 덤프·자원 추적 경로. 호출부의 활성 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	708	716	ir_dump_shader	셰이더 IR 덤프·자원 추적 경로. 호출부의 활성 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	1974	1976	ir_dump_graphics	셰이더 IR 덤프·자원 추적 경로. 호출부의 활성 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	2067	2117	vsres_diag	셰이더 IR 덤프·자원 추적 경로. 호출부의 활성 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	522	529	clear_log_hit	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	1122	1131	vk_texdump_note	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	3223	3265	texdump_flush	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	3420	3523	vk_pass_dump_poll	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	5895	5908	dt_bind_log	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	6074	6092	trace_draw	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	7219	7268	ootdl_stats	리플레이 중 패스·드로우·텍스처 기록 및 통계. 캡처 시점과 출력 조건 대조.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	254	264	oda_diag_on	오카리나 액터 재구성용 진단 출력. 실제 변환 경로와 구분.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	265	285	oda_diag_line	오카리나 액터 재구성용 진단 출력. 실제 변환 경로와 구분.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	297	311	oda_diag_draw	오카리나 액터 재구성용 진단 출력. 실제 변환 경로와 구분.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	578	586	oda_log	오카리나 액터 재구성용 진단 출력. 실제 변환 경로와 구분.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_longshot.cpp	21	28	logf	오카리나 메시 관련 로그 출력. 타이틀 전용.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_longshot.cpp	60	108	hidden_meshes_log	오카리나 메시 관련 로그 출력. 타이틀 전용.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	1561	1584	s24_full_upload_log	텍스처 전체 업로드 기록.
+계측 함수	NVN 관찰	2026-12-13 계측 위치	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3299	3322	shd_sample	그림자 깊이 샘플 기록. 모드 2는 제출 후 대기도 추가.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	115	143	DiagLoad	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	198	211	DiagBeginCommandBuffer	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	218	224	DiagBeginRenderPass	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	226	232	DiagBeginRenderPass2	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	234	239	DiagBeginRendering	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	246	249	DiagDispatch	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	251	254	DiagDispatchIndirect	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	256	268	DiagBindPipeline	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	270	273	DiagDraw	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	275	278	DiagDrawIndexed	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	280	283	DiagDrawIndirect	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	285	288	DiagDrawIndexedIndirect	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	309	312	DiagShaderModule	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	314	323	DiagDestroyShaderModule	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	339	352	DiagGraphicsPipelines	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	354	364	DiagComputePipelines	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	366	378	DiagCreateFramebuffer	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	380	390	DiagDestroyFramebuffer	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	434	445	DiagCreateRenderPass	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	447	458	DiagCreateRenderPass2	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	460	469	DiagSwapchainImages	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	471	492	DiagBarriers	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	504	530	DiagAllocateMemory	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	532	544	DiagFreeMemory	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	546	572	DiagMapMemory	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	574	582	DiagUnmapMemory	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	584	590	DiagFlush	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	592	598	DiagInvalidate	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	610	630	LogPipeline	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	633	642	LogPass	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	646	684	LogAround	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	686	717	LogCheckpoints	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	719	735	LogLayoutAndMemory	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_diag.inc	737	746	DiagReportLost	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_life.inc	266	278	DiagSubmit	NXN1X_DIAGNOSTICS 빌드의 수명·펜스 추적. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_life.inc	280	285	DiagFenceDone	NXN1X_DIAGNOSTICS 빌드의 수명·펜스 추적. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_life.inc	287	294	DiagFencesWaited	NXN1X_DIAGNOSTICS 빌드의 수명·펜스 추적. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass_life.inc	556	566	LogLifetimes	NXN1X_DIAGNOSTICS 빌드의 수명·펜스 추적. 일반 실행과 구분.
+계측 함수	Switch 2 Vulkan	2026-12-13 계측 위치	source/src/video_core/renderer_vulkan/nx2_vk_bypass.cpp	821	828	LogPresentChain	NXN1X_DIAGNOSTICS 빌드의 명령·리소스 추적 및 장치 손실 보고. 일반 실행과 구분.
+함수	DM_CRASH_RETRY	2026-12-13 유사 로직	modules/nvn_sw2/dm/nxn1x/nvnh_rt.c	448	469	c1d_retry	EXE 내부 예외. DLL 핸들러와 주소 범위가 다르고 재시도 상수·보호 확인이 유사.
+함수	DM_CRASH_RETRY	2026-12-13 유사 로직	source/src/nvn_host/nvn_backend_loader.cpp	215	251	Sw2DllTransientFaultHandler	Switch 2 DLL 내부 예외. 공통 로더에 전용 재시도 정책 존재.
+환경 변수	DM_CRASH_CATCH	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_rt.c	508	508	DM_CRASH_CATCH	getenv 대조 위치. 모듈 내부와 호스트 예외 핸들러의 설치 조건 대조.
+환경 변수	DM_CRASH_CATCH	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_rt.c	494	494	DM_CRASH_CATCH	getenv 대조 위치. 모듈 내부와 호스트 예외 핸들러의 설치 조건 대조.
+환경 변수	DM_CRASH_CATCH	2026-12-13 복수 판독	source/src/nvn_host/nvn_backend_loader.cpp	260	260	DM_CRASH_CATCH	getenv. 모듈 내부와 호스트 예외 핸들러의 설치 조건 대조.
+환경 변수	DM_CRASH_RETRY	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_rt.c	441	441	DM_CRASH_RETRY	getenv 대조 위치. 공통 로더와 각 모듈의 재시도 범위·설치 시점 대조.
+환경 변수	DM_CRASH_RETRY	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_rt.c	438	438	DM_CRASH_RETRY	getenv 대조 위치. 공통 로더와 각 모듈의 재시도 범위·설치 시점 대조.
+환경 변수	DM_CRASH_RETRY	2026-12-13 복수 판독	source/src/nvn_host/nvn_backend_loader.cpp	264	264	DM_CRASH_RETRY	getenv. 공통 로더와 각 모듈의 재시도 범위·설치 시점 대조.
+환경 변수	DM_VK_CLEAR_LOG	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	1320	1320	DM_VK_CLEAR_LOG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	DM_VK_CS_SKIP	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_eden.inc	497	497	DM_VK_CS_SKIP	getenv. 파이프라인 미완료 시 연산 생략. 코어별 첫 대기와 이후 반환 경로 확인.
+환경 변수	DM_VK_CS_SKIP	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	505	505	DM_VK_CS_SKIP	getenv. 파이프라인 미완료 시 연산 생략. 코어별 첫 대기와 이후 반환 경로 확인.
+환경 변수	DM_VK_HTAB_SCAN	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	2124	2124	DM_VK_HTAB_SCAN	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	DM_VK_OOT_ACTOR_DIAG	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	258	258	DM_VK_OOT_ACTOR_DIAG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	DM_VK_OOT_DLSS	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	6494	6494	DM_VK_OOT_DLSS	getenv 대조 위치. 게임 패치·프레임 생성·리플레이가 독립 판독. 타이틀 및 채널 조건 대조.
+환경 변수	DM_VK_OOT_DLSS	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	7021	7021	DM_VK_OOT_DLSS	getenv 대조 위치. 게임 패치·프레임 생성·리플레이가 독립 판독. 타이틀 및 채널 조건 대조.
+환경 변수	DM_VK_OOT_DLSS	2026-12-13 복수 판독	source/src/core/loader/nso.cpp	772	772	DM_VK_OOT_DLSS	getenv 대조 위치. 게임 패치·프레임 생성·리플레이가 독립 판독. 타이틀 및 채널 조건 대조.
+환경 변수	DM_VK_OOT_DLSS	2026-12-13 복수 판독	source/src/video_core/renderer_vulkan/nvn_streamline.cpp	86	86	DM_VK_OOT_DLSS	getenv. 게임 패치·프레임 생성·리플레이가 독립 판독. 타이틀 및 채널 조건 대조.
+환경 변수	DM_VK_OOT_DLSS_DEBUG	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	7035	7035	DM_VK_OOT_DLSS_DEBUG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	DM_VK_S28_UNTRACKED_MB	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_core.c	1484	1484	DM_VK_S28_UNTRACKED_MB	getenv 대조 위치. Switch 1 자체 판독과 Switch 2 정책 경유를 구분. 기본값 동일성 전제 금지.
+환경 변수	DM_VK_S28_UNTRACKED_MB	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	353	353	DM_VK_S28_UNTRACKED_MB	정책 키. Switch 1 자체 판독과 Switch 2 정책 경유를 구분. 기본값 동일성 전제 금지.
+환경 변수	DM_VK_SHADOWDIAG	2026-12-13 동작 조건	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3268	3268	DM_VK_SHADOWDIAG	getenv. 모드 2는 GPU 완료 대기를 추가. 관찰 전용 모드와 구분.
+환경 변수	DM_VK_TRACE_FS	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	1319	1319	DM_VK_TRACE_FS	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_AMP_CORPUS	2026-12-13 계측 설정	source/src/video_core/nvn/nvn_shader_bridge.cpp	204	204	NXN1X_AMP_CORPUS	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_DLSSMAP	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1345	1345	NXN1X_DLSSMAP	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DLSSMAP	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1345	1345	NXN1X_DLSSMAP	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DLSSMAP_DIR	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1346	1346	NXN1X_DLSSMAP_DIR	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DLSSMAP_DIR	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1346	1346	NXN1X_DLSSMAP_DIR	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DLSSMAP_TRIGGER	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1353	1353	NXN1X_DLSSMAP_TRIGGER	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DLSSMAP_TRIGGER	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1353	1353	NXN1X_DLSSMAP_TRIGGER	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DRAWTIME	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	5854	5854	NXN1X_DRAWTIME	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_DRAWTIME	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	5911	5911	NXN1X_DRAWTIME	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_FAILED_SHADER_DUMP	2026-12-13 계측 설정	source/src/video_core/nvn/nvn_shader_bridge.cpp	745	745	NXN1X_FAILED_SHADER_DUMP	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_FG_CAMERA	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	357	357	NXN1X_FG_CAMERA	정책 키 대조 위치. 카메라 정책·NVN 기록·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_CAMERA	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_fg_camera.inc	62	62	NXN1X_FG_CAMERA	getenv 대조 위치. 카메라 정책·NVN 기록·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_CAMERA	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	346	346	NXN1X_FG_CAMERA	정책 키 대조 위치. 카메라 정책·NVN 기록·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_CAMERA	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_fg_camera.inc	67	67	NXN1X_FG_CAMERA	getenv 대조 위치. 카메라 정책·NVN 기록·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_CAMERA	2026-12-13 복수 판독	source/src/video_core/renderer_vulkan/nvn_streamline.cpp	90	90	NXN1X_FG_CAMERA	getenv. 카메라 정책·NVN 기록·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_RECON	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	351	351	NXN1X_FG_RECON	정책 키 대조 위치. 재구성 정책·NVN·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_RECON	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_fg_recon.inc	38	38	NXN1X_FG_RECON	getenv 대조 위치. 재구성 정책·NVN·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_RECON	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	340	340	NXN1X_FG_RECON	정책 키 대조 위치. 재구성 정책·NVN·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_RECON	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_fg_recon.inc	38	38	NXN1X_FG_RECON	getenv 대조 위치. 재구성 정책·NVN·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FG_RECON	2026-12-13 복수 판독	source/src/video_core/renderer_vulkan/nvn_streamline.cpp	88	88	NXN1X_FG_RECON	getenv. 재구성 정책·NVN·Streamline 판정에서 별도 참조.
+환경 변수	NXN1X_FORCE_SW2	2026-12-13 동작 조건	source/src/core/core.cpp	138	138	NXN1X_FORCE_SW2	getenv. 명시 시 정상 검출한 Switch 1 레이아웃의 코어 선택까지 덮어씀.
+환경 변수	NXN1X_FRAME_DRAW_DIAG	2026-12-13 계측 설정	source/src/video_core/frame_draw_diag.h	24	24	NXN1X_FRAME_DRAW_DIAG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_FRAME_DRAW_DIAG_VALUES	2026-12-13 계측 설정	source/src/video_core/frame_draw_diag.h	58	58	NXN1X_FRAME_DRAW_DIAG_VALUES	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_GPU_PROBE	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_core.c	5094	5094	NXN1X_GPU_PROBE	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_IOCTL_IO	2026-12-13 계측 설정	source/src/core/hle/service/nvdrv/nvdrv_interface.cpp	87	87	NXN1X_IOCTL_IO	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_LAST_WORK_DIAG	2026-12-13 계측 설정	source/src/video_core/last_work_diag.h	81	81	NXN1X_LAST_WORK_DIAG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_MKW_DLAA	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	352	352	NXN1X_MKW_DLAA	정책 키. Switch 2 정책 테이블 및 mkdl의 직접 판독. 옵션 갱신 시점과 우선순위 대조.
+환경 변수	NXN1X_MKW_DLAA	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_mkdl.inc	43	43	NXN1X_MKW_DLAA	getenv. Switch 2 정책 테이블 및 mkdl의 직접 판독. 옵션 갱신 시점과 우선순위 대조.
+환경 변수	NXN1X_MOVIE_NVRM	2026-12-13 복수 판독	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	4550	4550	NXN1X_MOVIE_NVRM	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_MOVIE_NVRM	2026-12-13 복수 판독	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	5048	5048	NXN1X_MOVIE_NVRM	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_NX2_PROBE	2026-12-13 기존 조건 대조	source/src/core/arm/nce/nx2_probe.h	95	95	NXN1X_NX2_PROBE	값 비교 없이 존재 여부 사용. 0도 참. 적용 지점과 진단 빌드 조건은 별도.
+환경 변수	NXN1X_OOT_JOIN_REPLAY_PRESENT	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	360	360	NXN1X_OOT_JOIN_REPLAY_PRESENT	정책 키. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_OOT_JOIN_REPLAY_PRESENT	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	349	349	NXN1X_OOT_JOIN_REPLAY_PRESENT	정책 키. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_OOT_LIGHTING_SAMPLERS	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	359	359	NXN1X_OOT_LIGHTING_SAMPLERS	정책 키. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_OOT_LIGHTING_SAMPLERS	2026-12-13 복수 판독	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	348	348	NXN1X_OOT_LIGHTING_SAMPLERS	정책 키. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_OUNCE_TRUE	2026-12-13 동작 조건	source/src/core/loader/nso.cpp	283	283	NXN1X_OUNCE_TRUE	getenv. 일치하는 SDK 질의 반환값 수정. 호스트 채널과 별도 제어.
+환경 변수	NXN1X_SCALE2X_ARRAY	2026-12-13 복수 판독	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3070	3070	NXN1X_SCALE2X_ARRAY	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_SCALE2X_ARRAY	2026-12-13 복수 판독	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3071	3071	NXN1X_SCALE2X_ARRAY	getenv. 모듈별 독립 판독. 호출 시점과 상태는 따로 확인.
+환경 변수	NXN1X_SCALE2X_OFF	2026-12-13 복수 판독	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	361	361	NXN1X_SCALE2X_OFF	정책 키. 공통 설정과 채널 정책에서 함께 참조. Switch 2 고정 배율 확인.
+환경 변수	NXN1X_SCALE2X_OFF	2026-12-13 복수 판독	source/src/common/settings.cpp	454	454	NXN1X_SCALE2X_OFF	getenv. 공통 설정과 채널 정책에서 함께 참조. Switch 2 고정 배율 확인.
+환경 변수	NXN1X_THREAD_DUMP	2026-12-13 계측 설정	source/src/core/hle/kernel/nx2_thread_dump.h	34	34	NXN1X_THREAD_DUMP	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_TMPSCAN	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	5984	5984	NXN1X_TMPSCAN	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_UNMAPPED_READ_DIAG	2026-12-13 계측 설정	source/src/common/unmapped_read_diag.h	42	42	NXN1X_UNMAPPED_READ_DIAG	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_VSMIR_WHO	2026-12-13 계측 설정	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	961	961	NXN1X_VSMIR_WHO	getenv. 진단·기록 활성 조건. 판독 지점 기준.
+환경 변수	NXN1X_X18_TRACE	2026-12-13 계측 설정	source/src/core/arm/nce/windows_x18_fallback_runner.cpp	63	63	NXN1X_X18_TRACE	getenv. 진단·기록 활성 조건. 판독 지점 기준.

@@ -1357,3 +1357,347 @@ P04	좌표 분기	case TextureType::_3D:	source/src/shader_recompiler/frontend/m
 P04	좌표 분기	case TextureType::CUBE:	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_fetch.cpp	71	72	case 구현 공유	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_operand.h:55	3D와 큐브는 같은 세 부동소수점 좌표 레지스터를 소비.
 P04	좌표 분기	case TextureType::_3D:	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gather.cpp	69	70	case 구현 공유	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_operand.h:55	3D와 큐브는 같은 세 부동소수점 좌표 레지스터를 소비.
 P04	좌표 분기	case TextureType::CUBE:	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gather.cpp	73	74	case 구현 공유	source/src/shader_recompiler/frontend/maxwell/translate/impl/texture_operand.h:55	3D와 큐브는 같은 세 부동소수점 좌표 레지스터를 소비.
+D261213-A001	switch 본문	switch(operation)	source/src/shader_recompiler/frontend/ampere/emit_float.cpp	416	443	후속 검토		검수 범위. Ampere 내부 본문 일치. 단정밀도와 반정밀도 연산의 자료형과 반올림 전제 대조.
+D261213-A001	switch 본문	switch(operation)	source/src/shader_recompiler/frontend/ampere/emit_half.cpp	299	326	후속 검토		검수 범위. Ampere 내부 본문 일치. 단정밀도와 반정밀도 연산의 자료형과 반올림 전제 대조.
+D261213-A002	함수 본문	SignExtend	source/src/shader_recompiler/frontend/ampere/emit_memory.cpp	81	84	후속 검토		검수 범위. Ampere 내부 본문 일치. 부호 확장 비트 수와 입력 자료형 확인.
+D261213-A002	함수 본문	SignExtend	source/src/shader_recompiler/frontend/ampere/emit_uniform.cpp	86	89	후속 검토		검수 범위. Ampere 내부 본문 일치. 부호 확장 비트 수와 입력 자료형 확인.
+D261213-A003	함수 본문	FromLane	source/src/shader_recompiler/frontend/ampere/emit_tensor.cpp	74	76	후속 검토		검수 범위. Ampere 내부 본문 일치. lane 선택과 자료형 전제 확인.
+D261213-A003	함수 본문	FromLane	source/src/shader_recompiler/frontend/ampere/emit_warp.cpp	76	78	후속 검토		검수 범위. Ampere 내부 본문 일치. lane 선택과 자료형 전제 확인.
+D261213-A004	함수 본문	ControlOf	source/src/shader_recompiler/frontend/ampere/semantics_analysis.cpp	401	406	후속 검토		검수 범위. Ampere 내부 본문 일치. 서로 다른 분석기의 블록 종료 규칙 대조.
+D261213-A004	함수 본문	ControlOf	source/src/shader_recompiler/frontend/ampere/semantics_analysis.cpp	1198	1203	후속 검토		검수 범위. Ampere 내부 본문 일치. 서로 다른 분석기의 블록 종료 규칙 대조.
+D261213-B001	함수 본문	nvn_lookup	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	146	159	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B001	함수 본문	nvn_lookup	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	148	161	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B002	함수 본문	nvrm_color	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	4526	4530	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B002	함수 본문	nvrm_color	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	5024	5028	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B003	함수 본문	nvrm_pool_handle	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	4531	4546	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B003	함수 본문	nvrm_pool_handle	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	5029	5044	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B004	함수 본문	nvrm_offered	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	4547	4554	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B004	함수 본문	nvrm_offered	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	5045	5052	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B005	함수 본문	nvrm_refused	modules/nvn_sw1/dm/gfx/nvn/hle_nvn.c	4555	4558	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B005	함수 본문	nvrm_refused	modules/nvn_sw2/dm/gfx/nvn/hle_nvn.c	5053	5056	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B006	함수 본문	resolve_locked	modules/nvn_sw1/dm/nxn1x/nvnh_policy.c	496	571	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B006	함수 본문	resolve_locked	modules/nvn_sw2/dm/nxn1x/nvnh_policy.c	490	565	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B007	함수 본문	pool_lazy_configure	modules/nvn_sw1/dm/windows/gfx_vk_core.c	1142	1145	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B007	함수 본문	pool_lazy_configure	modules/nvn_sw2/dm/windows/gfx_vk_core.c	1142	1145	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B008	함수 본문	pool_lazy	modules/nvn_sw1/dm/windows/gfx_vk_core.c	1151	1164	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B008	함수 본문	pool_lazy	modules/nvn_sw2/dm/windows/gfx_vk_core.c	1151	1164	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B009	함수 본문	occ2_init	modules/nvn_sw1/dm/windows/gfx_vk_core.c	6335	6365	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B009	함수 본문	occ2_init	modules/nvn_sw2/dm/windows/gfx_vk_core.c	6467	6497	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B010	함수 본문	occ2_resolve	modules/nvn_sw1/dm/windows/gfx_vk_core.c	6713	6898	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B010	함수 본문	occ2_resolve	modules/nvn_sw2/dm/windows/gfx_vk_core.c	6851	7036	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B011	함수 본문	occ2_dropped	modules/nvn_sw1/dm/windows/gfx_vk_core.c	6933	6948	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B011	함수 본문	occ2_dropped	modules/nvn_sw2/dm/windows/gfx_vk_core.c	7071	7086	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B012	함수 본문	eden_ready_w	modules/nvn_sw1/dm/windows/gfx_vk_eden.inc	443	465	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B012	함수 본문	eden_ready_w	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	449	471	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B013	함수 본문	csskip_on	modules/nvn_sw1/dm/windows/gfx_vk_eden.inc	494	502	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B013	함수 본문	csskip_on	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	502	510	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B014	switch 본문	switch(b->kind)	modules/nvn_sw1/dm/windows/gfx_vk_eden.inc	2157	2162	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B014	switch 본문	switch(b->kind)	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	2266	2271	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B015	함수 본문	eden_payload_psc	modules/nvn_sw1/dm/windows/gfx_vk_eden.inc	2132	2167	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B015	함수 본문	eden_payload_psc	modules/nvn_sw2/dm/windows/gfx_vk_eden.inc	2241	2276	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B016	함수 본문	persist_stale_read	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	2437	2448	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B016	함수 본문	persist_stale_read	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	2566	2577	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B017	함수 본문	vk_pd_present	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	3086	3100	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B017	함수 본문	vk_pd_present	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	3197	3211	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B018	함수 본문	vk_end_pass	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	3627	3679	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B018	함수 본문	vk_end_pass	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	3846	3898	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B019	함수 본문	replay_dlss	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	6021	6096	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B019	함수 본문	replay_dlss	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	6548	6623	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B020	함수 본문	copy_b2t	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	7161	7222	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B020	함수 본문	copy_b2t	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	7755	7816	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B021	함수 본문	sec_run_build	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	9228	9284	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B021	함수 본문	sec_run_build	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	9834	9890	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B022	함수 본문	oot_occ_enabled	modules/nvn_sw1/dm/windows/gfx_vk_oot_occlusion.inc	18	60	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B022	함수 본문	oot_occ_enabled	modules/nvn_sw2/dm/windows/gfx_vk_oot_occlusion.inc	18	60	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B023	함수 본문	note_image_write	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	211	219	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B023	함수 본문	note_image_write	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	213	221	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B024	함수 본문	content_cpu_upload	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	255	264	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B024	함수 본문	content_cpu_upload	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	257	266	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B025	함수 본문	vk_rescale_array_on	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3068	3072	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B025	함수 본문	vk_rescale_array_on	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3069	3073	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B026	함수 본문	vk_rescale_eligible	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3073	3093	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B026	함수 본문	vk_rescale_eligible	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3074	3094	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B027	함수 본문	nvnh_video_target	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3230	3242	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B027	함수 본문	nvnh_video_target	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3216	3228	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B028	함수 본문	nvnh_vic_output_written	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3243	3253	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B028	함수 본문	nvnh_vic_output_written	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3229	3239	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B029	함수 본문	image_view_result	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3301	3403	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B029	함수 본문	image_view_result	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3355	3457	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B030	함수 본문	vk_oot_lighting_pass	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3569	3581	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B030	함수 본문	vk_oot_lighting_pass	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3675	3687	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B031	함수 본문	vk_oot_lighting_sampler	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3583	3631	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B031	함수 본문	vk_oot_lighting_sampler	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	3689	3737	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B032	switch 본문	switch(f)	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3955	3965	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B032	switch 본문	switch(f)	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	4229	4239	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B033	함수 본문	bc_block_bytes	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3954	3966	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B033	함수 본문	bc_block_bytes	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	4228	4240	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B034	함수 본문	vk_raw_block_view	modules/nvn_sw1/dm/windows/gfx_vk_tex.c	3967	3972	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-B034	함수 본문	vk_raw_block_view	modules/nvn_sw2/dm/windows/gfx_vk_tex.c	4241	4246	분리 보존		검수 범위. 두 NVN 모듈에서 본문 일치. 전처리 조건과 각 모듈의 상태·호출자가 달라질 수 있어 독립 유지.
+D261213-D001	함수 본문	dlm_ring_copy	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	200	210	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D001	함수 본문	dlm_ring_copy	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	200	210	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D002	함수 본문	dlm_writer_main	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	211	234	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D002	함수 본문	dlm_writer_main	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	211	234	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D003	함수 본문	dlm_put	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	236	262	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D003	함수 본문	dlm_put	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	236	262	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D004	함수 본문	dlm_bf	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	265	276	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D004	함수 본문	dlm_bf	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	265	276	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D005	함수 본문	dlm_out_flush	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	277	281	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D005	함수 본문	dlm_out_flush	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	277	281	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D006	함수 본문	dlm_end	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	283	302	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D006	함수 본문	dlm_end	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	283	302	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D007	함수 본문	dlm_floats	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	308	315	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D007	함수 본문	dlm_floats	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	308	315	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D008	함수 본문	dlm_hash	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	316	329	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D008	함수 본문	dlm_hash	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	316	329	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D009	함수 본문	dlm_mine	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	332	336	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D009	함수 본문	dlm_mine	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	332	336	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D010	함수 본문	dlm_ver_slot	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	340	356	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D010	함수 본문	dlm_ver_slot	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	340	356	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D011	함수 본문	dlm_res	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	358	374	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D011	함수 본문	dlm_res	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	358	374	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D012	함수 본문	dlm_gpu_written	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	375	380	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D012	함수 본문	dlm_gpu_written	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	375	380	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D013	함수 본문	dlm_event	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	386	389	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D013	함수 본문	dlm_event	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	386	389	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D014	함수 본문	dlm_texref	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	390	401	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D014	함수 본문	dlm_texref	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	390	401	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D015	함수 본문	dlm_region	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	402	404	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D015	함수 본문	dlm_region	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	402	404	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D016	함수 본문	vk_dlm_image_write	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	406	423	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D016	함수 본문	vk_dlm_image_write	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	406	423	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D017	switch 본문	switch(f)	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	430	438	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D017	switch 본문	switch(f)	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	430	438	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D018	함수 본문	dlm_texel_bytes	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	427	439	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D018	함수 본문	dlm_texel_bytes	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	427	439	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D019	함수 본문	dlm_stage_free	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	440	444	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D019	함수 본문	dlm_stage_free	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	440	444	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D020	함수 본문	dlm_stage_open	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	446	469	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D020	함수 본문	dlm_stage_open	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	446	469	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D021	함수 본문	dlm_sample_skip	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	470	476	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D021	함수 본문	dlm_sample_skip	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	470	476	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D022	함수 본문	dlm_sample_new	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	478	489	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D022	함수 본문	dlm_sample_new	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	478	489	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D023	함수 본문	dlm_sample_gate	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	490	500	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D023	함수 본문	dlm_sample_gate	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	490	500	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D024	함수 본문	dlm_sample	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	503	545	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D024	함수 본문	dlm_sample	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	503	545	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D025	함수 본문	dlm_stage_seal	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	546	550	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D025	함수 본문	dlm_stage_seal	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	546	550	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D026	함수 본문	dlm_readback	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	551	580	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D026	함수 본문	dlm_readback	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	551	580	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D027	함수 본문	dlm_uniform_bytes	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	585	621	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D027	함수 본문	dlm_uniform_bytes	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	585	621	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D028	함수 본문	dlm_blob	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	623	642	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D028	함수 본문	dlm_blob	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	623	642	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D029	함수 본문	dlm_bind_uniform	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	643	658	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D029	함수 본문	dlm_bind_uniform	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	643	658	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D030	함수 본문	dlm_sampler	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	659	667	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D030	함수 본문	dlm_sampler	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	659	667	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D031	함수 본문	dlm_note_read	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	669	673	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D031	함수 본문	dlm_note_read	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	669	673	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D032	함수 본문	dlm_bind_texture	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	675	701	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D032	함수 본문	dlm_bind_texture	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	675	701	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D033	함수 본문	dlm_pipe	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	703	740	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D033	함수 본문	dlm_pipe	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	703	740	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D034	함수 본문	dlm_binds	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	742	786	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D034	함수 본문	dlm_binds	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	742	786	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D035	함수 본문	dlm_word_differs	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	791	799	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D035	함수 본문	dlm_word_differs	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	791	799	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D036	함수 본문	dlm_cam_note	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	800	830	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D036	함수 본문	dlm_cam_note	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	800	830	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D037	함수 본문	dlm_cam_take_ref	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	831	835	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D037	함수 본문	dlm_cam_take_ref	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	831	835	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D038	함수 본문	dlm_pass_new_shader	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	839	844	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D038	함수 본문	dlm_pass_new_shader	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	839	844	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D039	함수 본문	vk_dlm_draw	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	845	881	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D039	함수 본문	vk_dlm_draw	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	845	881	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D040	함수 본문	dlm_sample_reads	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	883	891	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D040	함수 본문	dlm_sample_reads	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	883	891	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D041	함수 본문	vk_dlm_dispatch	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	892	904	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D041	함수 본문	vk_dlm_dispatch	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	892	904	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D042	함수 본문	dlm_op_dlss	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	905	920	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D042	함수 본문	dlm_op_dlss	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	905	920	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D043	함수 본문	dlm_op_draw_tex	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	921	932	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D043	함수 본문	dlm_op_draw_tex	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	921	932	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D044	함수 본문	vk_dlm_dlss_result	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	933	938	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D044	함수 본문	vk_dlm_dlss_result	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	933	938	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D045	switch 본문	switch(op)	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	956	1022	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D045	switch 본문	switch(op)	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	956	1022	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D046	함수 본문	vk_dlm_op	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	939	1023	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D046	함수 본문	vk_dlm_op	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	939	1023	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D047	함수 본문	dlm_att_view	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1024	1027	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D047	함수 본문	dlm_att_view	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1024	1027	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D048	함수 본문	dlm_att_used	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1028	1032	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D048	함수 본문	dlm_att_used	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1028	1032	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D049	함수 본문	vk_dlm_pass_begin	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1033	1069	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D049	함수 본문	vk_dlm_pass_begin	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1033	1069	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D050	함수 본문	vk_dlm_present	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1096	1113	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D050	함수 본문	vk_dlm_present	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1096	1113	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D051	함수 본문	dlm_status	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1116	1123	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D051	함수 본문	dlm_status	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1116	1123	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D052	함수 본문	dlm_clean	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1124	1127	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D052	함수 본문	dlm_clean	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1124	1127	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D053	함수 본문	dlm_health	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1128	1147	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D053	함수 본문	dlm_health	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1128	1147	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D054	함수 본문	dlm_track_line	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1148	1175	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D054	함수 본문	dlm_track_line	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1148	1175	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D055	함수 본문	dlm_trigger_taken	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1176	1183	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D055	함수 본문	dlm_trigger_taken	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1176	1183	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D056	함수 본문	dlm_auto_due	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1185	1191	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D056	함수 본문	dlm_auto_due	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1185	1191	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D057	함수 본문	dlm_set_begin	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1192	1207	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D057	함수 본문	dlm_set_begin	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1192	1207	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D058	함수 본문	dlm_pictures	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1208	1221	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D058	함수 본문	dlm_pictures	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1208	1221	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D059	함수 본문	dlm_ir_step	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1222	1233	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D059	함수 본문	dlm_ir_step	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1222	1233	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D060	switch 본문	switch(g_dlm.phase)	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1238	1280	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D060	switch 본문	switch(g_dlm.phase)	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1238	1280	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D061	함수 본문	dlm_phase_next	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1234	1281	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D061	함수 본문	dlm_phase_next	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1234	1281	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D062	switch 본문	switch(phase)	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1284	1289	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D062	switch 본문	switch(phase)	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1284	1289	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D063	함수 본문	dlm_detail_frame	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1283	1290	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D063	함수 본문	dlm_detail_frame	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1283	1290	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D064	함수 본문	dlm_step	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1292	1312	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D064	함수 본문	dlm_step	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1292	1312	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D065	함수 본문	dlm_buf_make	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1313	1319	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D065	함수 본문	dlm_buf_make	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1313	1319	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D066	함수 본문	dlm_open_files	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1320	1330	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D066	함수 본문	dlm_open_files	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1320	1330	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D067	함수 본문	dlm_init	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1343	1377	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D067	함수 본문	dlm_init	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1343	1377	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D068	함수 본문	vk_dlm_poll	modules/nvn_sw1/dm/windows/gfx_vk_dlssmap.inc	1378	1405	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-D068	함수 본문	vk_dlm_poll	modules/nvn_sw2/dm/windows/gfx_vk_dlssmap.inc	1378	1405	분리 보존		검수 범위. DLSSMap 양쪽 기록기의 같은 본문. 상태와 스케일 처리 차이가 있어 모듈별로 유지.
+D261213-I001	함수 본문	nvnh_memory_api_valid	modules/nvn_sw1/dm/nxn1x/nvnh_memory.h	49	52	분리 보존		비교 위치. 호스트와 각 DLL의 메모리 ABI 유효성 검사. 버전과 구조체 크기를 모듈별로 대조.
+D261213-I001	함수 본문	nvnh_memory_api_valid	modules/nvn_sw2/dm/nxn1x/nvnh_memory.h	49	52	분리 보존		비교 위치. 호스트와 각 DLL의 메모리 ABI 유효성 검사. 버전과 구조체 크기를 모듈별로 대조.
+D261213-I001	함수 본문	nvnh_memory_api_valid	source/src/nvn_host/include/nvnh_memory.h	49	52	분리 보존		검수 범위. 호스트와 각 DLL의 메모리 ABI 유효성 검사. 버전과 구조체 크기를 모듈별로 대조.
+D261213-M001	switch 본문	switch(type)	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	67	74	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M001	switch 본문	switch(type)	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	62	69	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M002	함수 본문	HasChildren	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	66	75	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M002	함수 본문	HasChildren	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	61	70	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M003	switch 본문	switch(stmt->type)	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	159	172	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M003	switch 본문	switch(stmt->type)	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	154	167	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M004	함수 본문	DumpExpr	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	158	173	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M004	함수 본문	DumpExpr	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	153	168	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M005	함수 본문	SanitizeNoBreaks	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	233	237	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M005	함수 본문	SanitizeNoBreaks	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	228	232	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M006	함수 본문	Level	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	239	247	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M006	함수 본문	Level	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	234	242	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M007	함수 본문	IsDirectlyRelated	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	249	272	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M007	함수 본문	IsDirectlyRelated	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	244	267	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M008	함수 본문	AreSiblings	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	278	293	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M008	함수 본문	AreSiblings	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	273	288	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M009	함수 본문	SiblingFromNephew	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	295	302	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M009	함수 본문	SiblingFromNephew	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	290	297	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M010	함수 본문	AreOrdered	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	304	325	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M010	함수 본문	AreOrdered	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	299	320	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M011	함수 본문	RemoveGoto	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	348	396	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M011	함수 본문	RemoveGoto	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	343	391	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M012	함수 본문	EliminateAsConditional	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	522	531	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M012	함수 본문	EliminateAsConditional	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	508	517	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M013	함수 본문	EliminateAsLoop	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	533	542	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M013	함수 본문	EliminateAsLoop	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	519	528	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M014	switch 본문	switch(goto_stmt->up->type)	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	545	552	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M014	switch 본문	switch(goto_stmt->up->type)	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	531	538	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M015	함수 본문	MoveOutward	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	544	553	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M015	함수 본문	MoveOutward	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	530	539	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M016	switch 본문	switch(label_nested_stmt->type)	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	577	587	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M016	switch 본문	switch(label_nested_stmt->type)	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	563	573	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M017	함수 본문	MoveInward	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	555	591	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M017	함수 본문	MoveInward	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	541	577	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M018	함수 본문	Lift	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	593	617	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M018	함수 본문	Lift	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	579	603	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M019	함수 본문	MoveOutwardIf	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	619	642	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M019	함수 본문	MoveOutwardIf	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	605	628	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M020	함수 본문	MoveOutwardLoop	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	644	661	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M020	함수 본문	MoveOutwardLoop	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	630	647	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M021	함수 본문	TryFindForwardBlock	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	669	680	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M021	함수 본문	TryFindForwardBlock	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	655	666	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M022	switch 본문	switch(stmt.type)	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	683	696	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M022	switch 본문	switch(stmt.type)	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	669	682	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M023	함수 본문	VisitExpr	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	682	697	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M023	함수 본문	VisitExpr	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	668	683	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M024	함수 본문	MergeBlock	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	911	919	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M024	함수 본문	MergeBlock	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	893	901	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M025	함수 본문	DemoteCombinationPass	source/src/shader_recompiler/frontend/ampere/structured_control_flow.cpp	921	1026	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M025	함수 본문	DemoteCombinationPass	source/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp	903	1008	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M026	함수 본문	GenerateBlocks	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	32	49	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M026	함수 본문	GenerateBlocks	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	27	44	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M027	함수 본문	RemoveUnreachableBlocks	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	51	61	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M027	함수 본문	RemoveUnreachableBlocks	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	46	56	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M028	switch 본문	switch(*imap)	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	89	97	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M028	switch 본문	switch(*imap)	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	84	92	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M029	함수 본문	CollectInterpolationInfo	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	63	101	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M029	함수 본문	CollectInterpolationInfo	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	58	96	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M030	함수 본문	AddNVNStorageBuffers	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	103	140	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M030	함수 본문	AddNVNStorageBuffers	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	98	135	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M031	함수 본문	EmitGeometryPassthrough	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	142	198	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M031	함수 본문	EmitGeometryPassthrough	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	174	230	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M032	switch 본문	switch(output_topology)	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	201	208	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M032	switch 본문	switch(output_topology)	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	233	240	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M033	함수 본문	GetOutputTopologyVertices	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	200	209	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M033	함수 본문	GetOutputTopologyVertices	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	232	241	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M034	함수 본문	FindFreeRegister	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	211	227	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M034	함수 본문	FindFreeRegister	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	243	259	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M035	함수 본문	LowerViewportMask	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	229	254	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M035	함수 본문	LowerViewportMask	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	261	286	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M036	함수 본문	LowerGeometryPassthrough	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	256	272	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M036	함수 본문	LowerGeometryPassthrough	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	288	304	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M037	함수 본문	AddMeshLines	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	276	296	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M037	함수 본문	AddMeshLines	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	308	328	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M038	함수 본문	TightenOutputVertices	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	298	319	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M038	함수 본문	TightenOutputVertices	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	330	351	분리 보존		비교 위치. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M039	switch 본문	switch(program.stage)	source/src/shader_recompiler/frontend/ampere/translate_program.cpp	339	413	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-M039	switch 본문	switch(program.stage)	source/src/shader_recompiler/frontend/maxwell/translate_program.cpp	371	445	분리 보존		검수 범위. Ampere와 Maxwell의 독립 구현. 원본 경로를 헤더에 기록한 이식 범위로, 수정 누락 여부를 각 프런트엔드에서 대조.
+D261213-O001	함수 본문	o3g_taddr	modules/nvn_sw1/dm/windows/gfx_vk_exec.c	1463	1463	후속 검토		비교 위치. 주소 계산 본문 일치. Switch 2 내부의 두 사용처부터 확인하고 Switch 1과 분리 유지.
+D261213-O001	함수 본문	o3g_taddr	modules/nvn_sw2/dm/windows/gfx_vk_exec.c	1612	1612	후속 검토		비교 위치. 주소 계산 본문 일치. Switch 2 내부의 두 사용처부터 확인하고 Switch 1과 분리 유지.
+D261213-O001	함수 본문	oda_dep_id	modules/nvn_sw2/dm/windows/gfx_vk_ootdl_actor.inc	127	127	후속 검토		검수 범위. 주소 계산 본문 일치. Switch 2 내부의 두 사용처부터 확인하고 Switch 1과 분리 유지.
+D261213-T001	함수 본문	validation_line	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	46	53	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T001	함수 본문	validation_line	modules/nvn_sw1/dm/windows/tests/oot_flash_trace_vulkan_test.c	43	52	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T001	함수 본문	validation_line	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	47	54	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T001	함수 본문	validation_line	modules/nvn_sw2/dm/windows/tests/oot_flash_trace_vulkan_test.c	43	52	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T002	함수 본문	attach_vulkan	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	56	129	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T002	함수 본문	attach_vulkan	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	57	130	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T003	함수 본문	hold_queue	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	131	145	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T003	함수 본문	hold_queue	modules/nvn_sw1/dm/windows/tests/oot_flash_trace_vulkan_test.c	228	242	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T003	함수 본문	hold_queue	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	132	146	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T003	함수 본문	hold_queue	modules/nvn_sw2/dm/windows/tests/oot_flash_trace_vulkan_test.c	228	242	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T004	함수 본문	release_queue	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	146	149	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T004	함수 본문	release_queue	modules/nvn_sw1/dm/windows/tests/oot_flash_trace_vulkan_test.c	244	247	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T004	함수 본문	release_queue	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	147	150	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T004	함수 본문	release_queue	modules/nvn_sw2/dm/windows/tests/oot_flash_trace_vulkan_test.c	244	247	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T005	함수 본문	make_pool	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	151	160	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T005	함수 본문	make_pool	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	152	161	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T006	함수 본문	make_target	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	161	172	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T006	함수 본문	make_target	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	162	173	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T007	함수 본문	make_guest	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	173	190	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T007	함수 본문	make_guest	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	174	191	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T008	함수 본문	cell_color	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	193	198	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T008	함수 본문	cell_color	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	194	199	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T009	함수 본문	cell_motion	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	199	204	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T009	함수 본문	cell_motion	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	200	205	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T010	함수 본문	cell_depth	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	205	205	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T010	함수 본문	cell_depth	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	206	206	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T011	함수 본문	draw_frame	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	208	236	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T011	함수 본문	draw_frame	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	209	237	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T012	함수 본문	end_frame	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	238	245	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T012	함수 본문	end_frame	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	239	246	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T013	함수 본문	frames_with_held_gpu	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	252	269	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T013	함수 본문	frames_with_held_gpu	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	253	270	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T014	함수 본문	wait_for_writer	modules/nvn_sw1/dm/windows/tests/dlssmap_sample_vulkan_test.c	270	280	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T014	함수 본문	wait_for_writer	modules/nvn_sw2/dm/windows/tests/dlssmap_sample_vulkan_test.c	271	281	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T015	함수 본문	expect_option	modules/nvn_sw1/dm/windows/tests/oot_occlusion_policy_test.c	9	15	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T015	함수 본문	expect_option	modules/nvn_sw2/dm/windows/tests/oot_occlusion_policy_test.c	9	15	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T016	함수 본문	main	modules/nvn_sw1/dm/windows/tests/oot_occlusion_policy_test.c	17	58	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T016	함수 본문	main	modules/nvn_sw2/dm/windows/tests/oot_occlusion_policy_test.c	17	58	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T017	함수 본문	WordAt	source/src/tests/video_core/ampere_direct_corpus.h	48	52	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T017	함수 본문	WordAt	source/src/tests/video_core/ampere_exec_record.h	58	62	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T018	Python 함수 본문	windows_argv	tools/test_dlssmap_gpu.py	36	50	후속 검토		검수 범위. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-T018	Python 함수 본문	windows_argv	tools/test_oot_flash_trace.py	26	40	후속 검토		비교 위치. 시험·도구 전용. 실행 파일과 각 모듈의 시험 독립성을 유지하고 수정 시 두 기대값을 대조.
+D261213-V001	함수 본문	NowMs	source/src/video_core/last_work_diag.h	47	51	후속 검토		검수 범위. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.
+D261213-V001	함수 본문	NowMs	source/src/video_core/renderer_vulkan/cond_wait.h	275	279	후속 검토		비교 위치. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.
+D261213-V002	함수 본문	Now	source/src/video_core/nx2_async_readback.h	82	86	후속 검토		비교 위치. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.
+D261213-V002	함수 본문	NowNs	source/src/video_core/renderer_vulkan/nx2_vk_bypass.cpp	228	231	후속 검토		검수 범위. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.
+D261213-V003	함수 본문	NowUs	source/src/video_core/renderer_vulkan/vk_nxn1x_go_capture.cpp	26	26	후속 검토		검수 범위. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.
+D261213-V003	함수 본문	Now	source/src/video_core/renderer_vulkan/vk_queue_lock_trace.h	93	96	후속 검토		비교 위치. 시간 취득 본문 일치. 단위와 계측 활성 조건, 호출 스레드를 대조.

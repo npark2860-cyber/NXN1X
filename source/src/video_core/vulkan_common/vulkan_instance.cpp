@@ -13,6 +13,9 @@
 #include "common/common_types.h"
 #include "common/dynamic_library.h"
 #include "common/logging.h"
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+#include "common/settings.h"
+#endif
 #include <ranges>
 #include <vulkan/vulkan_core.h>
 #include "core/frontend/emu_window.h"
@@ -69,6 +72,19 @@ namespace {
     }
     if (window_type != Core::Frontend::WindowSystemType::Headless) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+        const auto available = [&](const char* name) {
+            return std::ranges::any_of(properties, [name](const auto& prop) {
+                return std::strcmp(name, prop.extensionName) == 0;
+            });
+        };
+        if (Settings::CurrentProgramIsSwitch2() &&
+            available(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) &&
+            available(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
+            extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+            extensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+        }
+#endif
         if (std::ranges::any_of(properties, [](const VkExtensionProperties& property) {
                 return std::strcmp(property.extensionName,
                                    VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;

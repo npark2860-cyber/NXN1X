@@ -281,6 +281,14 @@ static _Thread_local int g_seg_cuts;
 // that is the replay thread's (g_occ_draws, g_cb_draws, g_sub_pass, the render-condition census, ootbilerp's kept targets, r150's fresh copies, the attachment marks) is skipped
 // here and done by the replay thread at the hand-out; g_wk_abort: the segment cannot be recorded here (it is recorded again on the replay thread, seg_par_join)
 static _Thread_local int g_wk, g_wk_abort, g_wk_rerun, g_wk_pass_n, g_wk_in_sec;
+// dlssmap (gfx_vk_dlssmap.inc, NXN1X_DLSSMAP, log only): the hooks that sit above its include
+extern int g_vk_dlm;
+extern int g_vk_dlm_serial;
+void vk_dlm_pass_begin(void);
+void vk_dlm_pass_end(void);
+void vk_dlm_present(vkimg_t *im);
+void vk_dlm_poll(uint64_t done_fence);
+void vk_dlm_dlss_result(int result, int eligible);
 // S1e: why a worker could not record its segment (g_wk_abort; counted, the segment then recorded on the replay thread): an image lookup vk_tex refused (its g_vk_tex_refused:
 // a new image, an archived one, a storage upgrade, sparse tiles), a pass on targets the hand-out did not resolve, a decision or deferred-handle read off the dry pass's, a record
 // the hand-out rules keep off the workers (should not happen), a clear of a whole target larger than the pass (r76: a transfer clear and its marks), the walk stopping at
@@ -2806,6 +2814,7 @@ static int pass_commit(void) {
     ootd_pass();   // ootdlss D1a survey (DM_VK_OOTDLSS_SURVEY=1, log only)
     ck_mark(vk_cmd(), 1, S.sh[0] ? S.sh[0]->key : 0, S.sh[1] ? S.sh[1]->key : 0, S.pass_w, S.pass_h);   // gpuck
     S.pass_open = 1; g_vkst.passes++; if (!g_wk) g_sub_pass++;   // (S1e (parallel recording): the submission's pass numbers are the replay thread's; a worker's passes are not numbered)
+    if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_pass_begin();   // dlssmap (NXN1X_DLSSMAP, log only)
     // the bind cache starts empty in each pass on the Qualcomm driver: it did not keep the state a pass's draws set for the next pass (XC3 drew its lighting black). r129: kept on Turnip,
     // which keeps the bound state for the whole command buffer as Vulkan says (the host's own binds inside a submission, the masked clear and vk_cmd_split, move g_cmd_gen themselves)
     { if (g_x_passbc > 0) g_cmd_gen++; }   // R2 (parallel recording): g_cmd_gen is the thread's recording target's (gfx_vk.h)
@@ -3076,6 +3085,7 @@ static void pd_capture_img(vkimg_t *im, int kind) {
 }
 void vk_pd_present(vkimg_t *im) {   // NVN2 diagnostic (gfx_vk_present.c mtl_present): at each sampled present of a DM_VK_PASSDUMP_SIZE=ndsr* dump, the image handed to the screen (kind 3)
 #if defined(DM_NXN1X)
+    if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_present(im);   // dlssmap (NXN1X_DLSSMAP, log only)
     if (fg_frames_left && im) {
         void mtl_sub_begin(void); uint64_t mtl_sub_commit(void);
         const int own = !vk_sub_open();
@@ -3295,6 +3305,7 @@ void vk_pass_dump_poll(uint64_t done_fence) {   // gfx_vk_present.c, every prese
         }
     }
     fg_capture_poll(done_fence);
+    vk_dlm_poll(done_fence);   // dlssmap (NXN1X_DLSSMAP, log only): returns at once when the switch is off
     if (nvn_fg_collecting() && !nvn_fg_get_profile()) {
         static unsigned interval;
         if (++interval == 60) {
@@ -3646,6 +3657,7 @@ void vk_end_pass(void) {
             }
         }
 #endif
+        if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_pass_end();   // dlssmap (NXN1X_DLSSMAP, log only)
         if (scale_time_mode == 1) finish_pass_scale();
         vk_pass_ts(1, S.pass_w, S.pass_h, (uint32_t)S.cfmt[0], (uint32_t)g_pass_draws | (g_pass_draws ? (uint32_t)((g_pass_bb[2] - g_pass_bb[0]) & 0xffff) << 16 : 0));
         if (scale_time_mode != 1) finish_pass_scale();
@@ -6063,6 +6075,7 @@ static void replay_dlss(const p_dlss *record) {
         p->base[DLSS_COLOR][0], p->base[DLSS_COLOR][1], p->iw, p->ih);
     int result = eligible ? nvn_sr_evaluate(cb, resources, p->iw, p->ih, p->ow, p->oh,
         p->mv, p->jitter, p->pre_exposure, p->flags, p->reset, p->net) : -3;
+    if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_dlss_result(result, eligible);   // dlssmap (NXN1X_DLSSMAP, log only)
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
     if (result == 0) {
         vk_tex_content_changed(out);
@@ -6912,6 +6925,7 @@ static int ootdl_dispatch(const vkshader_t *cs) {   // 1: DLSS wrote the network
     return 1;
 }
 #endif
+#include "gfx_vk_dlssmap.inc"   // dlssmap: what a frame is made of, written down for tools/dlssmap.py (NXN1X_DLSSMAP, log only)
 // dispcond (Longshot vk_replay.cpp: a dispatch runs only while render_enabled): a false render condition or SetRenderEnable(false) drops the dispatches after it as it drops
 // the draws; a condition the GPU evaluates gates the dispatch with conditional rendering. A meter dispatch (exposure, probe_analyze) clears and copies its block around
 // the dispatch, which conditional rendering would not stop, so under a GPU condition it runs ungated as before and is counted [RED]. DM_VK_DISPATCH_COND=0: as before
@@ -6994,6 +7008,7 @@ static void dispatch_(const p_dispatch *d) {
 #if defined(DM_NXN1X)
         // ootdlss: after the payload (23:13 run: before it, eden_handle's evaluated handles read a stale query state and every one-texture one-image dispatch
         // showed its texture as its 2560x1440 image, so the network was never found); a DLSS that wrote the output returns as a failed preparation does
+        if (__builtin_expect(g_vk_dlm >= 2, 0)) vk_dlm_dispatch(cs, d, &ec.ep->pi, ec.pay);   // dlssmap (NXN1X_DLSSMAP, log only): a capture frame's dispatch and what it binds
         if (ootdl_dispatch(cs)) {
             if (meter_mode & NVN_METER_FLASH_TRACE)
                 vk_exposure_trace_skipped(cs->key, meter_mode, ec.meter.bindings, NVN_METER_UNSUPPORTED_DISPATCH);
@@ -8120,6 +8135,7 @@ static void exec_ops(const uint8_t *p) {
         if (g_occ2 >= 2 && !g_wk && h.op < 64 && (O3P_OPP >> h.op & 1) && S.pass_open == 0) vk_occ2_opp();
         if (__builtin_expect(g_glyphd, 0) && !g_wk && (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_CLEAR_COLOR)) glyphd_op(h.op, a);   // (glyph-atlas diagnostic)
         if (__builtin_expect(g_o3g.on, 0) && !g_wk && (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW || h.op == OP_CLEAR_COLOR || h.op == OP_CLEAR_DS)) o3g_op(h.op, a);   // occ-s3fast (DM_VK_OCC_CONDDIAG)   // occ-s3fast: an opportunity the plan counts (no pass open here; one that is open ends inside the op, vk_end_pass asks then)
+        if (__builtin_expect(g_vk_dlm, 0)) vk_dlm_op(h.op, a);   // dlssmap (NXN1X_DLSSMAP, log only)
         switch (h.op) {
         case OP_END: return;
         case OP_BEGIN: (void)state_op_on(&S, h.op, a, 1); break;   // (ubosnap: its markers; state_op_on ignores anything else)
@@ -8840,6 +8856,7 @@ static int seg_worker_refuse(void) {
 #if defined(DM_NXN1X)
     // Retried secondary buffers must not duplicate a draw or invert the capture's guest order.
     if (__atomic_load_n(&vk_drawdiff_frame, __ATOMIC_ACQUIRE) != UINT64_MAX) return 1;
+    if (g_vk_dlm_serial) return 1;   // dlssmap: a capture's records follow the stream order on the replay thread (the per-present track leaves the workers alone)
 #endif
     static int vsres = -1; if (vsres < 0) { const char *e = getenv("NXN1X_VSRES_DIAG"); vsres = e && *e && strtoull(e, NULL, 16) != 0; }   // (vsres_diag reads it once too)
     static int dprof = -1; if (dprof < 0) { const char *e = getenv("NXN1X_DRAWPROF"); dprof = e && *e && strtoull(e, NULL, 16) != 0; }   // (drawprof_begin reads it once too)

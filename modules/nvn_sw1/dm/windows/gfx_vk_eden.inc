@@ -2763,6 +2763,11 @@ vpull_done:
             drawdiff_capture(frame, arrays, elements, pi, &d, &o, pm_hit ? g_s35_ppay : pay, NULL);
         }
     }
+    if (__builtin_expect(g_vk_dlm >= 2 || g_vk_dlm_serial, 0)) {   // dlssmap (NXN1X_DLSSMAP, log only): a capture frame's draw and what it binds
+        void vk_dlm_draw(const p_draw *arrays, const p_draw_idx *elements, const nvn_eden_pipeline_info *pi, const nvn_eden_draw_state *state,
+                         const nvn_eden_dyn *dyn, const eden_entry *entries);
+        vk_dlm_draw(arrays, elements, pi, &d, &o, pm_hit ? g_s35_ppay : pay);
+    }
 #endif
     g_r131_dupok = 0; g_r142_ok = 0; g_r132_instok = 0; g_pofs_st[0] = g_pofs_st[1] = 0; g_irun_on = 0; g_r152_cand = 0;   // the diagnostic classes read the bundle's reflection: off
     uint64_t tk3 = dtick(), tdesc = g_vkst.ns_desc - ns_desc0; g_vkst.ns_pipe += tk3 - t0 - tdesc - (g_pd_ov - pd_ov0);   /* s46pc: paydiag's hashing in neither */   // as the bundle path: without the descriptor sets' time

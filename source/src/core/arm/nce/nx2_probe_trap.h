@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -144,7 +145,164 @@ inline void DumpRecent(u64 thread_id, u64 pc) {
     }
 }
 
+#if NXN1X_DIAGNOSTICS
+// gxqueue (nx2_probe.h): the queue families Galaxy's Vulkan driver returned, as the game stored them.
+inline void OnGalaxyQueueTrap(const GuestContext& guest, u64 thread_id) {
+    static std::atomic<u32> logs{0};
+    constexpr u32 MaxLogs = 4;
+    constexpr u64 CountOffset = 1360;
+    constexpr u64 FamiliesOffset = 1364;
+    constexpr u64 FamilySize = 24;
+    constexpr u32 MaxFamilies = 16;
+    if (logs.fetch_add(1, std::memory_order_relaxed) >= MaxLogs) {
+        return;
+    }
+    const u64 obj = guest.cpu_registers[19];
+    const u32 count = ReadOr<u32>(obj + CountOffset, 0xffffffffU);
+    LOG_ERROR(Core_ARM, "NX2PROBE gxqueue: tid={} obj={:#x} queue families={}", thread_id, obj, count);
+    for (u32 i = 0; i < std::min(count, MaxFamilies); ++i) {
+        const u64 f = obj + FamiliesOffset + i * FamilySize;
+        LOG_ERROR(Core_ARM, "NX2PROBE gxqueue:   family {}: flags={:#x} queueCount={} timestampValidBits={} granularity={}x{}x{}", i,
+                  ReadOr<u32>(f, 0xffffffffU), ReadOr<u32>(f + 4, 0xffffffffU), ReadOr<u32>(f + 8, 0xffffffffU),
+                  ReadOr<u32>(f + 12, 0xffffffffU), ReadOr<u32>(f + 16, 0xffffffffU), ReadOr<u32>(f + 20, 0xffffffffU));
+    }
+}
+
+// gxpipe (nx2_probe.h): running totals of pipeline creation calls (and their createInfoCount, x2) and of pipeline-cache
+// reads in Galaxy's driver, logged at most every 5 s from the trapping thread.
+inline void OnGalaxyPipeTrap(const GuestContext& guest, u64 thread_id) {
+    static std::atomic<u64> graphics_calls{0};
+    static std::atomic<u64> graphics_pipelines{0};
+    static std::atomic<u64> compute_calls{0};
+    static std::atomic<u64> compute_pipelines{0};
+    static std::atomic<u64> cache_reads{0};
+    static std::atomic<s64> next_log_ns{0};
+    constexpr s64 IntervalNs = 5'000'000'000;
+    const u64 count = guest.cpu_registers[2];
+    if (guest.pc == g_state.galaxy_graphics_pipelines_pc) {
+        graphics_calls.fetch_add(1, std::memory_order_relaxed);
+        graphics_pipelines.fetch_add(count, std::memory_order_relaxed);
+    } else if (guest.pc == g_state.galaxy_compute_pipelines_pc) {
+        compute_calls.fetch_add(1, std::memory_order_relaxed);
+        compute_pipelines.fetch_add(count, std::memory_order_relaxed);
+    } else {
+        cache_reads.fetch_add(1, std::memory_order_relaxed);
+        LOG_ERROR(Core_ARM, "NX2PROBE gxpipe: tid={} vkGetPipelineCacheData cache={:#x} size_ptr={:#x} data={:#x}",
+                  thread_id, guest.cpu_registers[1], guest.cpu_registers[2], guest.cpu_registers[3]);
+    }
+    const s64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    s64 due = next_log_ns.load(std::memory_order_relaxed);
+    if (now_ns < due || !next_log_ns.compare_exchange_strong(due, now_ns + IntervalNs)) {
+        return;
+    }
+    LOG_ERROR(Core_ARM, "NX2PROBE gxpipe: graphics calls={} pipelines={}, compute calls={} pipelines={}, cache reads={}",
+              graphics_calls.load(), graphics_pipelines.load(), compute_calls.load(), compute_pipelines.load(),
+              cache_reads.load());
+}
+
+// gxdev (nx2_probe.h): the device object's method 112 call in Galaxy's Vulkan driver, its arguments and its failure code.
+inline void OnGalaxyDevTrap(const GuestContext& guest, u64 thread_id) {
+    static std::atomic<u32> logs{0};
+    constexpr u32 MaxLogs = 16;
+    if (logs.fetch_add(1, std::memory_order_relaxed) >= MaxLogs) {
+        return;
+    }
+    const auto& x = guest.cpu_registers;
+    const auto dump = [](const char* name, u64 base, u64 size) {
+        constexpr u64 RowSize = 0x20;
+        for (u64 row = 0; row < size; row += RowSize) {
+            std::string words;
+            for (u64 offset = row; offset < row + RowSize; offset += sizeof(u32)) {
+                words += fmt::format(" {:08x}", ReadOr<u32>(base + offset, 0xffffffffU));
+            }
+            LOG_ERROR(Core_ARM, "NX2PROBE gxdev {}+{:03x}:{}", name, row, words);
+        }
+    };
+    if (guest.pc == g_state.galaxy_mode_build_pc) {
+        const u64 device = x[0];
+        const u64 versions = ReadOr<u64>(device + 88, 0);
+        LOG_ERROR(Core_ARM, "NX2PROBE gxdev mode builder: tid={} device={:#x} [+56]={} [[+88]+16]={} compute_flags={:#x} "
+                  "graphics_flags={:#x}", thread_id, device, ReadOr<u32>(device + 56, 0xffffffffU),
+                  ReadOr<u32>(versions + 16, 0xffffffffU), ReadOr<u32>(device + 104, 0xffffffffU),
+                  ReadOr<u32>(device + 108, 0xffffffffU));
+        dump("device", device, 0x100);
+        dump("device[+88]", versions, 0x40);
+        return;
+    }
+    if (guest.pc == g_state.galaxy_modes_pc) {
+        // x22: the device info. Its first 0x100 bytes map our characteristics onto it; then both mode lists.
+        const u64 info = x[22];
+        constexpr u64 DumpSize = 0x100;
+        constexpr u64 RowSize = 0x20;
+        LOG_ERROR(Core_ARM, "NX2PROBE gxdev modes: tid={} info={:#x} requested compute={} graphics={} flags={:#x}", thread_id, info,
+                  x[21], x[24], x[23]);
+        for (u64 row = 0; row < DumpSize; row += RowSize) {
+            std::string words;
+            for (u64 offset = row; offset < row + RowSize; offset += sizeof(u32)) {
+                words += fmt::format(" {:08x}", ReadOr<u32>(info + offset, 0xffffffffU));
+            }
+            LOG_ERROR(Core_ARM, "NX2PROBE gxdev info+{:03x}:{}", row, words);
+        }
+        constexpr u64 MaxModes = 8;
+        for (const auto [name, list_offset] : {std::pair{"graphics", u64{120}}, std::pair{"compute", u64{136}}}) {
+            const u64 list = ReadOr<u64>(info + list_offset, ~0ULL);
+            const u64 count = ReadOr<u64>(info + list_offset + 8, ~0ULL);
+            std::string modes;
+            for (u64 i = 0; i < std::min(count, MaxModes); ++i) {
+                modes += fmt::format(" {:#x}", ReadOr<u32>(list + i * sizeof(u32), 0xffffffffU));
+            }
+            LOG_ERROR(Core_ARM, "NX2PROBE gxdev {} modes: list={:#x} count={} values:{}", name, list, count, modes);
+        }
+        return;
+    }
+    if (guest.pc == g_state.galaxy_ctrl_fail_pc) {
+        constexpr u64 ArgsSize = 32;
+        std::string args;
+        for (u64 offset = 0; offset < ArgsSize; offset += sizeof(u32)) {
+            args += fmt::format(" {:08x}", ReadOr<u32>(guest.sp + offset, 0xffffffffU));
+        }
+        // x21: the channel index, x22/x23: the per-channel tables the handle came from.
+        LOG_ERROR(Core_ARM, "NX2PROBE gxdev control 0x20801210 failed: tid={} result={:#x} channel_index={} args:{}", thread_id,
+                  static_cast<u32>(x[0]), x[21], args);
+        return;
+    }
+    if (guest.pc == g_state.galaxy_dev_args_pc) {
+        // x7 is set by the trapped instruction (sub x7, x9, #97); x9 is its source.
+        LOG_ERROR(Core_ARM, "NX2PROBE gxdev call: tid={} x0={:#x} w1={:#x} w2={:#x} w3={:#x} w4={:#x} w5={:#x} x6={:#x} x7={:#x} "
+                  "target={:#x} this_vtable={:#x}", thread_id, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[9] - 97, x[8],
+                  ReadOr<u64>(x[0], ~0ULL));
+        return;
+    }
+    // About 55 checks branch to this label; lr (the last call's return) and x8/x9 (the last compared values) name the one taken.
+    LOG_ERROR(Core_ARM, "NX2PROBE gxdev failed: tid={} result={:#x} device={:#x}", thread_id, static_cast<u32>(x[0]), x[19]);
+    std::string regs;
+    for (size_t i = 0; i < 31; ++i) {
+        regs += fmt::format(" x{}={:#x}", i, x[i]);
+    }
+    LOG_ERROR(Core_ARM, "NX2PROBE gxdev failed regs:{} sp={:#x}", regs, guest.sp);
+}
+#endif
+
 inline void OnTrap(const GuestContext& guest, u64 thread_id) {
+#if NXN1X_DIAGNOSTICS
+    if (g_state.galaxy_queue_pc != 0) {
+        if (guest.pc == g_state.galaxy_queue_pc) {
+            OnGalaxyQueueTrap(guest, thread_id);
+        }
+        if (guest.pc == g_state.galaxy_dev_args_pc || guest.pc == g_state.galaxy_dev_fail_pc ||
+            guest.pc == g_state.galaxy_ctrl_fail_pc || guest.pc == g_state.galaxy_modes_pc ||
+            guest.pc == g_state.galaxy_mode_build_pc) {
+            OnGalaxyDevTrap(guest, thread_id);
+        }
+        if (guest.pc == g_state.galaxy_graphics_pipelines_pc || guest.pc == g_state.galaxy_compute_pipelines_pc ||
+            guest.pc == g_state.galaxy_cache_data_pc) {
+            OnGalaxyPipeTrap(guest, thread_id);
+        }
+        return;
+    }
+#endif
     const u64 base = g_state.module_base;
     Site kind = Site::None;
     for (const auto& def : MkwSites) {
