@@ -242,13 +242,22 @@ bool ForEachContainerEntry(const std::shared_ptr<NSP>& nsp, bool only_content,
             std::string version_string;
 
             if (title_type == TitleType::Update) {
-                if (const auto version_it = versions.find(title_id); version_it != versions.end()) {
-                    version = version_it->second;
+                // Indexed programs can share the main program's CNMT and control
+                // record. Prefer the program's own metadata when present.
+                const auto find_version = [&](const auto& values) {
+                    const auto it = values.find(title_id);
+                    const u64 main_id = title_id & ~u64{0x7FF};
+                    if (it == values.end() && content_type == ContentRecordType::Program &&
+                        main_id != title_id) {
+                        return values.find(main_id);
+                    }
+                    return it;
+                };
+                if (const auto it = find_version(versions); it != versions.end()) {
+                    version = it->second;
                 }
-
-                if (const auto version_str_it = version_strings.find(title_id);
-                    version_str_it != version_strings.end()) {
-                    version_string = version_str_it->second;
+                if (const auto it = find_version(version_strings); it != version_strings.end()) {
+                    version_string = it->second;
                 }
             }
 
@@ -1301,10 +1310,11 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
     return out;
 }
 
-std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 title_id) const {
+static std::vector<ExternalUpdateEntry> FilterUpdateVersions(
+    const std::vector<ExternalUpdateEntry>& entries, u64 title_id) {
     std::vector<ExternalUpdateEntry> out;
 
-    for (const auto& entry : multi_version_entries) {
+    for (const auto& entry : entries) {
         if (entry.title_id == title_id) {
             out.push_back(entry);
         }
@@ -1315,6 +1325,10 @@ std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 t
     });
 
     return out;
+}
+
+std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 title_id) const {
+    return FilterUpdateVersions(multi_version_entries, title_id);
 }
 
 VirtualFile ManualContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {
@@ -1471,19 +1485,7 @@ std::vector<ContentProviderEntry> ExternalContentProvider::ListEntriesFilter(
 }
 
 std::vector<ExternalUpdateEntry> ExternalContentProvider::ListUpdateVersions(u64 title_id) const {
-    std::vector<ExternalUpdateEntry> out;
-
-    for (const auto& entry : multi_version_entries) {
-        if (entry.title_id == title_id) {
-            out.push_back(entry);
-        }
-    }
-
-    std::sort(out.begin(), out.end(), [](const ExternalUpdateEntry& a, const ExternalUpdateEntry& b) {
-        return a.version > b.version;
-    });
-
-    return out;
+    return FilterUpdateVersions(multi_version_entries, title_id);
 }
 
 VirtualFile ExternalContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {

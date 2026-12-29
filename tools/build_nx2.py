@@ -8,12 +8,13 @@ import argparse, json, os, subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "source"
-BUILD = ROOT / "build/release"
+BUILD_ROOT = ROOT / "build"
+BUILD = BUILD_ROOT / "release"
 EVIDENCE = ROOT / "docs/build-logs/NX2"
 TOOLS = Path("C:/msys64/clangarm64/bin")
 CPM = ROOT / "tools/cpm"
 QT_TOOL_DIR = ROOT / "tools/qt-utf8"
-STREAMLINE = ROOT / "build/sl-sdk"
+STREAMLINE = BUILD_ROOT / "sl-sdk"
 
 def write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -41,20 +42,22 @@ def run(label, command):
     return folder
 
 def configure():
-    ffmpeg = ROOT / "build/ffmpeg-dav1d-arm64"
+    ffmpeg = BUILD_ROOT / "ffmpeg-dav1d-arm64"
     recipe = ROOT / "tools/build_ffmpeg_av1.sh"
     manifest = ffmpeg / ".av1-installed"
     if not (manifest.exists() and (ffmpeg / "lib/libavcodec.a").is_file()):
         run("ffmpeg-dav1d", [TOOLS.parents[1] / "usr/bin/bash.exe", recipe.relative_to(ROOT).as_posix()])
     args = [TOOLS / "cmake.exe", "-S", SOURCE, "-B", BUILD, "-G", "Ninja",
-        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=C:/msys64/clangarm64/bin/clang.exe",
-        "-DCMAKE_CXX_COMPILER=C:/msys64/clangarm64/bin/clang++.exe", "-DCMAKE_MAKE_PROGRAM=C:/msys64/clangarm64/bin/ninja.exe",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_C_COMPILER=" + (TOOLS / "clang.exe").as_posix(),
+        "-DCMAKE_CXX_COMPILER=" + (TOOLS / "clang++.exe").as_posix(),
+        "-DCMAKE_MAKE_PROGRAM=" + (TOOLS / "ninja.exe").as_posix(),
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCPM_SOURCE_CACHE=" + str(CPM), "-DCPM_LOCAL_PACKAGES_ONLY=ON",
         "-DNXN1X_FFMPEG_AV1_DIR=" + ffmpeg.as_posix(),
         "-DNXN1X_STREAMLINE_ROOT=" + STREAMLINE.as_posix(),
         "-DYUZU_USE_BUNDLED_QT=ON", "-DYUZU_USE_BUNDLED_SDL3=ON", "-DVulkanHeaders_FORCE_BUNDLED=ON",
         "-DVulkanUtilityLibraries_FORCE_BUNDLED=ON", "-DENABLE_LTO=OFF", "-DUSE_CCACHE=OFF", "-DUSE_DISCORD_PRESENCE=OFF",
-        "-DENABLE_UPDATE_CHECKER=OFF", "-DENABLE_WEB_SERVICE=ON", "-DENABLE_QT_TRANSLATION=OFF", "-DYUZU_TESTS=OFF",
+        "-DENABLE_UPDATE_CHECKER=OFF", "-DENABLE_WEB_SERVICE=ON", "-DENABLE_QT_TRANSLATION=ON", "-DYUZU_TESTS=OFF",
         "-DYUZU_CMD=OFF", "-DYUZU_ROOM=ON", "-DYUZU_ROOM_STANDALONE=OFF", "-DYUZU_CRASH_DUMPS=OFF",
         "-DUSE_FASTER_LINKER=OFF", "-DENABLE_WIFI_SCAN=OFF", "-DNXN1X_DIAGNOSTICS=OFF",
         "-DCMAKE_C_FLAGS=", "-DCMAKE_CXX_FLAGS=", "-DNXN1X_QT_TOOL_DIR=" + str(QT_TOOL_DIR)]

@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QColorDialog>
-#include <QLocale>
 #include <QVBoxLayout>
 #include "common/settings.h"
 #include "core/core.h"
@@ -80,8 +79,6 @@ ConfigureInputAdvanced::ConfigureInputAdvanced(Core::HID::HIDCore& hid_core_, QW
         }
     }
 
-    // ConfigurePointer now owns the native mouse switch and the runtime pan mode.
-    ui->mouse_enabled->hide();
     connect(ui->debug_enabled, &QCheckBox::STATE_CHANGED, this,
             &ConfigureInputAdvanced::UpdateUIEnabled);
     connect(ui->touchscreen_enabled, &QCheckBox::STATE_CHANGED, this,
@@ -208,11 +205,8 @@ void ConfigureInputAdvanced::changeEvent(QEvent* event) {
 
 void ConfigureInputAdvanced::RetranslateUI() {
     ui->retranslateUi(this);
-    const bool ko = QLocale::system().language() == QLocale::Korean;
-    ui->keyboard_enabled->setText(ko ? QStringLiteral("게임에 키보드 직접 연결")
-                                     : tr("Connect keyboard directly to game"));
-    ui->controller_navigation->setText(ko ? QStringLiteral("패드로 메뉴 이동")
-                                          : tr("Navigate menus with controller"));
+    ui->keyboard_enabled->setText(tr("Connect keyboard directly to game"));
+    ui->controller_navigation->setText(tr("Navigate menus with controller"));
 }
 
 void ConfigureInputAdvanced::UpdateUIEnabled() {

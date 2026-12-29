@@ -2547,26 +2547,13 @@
                 </widget>
                </item>
                 <item row="1" column="0">
-                  <widget class="QCheckBox" name="mouse_enabled">
-                    <property name="minimumSize">
-                      <size>
-                        <width>0</width>
-                        <height>23</height>
-                      </size>
-                    </property>
-                    <property name="text">
-                      <string>Mouse</string>
-                    </property>
-                  </widget>
-                </item>
-                <item row="2" column="0">
                   <widget class="QCheckBox" name="touchscreen_enabled">
                     <property name="text">
                       <string>Touchscreen</string>
                     </property>
                   </widget>
                 </item>
-               <item row="2" column="1">
+               <item row="1" column="1">
                 <spacer name="horizontalSpacer_8">
                  <property name="orientation">
                   <enum>Qt::Horizontal</enum>
@@ -2582,49 +2569,49 @@
                  </property>
                 </spacer>
                </item>
-                <item row="2" column="2">
+                <item row="1" column="2">
                   <widget class="QPushButton" name="touchscreen_advanced">
                     <property name="text">
                       <string>Advanced</string>
                     </property>
                   </widget>
                 </item>
-               <item row="3" column="0">
+               <item row="2" column="0">
                 <widget class="QCheckBox" name="debug_enabled">
                  <property name="text">
                   <string>Debug Controller</string>
                  </property>
                 </widget>
                </item>
-               <item row="3" column="2">
+               <item row="2" column="2">
                 <widget class="QPushButton" name="debug_configure">
                  <property name="text">
                   <string>Configure</string>
                  </property>
                 </widget>
                </item>
-               <item row="4" column="0">
+               <item row="3" column="0">
                 <widget class="QCheckBox" name="enable_ring_controller">
                  <property name="text">
                   <string>Ring Controller</string>
                  </property>
                 </widget>
                </item>
-               <item row="4" column="2">
+               <item row="3" column="2">
                 <widget class="QPushButton" name="ring_controller_configure">
                  <property name="text">
                   <string>Configure</string>
                  </property>
                 </widget>
                </item>
-               <item row="5" column="0">
+               <item row="4" column="0">
                 <widget class="QCheckBox" name="enable_ir_sensor">
                  <property name="text">
                   <string>Infrared Camera</string>
                  </property>
                 </widget>
                </item>
-               <item row="5" column="2">
+               <item row="4" column="2">
                 <widget class="QPushButton" name="camera_configure">
                  <property name="text">
                   <string>Configure</string>

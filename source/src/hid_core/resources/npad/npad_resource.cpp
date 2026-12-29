@@ -188,13 +188,7 @@ void NPadResource::SetAppletResourceUserId(u64 aruid) {
 }
 
 std::size_t NPadResource::GetIndexFromAruid(u64 aruid) const {
-    for (std::size_t i = 0; i < AruidIndexMax; i++) {
-        if (registration_list.flag[i] == RegistrationStatus::Initialized &&
-            registration_list.aruid[i] == aruid) {
-            return i;
-        }
-    }
-    return AruidIndexMax;
+    return registration_list.FindIndex(aruid);
 }
 
 Result NPadResource::ApplyNpadSystemCommonPolicy(u64 aruid, bool is_full_policy) {

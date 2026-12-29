@@ -56,6 +56,15 @@ struct DataStatusFlag {
 struct AruidRegisterList {
     std::array<RegistrationStatus, AruidIndexMax> flag{};
     std::array<u64, AruidIndexMax> aruid{};
+
+    [[nodiscard]] std::size_t FindIndex(u64 id) const {
+        for (std::size_t i = 0; i < AruidIndexMax; ++i) {
+            if (flag[i] == RegistrationStatus::Initialized && aruid[i] == id) {
+                return i;
+            }
+        }
+        return AruidIndexMax;
+    }
 };
 static_assert(sizeof(AruidRegisterList) == 0x180, "AruidRegisterList is an invalid size");
 

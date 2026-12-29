@@ -58,6 +58,9 @@ public:
     }
 
 private:
+    template <typename Session>
+    Result EnqueueSessionImpl(KernelCore& kernel, Session* session);
+
     enum class State : u8 {
         Invalid = 0,
         Normal = 1,

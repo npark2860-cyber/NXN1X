@@ -8,8 +8,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'TraceCapture.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
-$exe = Get-Item -LiteralPath (Join-Path $repo 'build\release\bin\NXN1X.exe')
+$exe = Get-Nxn1xTraceExecutable $repo
 $archive = Join-Path $repo 'logs_drawdiff'
 if (-not $Window) { $Window = 'trigger:3' }
 if ($Window -notmatch '^(trigger|[0-9]+):[1-9][0-9]*$') {
@@ -32,9 +33,7 @@ $env:NXN1X_GPU_PATH = if ($Mode -eq 'nvn') { 'nvn' } else { 'emulation' }
 
 Write-Host ("{0} | {1} | NXN1X built {2:yyyy-MM-dd HH:mm:ss}" -f $Mode.ToUpper(), $Window, $exe.LastWriteTime)
 Write-Host "Recording directory: $dir"
-$launch = @{ FilePath = $exe.FullName; WorkingDirectory = $repo; PassThru = $true }
-if ($Game) { $launch.ArgumentList = '"' + $Game + '"' }
-$process = Start-Process @launch
+$process = Start-Nxn1xTraceProcess $exe $repo $Game
 if ($Window.StartsWith('trigger:')) {
     Write-Host 'Stand in the scene, then switch to this console and press Enter to capture.'
     Write-Host 'You can also trigger capture by creating this file:' $env:NXN1X_DRAWDIFF_TRIGGER
@@ -49,16 +48,7 @@ if ($Window.StartsWith('trigger:')) {
 }
 Write-Host 'Return to the game so it can present the requested frames, then exit NXN1X to archive the log.'
 $process.WaitForExit()
-$portable = Join-Path $exe.DirectoryName 'user'
-$log = if (Test-Path -LiteralPath $portable -PathType Container) {
-    Join-Path $portable 'log\nxn1x_log.txt'
-} else {
-    Join-Path $env:APPDATA 'NXN1X\log\nxn1x_log.txt'
-}
-$appLog = Get-Item -LiteralPath $log -ErrorAction SilentlyContinue
-if ($appLog -and $appLog.LastWriteTimeUtc -ge $now.ToUniversalTime()) {
-    Copy-Item -LiteralPath $appLog.FullName -Destination (Join-Path $dir 'nxn1x_log.txt')
-}
+$null = Copy-Nxn1xTraceLog $exe $now.ToUniversalTime() $dir
 $trace = Join-Path $dir ("drawdiff_{0}.jsonl" -f $Mode)
 if (-not (Test-Path -LiteralPath $trace)) {
     throw "No $Mode trace was written. Check the selected GPU path, scene trigger and frame window. Run directory: $dir"
@@ -96,32 +86,17 @@ if (-not $other) {
     exit $process.ExitCode
 }
 
-$python = $null
-$pythonArgs = @()
-$py = Get-Command py.exe -ErrorAction SilentlyContinue
-if ($py) {
-    $python = $py.Source
-    $pythonArgs = @('-3')
-} elseif (Test-Path -LiteralPath 'C:\msys64\clangarm64\bin\python.exe') {
-    $python = 'C:\msys64\clangarm64\bin\python.exe'
-} else {
-    foreach ($name in @('python3.exe', 'python.exe')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source -notlike '*\Microsoft\WindowsApps\*') {
-            $python = $cmd.Source
-            break
-        }
-    }
-}
+$python = Find-Nxn1xTracePython
 if (-not $python) {
     throw "Python 3 is required to compare the saved traces. Inputs: $trace and $($other.FullName)"
 }
+$pythonArgs = $python.Arguments
 $nvn = if ($Mode -eq 'nvn') { $trace } else { $other.FullName }
 $emu = if ($Mode -eq 'emu') { $trace } else { $other.FullName }
 $report = Join-Path $dir 'comparison.md'
 Write-Host "Comparing NVN $nvn"
 Write-Host "      with EMU $emu"
-& $python @pythonArgs (Join-Path $PSScriptRoot 'drawdiff.py') $nvn $emu --output $report
+& $python.Path @pythonArgs (Join-Path $PSScriptRoot 'drawdiff.py') $nvn $emu --output $report
 $comparisonExit = $LASTEXITCODE
 if (Test-Path -LiteralPath $report) { Write-Host "Report: $report" }
 if ($comparisonExit) { exit $comparisonExit }

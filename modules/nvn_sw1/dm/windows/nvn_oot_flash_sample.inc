@@ -57,7 +57,7 @@ static void oot_flash_sample_filtered(VkCommandBuffer cb, VkImageView view, VkSa
     vk_oot_flash_record *record = vk_scratch(sizeof *record, V.props.limits.minStorageBufferOffsetAlignment,
                                              &buffer, &offset);
     *record = (vk_oot_flash_record){.frame = frame, .recorded_frame = pinned_frame ? pinned_recorded_frame : g_tex_frame,
-        .capture_ns = tnow(),
+        .capture_ns = vk_monotonic_ns(),
         .key = key, .eval = eval, .width = w, .height = h, .stage = stage, .status = status,
         .raw_flags = raw_flags, .view_result = view_result, .source_width = source_width, .source_height = source_height};
     if (!record->status && (!view || !w || !h || w > UINT32_MAX / 31u || h > UINT32_MAX / 31u))

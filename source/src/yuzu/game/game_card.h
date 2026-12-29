@@ -5,6 +5,8 @@
 
 #include <QStyledItemDelegate>
 
+class QListView;
+
 /**
  * A stylized "card"-like delegate for the game grid view.
  * Adapted from QML
@@ -18,6 +20,8 @@ public:
                const QModelIndex& index) const override;
 
     QRect getCardRect(const QStyleOptionViewItem &option, const QModelIndex &index) const;
+
+    static QModelIndex indexAt(const QListView& view, const GameCard* card, const QPoint& point);
 
     bool hitTest(const QPoint& point, const QModelIndex& index,
                  const QWidget* widget, const QRect& cellRect) const;

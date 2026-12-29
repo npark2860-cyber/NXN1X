@@ -418,12 +418,8 @@ static void policy_defaults_sw2(int v[NVNH_OPT_COUNT]) {
 static void policy_apply_mode(nvnh_mode_t mode, int v[NVNH_OPT_COUNT]) {
     switch (mode) {
     case NVNH_MODE_SW1_2X_PERSIST:
-        v[NVNH_OPT_SCALE2X_PERSIST]   = 1;
-        v[NVNH_OPT_SCALE2X_READY]     = 1;
-        v[NVNH_OPT_SCALE2X_LIGHT_BAR] = 1;
-        break;
     case NVNH_MODE_SW1_2X_STRICT:
-        v[NVNH_OPT_SCALE2X_PERSIST]   = 0;
+        v[NVNH_OPT_SCALE2X_PERSIST]   = mode == NVNH_MODE_SW1_2X_PERSIST;
         v[NVNH_OPT_SCALE2X_READY]     = 1;
         v[NVNH_OPT_SCALE2X_LIGHT_BAR] = 1;
         break;
@@ -570,11 +566,24 @@ static void resolve_locked(void) {
     atomic_fetch_add_explicit(&g_pol_gen, 1, memory_order_release);
 }
 
+// A title change always discards manual overrides. Other updates preserve them after first use.
+static void reset_manual_overrides_locked(void) {
+    for (int i = 0; i < NVNH_OPT_COUNT; i++) {
+        g_pol_manual[i] = UNSET;
+    }
+}
+
+static void init_manual_overrides_locked(void) {
+    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
+        reset_manual_overrides_locked();
+    }
+}
+
 static void ensure_init(void) {
     if (atomic_load_explicit(&g_pol_inited, memory_order_acquire)) return;
     AcquireSRWLockExclusive(&g_pol_lock);
     if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
+        reset_manual_overrides_locked();
         resolve_locked();
     }
     ReleaseSRWLockExclusive(&g_pol_lock);
@@ -582,12 +591,9 @@ static void ensure_init(void) {
 
 void nvnh_policy_set_title(uint64_t title_id) {
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
     atomic_store(&g_pol_title, title_id);
     atomic_store(&g_pol_explicit_mode, -1);
-    for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
+    reset_manual_overrides_locked();
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
     nvnh_policy_log("title");
@@ -595,9 +601,7 @@ void nvnh_policy_set_title(uint64_t title_id) {
 
 void nvnh_policy_set_channel(nvnh_channel_t channel) {
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
+    init_manual_overrides_locked();
     atomic_store(&g_pol_explicit_ch, (int)channel);
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
@@ -606,13 +610,10 @@ void nvnh_policy_set_channel(nvnh_channel_t channel) {
 
 void nvnh_policy_select(uint64_t title_id, nvnh_channel_t channel) {
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
     atomic_store(&g_pol_title, title_id);
     atomic_store(&g_pol_explicit_ch, (int)channel);
     atomic_store(&g_pol_explicit_mode, -1);
-    for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
+    reset_manual_overrides_locked();
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
     nvnh_policy_log("select");
@@ -620,9 +621,7 @@ void nvnh_policy_select(uint64_t title_id, nvnh_channel_t channel) {
 
 void nvnh_policy_set_mode(nvnh_mode_t mode) {
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
+    init_manual_overrides_locked();
     atomic_store(&g_pol_explicit_mode, (int)mode);
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
@@ -632,9 +631,7 @@ void nvnh_policy_set_mode(nvnh_mode_t mode) {
 void nvnh_set_opt(nvnh_opt_t opt, int value) {
     if (opt < 0 || opt >= NVNH_OPT_COUNT) return;
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
+    init_manual_overrides_locked();
     g_pol_manual[opt] = value;
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
@@ -652,9 +649,7 @@ void nvnh_clear_opt(nvnh_opt_t opt) {
 
 void nvnh_policy_refresh_env(void) {
     AcquireSRWLockExclusive(&g_pol_lock);
-    if (!atomic_load_explicit(&g_pol_inited, memory_order_relaxed)) {
-        for (int i = 0; i < NVNH_OPT_COUNT; i++) g_pol_manual[i] = UNSET;
-    }
+    init_manual_overrides_locked();
     resolve_locked();
     ReleaseSRWLockExclusive(&g_pol_lock);
 }

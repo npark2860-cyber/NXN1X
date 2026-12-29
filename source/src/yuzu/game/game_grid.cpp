@@ -102,10 +102,5 @@ void GameGrid::UpdateIconSize() {
 }
 
 QModelIndex GameGrid::indexAt(const QPoint& point) const {
-    QModelIndex index = QListView::indexAt(point);
-    if (!index.isValid())
-        return {};
-    if (m_gameCard && !m_gameCard->hitTest(point, index, this, visualRect(index)))
-        return {};
-    return index;
+    return GameCard::indexAt(*this, m_gameCard, point);
 }

@@ -4,7 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <fmt/ranges.h>
+#include <algorithm>
 
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -17,8 +17,7 @@ namespace FS = Common::FS;
 namespace {
 
 bool ProfileExistsInFilesystem(std::string_view profile_name) {
-    return FS::Exists(FS::GetEdenPath(FS::EdenPath::ConfigDir) / "input" /
-                      fmt::format("{}.ini", profile_name));
+    return FS::Exists(Config::GetConfigPath(Config::ConfigType::InputProfile, profile_name));
 }
 
 bool IsINI(const std::filesystem::path& filename) {

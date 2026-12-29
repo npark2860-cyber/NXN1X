@@ -15,8 +15,6 @@ ConfigureDebugTab::ConfigureDebugTab(const Core::System& system_, QWidget* paren
 
     ui->tabWidget->addTab(debug_tab.get(), tr("Debug"));
     ui->tabWidget->addTab(cpu_debug_tab.get(), tr("CPU"));
-
-    SetConfiguration();
 }
 
 ConfigureDebugTab::~ConfigureDebugTab() = default;
@@ -24,10 +22,6 @@ ConfigureDebugTab::~ConfigureDebugTab() = default;
 void ConfigureDebugTab::ApplyConfiguration() {
     debug_tab->ApplyConfiguration();
     cpu_debug_tab->ApplyConfiguration();
-}
-
-void ConfigureDebugTab::SetCurrentIndex(int index) {
-    ui->tabWidget->setCurrentIndex(index);
 }
 
 void ConfigureDebugTab::changeEvent(QEvent* event) {
@@ -41,5 +35,3 @@ void ConfigureDebugTab::changeEvent(QEvent* event) {
 void ConfigureDebugTab::RetranslateUI() {
     ui->retranslateUi(this);
 }
-
-void ConfigureDebugTab::SetConfiguration() {}

@@ -15,14 +15,7 @@ void DelayInfo::Update(BehaviorInfo::ErrorInfo& error_info, const InParameterVer
 }
 
 void DelayInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
-
-    auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
-    params->state = ParameterState::Updated;
+    UpdateParametersAfterCommand<ParameterVersion1>();
 }
 
 void DelayInfo::InitializeResultState(EffectResultState& result_state) {}

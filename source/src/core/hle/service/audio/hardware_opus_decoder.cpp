@@ -100,22 +100,16 @@ Result IHardwareOpusDecoder::DecodeInterleavedWithPerfAndResetOld(
     OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure> out_pcm_data,
     Out<u32> out_data_size, Out<u32> out_sample_count, Out<u64> out_time_taken,
     InBuffer<BufferAttr_HipcMapAlias> opus_data, bool reset) {
-    R_TRY(impl->DecodeInterleaved(out_data_size, out_time_taken, out_sample_count, opus_data,
-                                  out_pcm_data, reset));
-    LOG_DEBUG(Service_Audio, "reset {} bytes read {:#x} samples generated {} time taken {}", reset,
-              *out_data_size, *out_sample_count, *out_time_taken);
-    R_SUCCEED();
+    R_RETURN(DecodeInterleaved(out_pcm_data, out_data_size, out_sample_count, out_time_taken,
+                               opus_data, reset));
 }
 
 Result IHardwareOpusDecoder::DecodeInterleavedForMultiStreamWithPerfAndResetOld(
     OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure> out_pcm_data,
     Out<u32> out_data_size, Out<u32> out_sample_count, Out<u64> out_time_taken,
     InBuffer<BufferAttr_HipcMapAlias> opus_data, bool reset) {
-    R_TRY(impl->DecodeInterleavedForMultiStream(out_data_size, out_time_taken, out_sample_count,
-                                                opus_data, out_pcm_data, reset));
-    LOG_DEBUG(Service_Audio, "reset {} bytes read {:#x} samples generated {} time taken {}", reset,
-              *out_data_size, *out_sample_count, *out_time_taken);
-    R_SUCCEED();
+    R_RETURN(DecodeInterleavedForMultiStream(out_pcm_data, out_data_size, out_sample_count,
+                                             out_time_taken, opus_data, reset));
 }
 
 Result IHardwareOpusDecoder::DecodeInterleaved(

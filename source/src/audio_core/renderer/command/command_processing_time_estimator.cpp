@@ -171,118 +171,70 @@ u32 CommandProcessingTimeEstimatorVersion1::Estimate(
     return 0;
 }
 
-u32 CommandProcessingTimeEstimatorVersion2::Estimate(
-    const PcmInt16DataSourceVersion1Command& command) const {
+static u32 EstimatePcmSourceV2(u32 sample_count, u32 sample_rate, f32 pitch) {
     switch (sample_count) {
     case 160:
         return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 749.269f +
+            (static_cast<f32>(sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
+                (pitch * 2.0f) * 749.269f +
             6138.94f);
     case 240:
         return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 1195.456f +
+            (static_cast<f32>(sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
+                (pitch * 2.0f) * 1195.456f +
             7797.047f);
     default:
         LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
         return 0;
     }
+}
+
+static u32 EstimateAdpcmSourceV2(u32 sample_count, u32 sample_rate, f32 pitch) {
+    switch (sample_count) {
+    case 160:
+        return static_cast<u32>(
+            (static_cast<f32>(sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
+                (pitch * 2.0f) * 2125.588f +
+            9039.47f);
+    case 240:
+        return static_cast<u32>(
+            (static_cast<f32>(sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
+                (pitch * 2.0f) * 3564.088 +
+            6225.471);
+    default:
+        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
+        return 0;
+    }
+}
+
+u32 CommandProcessingTimeEstimatorVersion2::Estimate(
+    const PcmInt16DataSourceVersion1Command& command) const {
+    return EstimatePcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(
     const PcmInt16DataSourceVersion2Command& command) const {
-    switch (sample_count) {
-    case 160:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 749.269f +
-            6138.94f);
-    case 240:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 1195.456f +
-            7797.047f);
-    default:
-        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
-        return 0;
-    }
+    return EstimatePcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(
     const PcmFloatDataSourceVersion1Command& command) const {
-    switch (sample_count) {
-    case 160:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 749.269f +
-            6138.94f);
-    case 240:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 1195.456f +
-            7797.047f);
-    default:
-        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
-        return 0;
-    }
+    return EstimatePcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(
     const PcmFloatDataSourceVersion2Command& command) const {
-    switch (sample_count) {
-    case 160:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 749.269f +
-            6138.94f);
-    case 240:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 1195.456f +
-            7797.047f);
-    default:
-        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
-        return 0;
-    }
+    return EstimatePcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(
     const AdpcmDataSourceVersion1Command& command) const {
-    switch (sample_count) {
-    case 160:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 2125.588f +
-            9039.47f);
-    case 240:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 3564.088 +
-            6225.471);
-    default:
-        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
-        return 0;
-    }
+    return EstimateAdpcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(
     const AdpcmDataSourceVersion2Command& command) const {
-    switch (sample_count) {
-    case 160:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 2125.588f +
-            9039.47f);
-    case 240:
-        return static_cast<u32>(
-            (static_cast<f32>(command.sample_rate) / 200.0f / static_cast<f32>(sample_count)) *
-                (command.pitch * 2.0f) * 3564.088 +
-            6225.471);
-    default:
-        LOG_ERROR(Service_Audio, "Invalid sample count {}", sample_count);
-        return 0;
-    }
+    return EstimateAdpcmSourceV2(sample_count, command.sample_rate, command.pitch);
 }
 
 u32 CommandProcessingTimeEstimatorVersion2::Estimate(

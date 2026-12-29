@@ -11,8 +11,8 @@ CLANGXX = pathlib.Path(r"C:\msys64\clangarm64\bin\clang++.exe")
 class IpcShutdownTests(unittest.TestCase):
     @unittest.skipUnless(CLANGXX.is_file(), "ARM64 clang++ not installed")
     def test_reply_lifetime_during_shutdown(self) -> None:
-        # Run the production shutdown sequence with a pending request completing at
-        # each boundary. No wall-clock delays or dependence on the guest scheduler.
+        # Until suspension completes, either guest can resume from a successful
+        # IPC call. Its command buffer must already contain the service reply.
         core = (CORE / "core.cpp").read_text(encoding="utf-8")
         service = (CORE / "hle/service/service.cpp").read_text(encoding="utf-8")
         start = core.index("void ShutdownMainProcess()")
@@ -45,20 +45,20 @@ void Complete(bool expected) {
     assert(ctx.written == expected);
 }
 namespace Core::Sv1 {
-void StopWatchdog() { assert(stopping); Complete(Settings::switch2); }
+void StopWatchdog() { assert(stopping); Complete(true); }
 }
 namespace Core::NvnLayer {
-void OnShutdown() {}
+void OnShutdown() { Complete(true); }
 void DrainHostWork() { assert(suspended); Complete(false); }
 }
-struct Gpu { void NotifyShutdown() {} } gpu, *gpu_core = &gpu;
-struct Stop { void request_stop() {} } stop_event;
-struct Timing { void SyncPause(bool) {} } core_timing;
-namespace Network { void CancelPendingSocketOperations() {} }
+struct Gpu { void NotifyShutdown() { Complete(true); } } gpu, *gpu_core = &gpu;
+struct Stop { void request_stop() { Complete(true); } } stop_event;
+struct Timing { void SyncPause(bool) { Complete(true); } } core_timing;
+namespace Network { void CancelPendingSocketOperations() { Complete(true); } }
 struct Kernel {
     void SuspendEmulation(bool value) {
         assert(value && stopping);
-        Complete(Settings::switch2);
+        Complete(true);
         suspended = true;
     }
     void CloseServices() { assert(suspended); Complete(false); }
@@ -72,6 +72,7 @@ int main() {
         is_powered_on = true;
         Complete(true);
         ShutdownMainProcess();
+        assert(suspended);
         Complete(false);
     }
 }

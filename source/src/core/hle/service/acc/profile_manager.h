@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <filesystem>
 #include <optional>
 
 #include "common/common_funcs.h"
@@ -106,6 +107,7 @@ public:
     void WriteUserSaveFile();
 
     void ResetUserSaveFile();
+    [[nodiscard]] bool IsProfileDataAvailable() const;
 
     std::vector<Common::UUID> FindExistingProfileUUIDs();
     std::vector<std::string> FindExistingProfileStrings();
@@ -113,10 +115,11 @@ public:
     std::vector<std::string> FindOrphanedProfiles();
 
 private:
-    void ParseUserSaveFile();
     std::optional<std::size_t> AddToProfiles(const ProfileInfo& profile);
-    void RemoveAllProfiles();
 
+    enum class ProfileState { Unavailable, Creating, Loaded };
+    ProfileState profile_state{ProfileState::Unavailable};
+    std::filesystem::path profile_path;
     bool is_save_needed{};
     std::array<ProfileInfo, MAX_USERS> profiles{};
     std::array<ProfileInfo, MAX_USERS> stored_opened_profiles{};

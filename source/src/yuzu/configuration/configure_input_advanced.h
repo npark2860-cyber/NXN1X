@@ -30,7 +30,6 @@ public:
 
 signals:
     void CallDebugControllerDialog();
-    void CallMouseConfigDialog();
     void CallTouchscreenConfigDialog();
     void CallMotionTouchConfigDialog();
     void CallRingControllerDialog();

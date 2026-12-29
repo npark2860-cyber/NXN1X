@@ -7,7 +7,9 @@
 //   Submissions: a ring of slots, each with a command pool (upload + main command buffers), descriptor pools, scratch memory and objects freed once the GPU has
 //   passed it. A submission signals a timeline semaphore with its fence; a completion thread waits for it and then applies what the CPU may see of its work
 //   (event writes, counter reports), as nvn_mtl.m does in its completion handler.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "gfx_vk.h"
 #include "nvn_hmap.h"
 #include "nvn_dirty.h"
@@ -58,6 +60,12 @@ static int g_cbar2 = -1;
 static int cbar2_on(void) { if (g_cbar2 < 0) { const char *e = getenv("DM_VK_CBAR2"); g_cbar2 = !(e && *e == '0'); } return g_cbar2; }
 static PFN_vkCmdPipelineBarrier s63o_vkCmdPipelineBarrier;
 static PFN_vkCmdPipelineBarrier g_bpend_rec;   // where held barriers are recorded (s63o_vkCmdPipelineBarrier; the self-test puts a recorder there)
+// Pass counters by value so an increment is evaluated exactly once.
+// Like the original log checks, this also matches a counter wrapping back to zero.
+static inline int log_at_power_of_two(uint64_t count) {
+    return (count & (count - 1)) == 0;
+}
+
 // cbguard (11-22, NPARK's 00:44 crash and the 11-21 08:21 one in another title: c0000005 in nvogla64.dll under sl.interposer.dll's vkCmdPipelineBarrier
 // (its export at +0x30ea8 holds the return +0x30ed0), the driver reading 0xfff00000184 from a 0xfff0000015c it took for an object: a barrier recorded into a
 // command buffer that was not recording; both crashes came after cbar2 (11-21 07:41) began holding memory barriers per command buffer and recording them
@@ -82,7 +90,7 @@ static int cbg_refuse(VkCommandBuffer cb, const char *where, VkPipelineStageFlag
     if (!cbg_on()) return 0;
     const int i = cbg_slot(cb, 0); if (i < 0 || atomic_load_explicit(&g_cbg_st[i], memory_order_acquire)) return 0;
     static _Atomic uint64_t n; const uint64_t c = atomic_fetch_add(&n, 1) + 1;
-    if (c <= 16 || !(c & (c - 1))) { VKLOG("cbguard: a %s barrier into command buffer %p, which is not recording (ended); recorded as before, log only (stages %#x -> %#x, %u buffer and %u image barriers; %llu so far; DM_VK_CBGUARD=0 off)",
+    if (c <= 16 || log_at_power_of_two(c)) { VKLOG("cbguard: a %s barrier into command buffer %p, which is not recording (ended); recorded as before, log only (stages %#x -> %#x, %u buffer and %u image barriers; %llu so far; DM_VK_CBGUARD=0 off)",
         where, (void *)cb, (unsigned)s, (unsigned)d, nb, ni, (unsigned long long)c); }
     return 0;   // (NPARK 11-22: log only; the cause is fixed at its source: upswap)
 }
@@ -538,18 +546,9 @@ static int g_pl_state;   // PL_W: a writer holds or waits; low bits: readers ins
 static pthread_mutex_t g_pl_wmu = PTHREAD_MUTEX_INITIALIZER;
 static __thread int g_pl_depth, g_pl_mode;
 static int pl_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_S33_LOCK"); on = !e || !*e || atoi(e) != 0; } return on; }
-static void pl_pause(int *n) {
-#if defined(__aarch64__)
-    if (++*n < 64) { __asm__ volatile("yield"); return; }
-#else
-    if (++*n < 64) return;
-#endif
-    sched_yield();
-}
 // s47: times the memory pool lookups' slow parts (TotK fast travel 11-13, run 64: 12.9 s and 11.2 s freezes in the Eden draws' vertex-buffer lookups).
 // Slow lookups (pool_find past its per-thread cache), its full scans, bridge_make, pool_make (its import, its first copy), the locks' waits, pool_ord_make. DM_VK_S47=0: off
 static int s47_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_S47"); on = e && *e && atoi(e) != 0; } return on; }   // s54: default off (DM_VK_S47=1 on)
-static uint64_t s47_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 enum { S47_FIND, S47_SCAN, S47_BRIDGE, S47_MAKE, S47_IMPORT, S47_COPY, S47_WAITW, S47_WAITR, S47_ORD, S47_N };
 static uint64_t g_s47_ns[S47_N], g_s47_n[S47_N];
 static void s47_add(int k, uint64_t ns) { __atomic_fetch_add(&g_s47_ns[k], ns, __ATOMIC_RELAXED); __atomic_fetch_add(&g_s47_n[k], 1, __ATOMIC_RELAXED); }
@@ -560,8 +559,8 @@ static void pool_rdlock(void) {
     uint64_t t47 = 0;   // s47
     for (int n = 0;;) {
         int s = __atomic_load_n(&g_pl_state, __ATOMIC_RELAXED);
-        if (s & PL_W) { if (!t47 && s47_on()) t47 = s47_ns(); pl_pause(&n); continue; }
-        if (__atomic_compare_exchange_n(&g_pl_state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { if (t47) s47_add(S47_WAITR, s47_ns() - t47); return; }
+        if (s & PL_W) { if (!t47 && s47_on()) t47 = vk_monotonic_ns(); dm_rw_pause(&n); continue; }
+        if (__atomic_compare_exchange_n(&g_pl_state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { if (t47) s47_add(S47_WAITR, vk_monotonic_ns() - t47); return; }
     }
 }
 static int pool_tryrdlock(void) {
@@ -581,11 +580,11 @@ static void pool_wrlock(void) {
     g_pl_mode = 2;
     nvnr_lock(&g_pool_writers);
     if (!pl_on()) { pthread_rwlock_wrlock(&g_pool_mu); return; }
-    uint64_t t47 = s47_on() ? s47_ns() : 0;   // s47
+    uint64_t t47 = s47_on() ? vk_monotonic_ns() : 0;   // s47
     pthread_mutex_lock(&g_pl_wmu);
     __atomic_fetch_or(&g_pl_state, PL_W, __ATOMIC_SEQ_CST);
-    for (int n = 0; __atomic_load_n(&g_pl_state, __ATOMIC_ACQUIRE) != PL_W;) pl_pause(&n);
-    if (t47) s47_add(S47_WAITW, s47_ns() - t47);
+    for (int n = 0; __atomic_load_n(&g_pl_state, __ATOMIC_ACQUIRE) != PL_W;) dm_rw_pause(&n);
+    if (t47) s47_add(S47_WAITW, vk_monotonic_ns() - t47);
 }
 static void pool_unlock(void) {
     if (--g_pl_depth) return;
@@ -608,7 +607,7 @@ static int pool_ord_cmp(const void *a, const void *b) { uint64_t x = g_pool[*(co
 static uint8_t g_pool_ovl[MAXPOOL];
 static uint64_t g_ovl_pick, g_ovl_alt;   // lookups the rule sent to another pool than the search found; copies replaced by an imported pool at a first use
 static void pool_ord_make_0(void);
-static void pool_ord_make(void) { uint64_t t = s47_on() ? s47_ns() : 0; pool_ord_make_0(); if (t) s47_add(S47_ORD, s47_ns() - t); }   // s47: timed
+static void pool_ord_make(void) { uint64_t t = s47_on() ? vk_monotonic_ns() : 0; pool_ord_make_0(); if (t) s47_add(S47_ORD, vk_monotonic_ns() - t); }   // s47: timed
 static void pool_ord_make_0(void) { for (int i = 0; i < g_npool; i++) g_pool_ord[i] = (uint16_t)i; qsort(g_pool_ord, (size_t)g_npool, sizeof *g_pool_ord, pool_ord_cmp);
     uint64_t pm = 0;
     for (int i = 0; i < g_npool; i++) { uint64_t h = g_pool[g_pool_ord[i]].hi; if (h > pm) pm = h; g_pool_pmax_hi[i] = pm; }
@@ -709,7 +708,7 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
         { int d = 0; while (d < g_s48_n && (g_s48[d].lo || g_s48[d].hi)) d++; k = d; }   // NVN2: a slot s48_unref freed, else a new one
         if (k == S48_MAXR) { g_s48_alone++; return -1; }
         g_s48[k].lo = lo; g_s48[k].hi = hi; g_s48[k].mem = VK_NULL_HANDLE; g_s48[k].type = 0; g_s48[k].bad = 1; g_s48[k].nb = 0; if (k == g_s48_n) g_s48_n++;   // (bad until imported: a refusal is remembered)
-        const char *why = NULL; uint64_t t0 = s47_ns(); uint32_t type = UINT32_MAX;
+        const char *why = NULL; uint64_t t0 = vk_monotonic_ns(); uint32_t type = UINT32_MAX;
         VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
         if (NVNH_HOST_PROPERTIES((PFN_vkGetMemoryHostPointerPropertiesEXT)V.get_host_ptr_props, V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp) || !hp.memoryTypeBits) why = "no host pointer properties";
         else if ((type = vk_mem_type(hp.memoryTypeBits & bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)) == UINT32_MAX) why = "no memory type";
@@ -720,18 +719,18 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
             else { g_s48[k].bad = 0; g_s48[k].type = type; g_s48_bytes += hi - lo;
                 for (unsigned q = 0; q < 64 && q < g_s48_gone_i; q++) if (g_s48_gone[q] == lo) {   // NVN2: a range the pressure check freed, imported again
                     g_s48_gone[q] = 0; g_s48_reimp++;
-                    static int nr; static uint64_t lt; uint64_t tn = s47_ns(); if (nr < 8 || tn - lt > 10000000000ull) { nr++; lt = tn;
+                    static int nr; static uint64_t lt; uint64_t tn = vk_monotonic_ns(); if (nr < 8 || tn - lt > 10000000000ull) { nr++; lt = tn;
                         VKLOG("NVN2 memory pressure: s48 range %#llx +%#llx imported again after it was freed (%llu so far)", (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long long)g_s48_reimp); }
                     break; } } }
-        __atomic_fetch_add(&g_s67_ev[0], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_s67_ev[1], s47_ns() - t0, __ATOMIC_RELAXED);   // s67
-        static int nl, nb; double ms = (s47_ns() - t0) / 1e6;
+        __atomic_fetch_add(&g_s67_ev[0], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_s67_ev[1], vk_monotonic_ns() - t0, __ATOMIC_RELAXED);   // s67
+        static int nl, nb; double ms = (vk_monotonic_ns() - t0) / 1e6;
         if (why ? nb++ < 32 : nl++ < 48) VKLOG("%ss48: backing range %#llx +%#llx %s in %.1f ms (%d ranges, %.0f MB imported; chunk %#llx +%#llx; %llu chunks bound so far, %llu imported alone)",
             why ? "[RED] " : "", (unsigned long long)lo, (unsigned long long)(hi - lo), why ? why : "imported", ms, g_s48_n, g_s48_bytes / 1048576.0, (unsigned long long)a,
             (unsigned long long)size, (unsigned long long)g_s48_binds, (unsigned long long)g_s48_alone);
     }
     if (g_s48[k].bad || !(bits >> g_s48[k].type & 1) || (align && (a - g_s48[k].lo) % align)) { g_s48_alone++; return -1; }
     *mem = g_s48[k].mem; *off = a - g_s48[k].lo; g_s48_binds++; g_s48[k].nb++; g_s48_last = k;
-    { uint64_t q = g_s48_binds; if (q >= 256 && !(q & (q - 1))) VKLOG("s48: %llu chunks bound into %d ranges (%.0f MB imported), %llu imported alone", (unsigned long long)q, g_s48_n,
+    { uint64_t q = g_s48_binds; if (q >= 256 && log_at_power_of_two(q)) VKLOG("s48: %llu chunks bound into %d ranges (%.0f MB imported), %llu imported alone", (unsigned long long)q, g_s48_n,
         g_s48_bytes / 1048576.0, (unsigned long long)g_s48_alone); }
     return 0;
 }
@@ -767,8 +766,8 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
 }
 static int pool_zero_copy_at0(vkpool_t *p, uint8_t *mem, uint64_t size);
 static int pool_zero_copy_at(vkpool_t *p, uint8_t *mem, uint64_t size) {   // s67: counted and timed
-    uint64_t t = s47_ns(); int r = pool_zero_copy_at0(p, mem, size);
-    __atomic_fetch_add(&g_s67_ev[2], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_s67_ev[3], s47_ns() - t, __ATOMIC_RELAXED); return r;
+    uint64_t t = vk_monotonic_ns(); int r = pool_zero_copy_at0(p, mem, size);
+    __atomic_fetch_add(&g_s67_ev[2], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_s67_ev[3], vk_monotonic_ns() - t, __ATOMIC_RELAXED); return r;
 }
 static int pool_zero_copy_at0(vkpool_t *p, uint8_t *mem, uint64_t size) {
     if (!V.has_host_import || !V.get_host_ptr_props) return -1;
@@ -1299,7 +1298,7 @@ static int vk_heap_text(char *heaps, int cap) {
     return full;
 }
 static void nvn2_mem_report(void) {
-    static uint64_t last; uint64_t now = s47_ns(); if (!last) last = now;
+    static uint64_t last; uint64_t now = vk_monotonic_ns(); if (!last) last = now;
     if (now - last < 30000000000ull) return;
     last = now;
     uint64_t t[5]; vk_tex_mem_stats(t);
@@ -1376,7 +1375,7 @@ int g_nvn2_heap_pct;   // bak91: the worst heap's use in % of its budget at the 
 static void nvn2_pressure(void) {
     const nvn2_pressure_limits *limits = nvn2_limits();
     const int on = limits->on, hi = limits->hi, lo = limits->lo;
-    static uint64_t last; static int trimming; uint64_t now = s47_ns();
+    static uint64_t last; static int trimming; uint64_t now = vk_monotonic_ns();
     if (!on || now - last < 250000000ull) return;
     last = now;
     uint64_t use, bud; if (!vk_heap_worst(&use, &bud) || !bud) return;
@@ -1942,15 +1941,15 @@ static void pc_input_captured(vkpool_t *p, uint64_t off, uint64_t n) {
 }
 static void pool_make_0(vkpool_t *p, int late);
 static void pool_make(vkpool_t *p, int late) {   // s47: timed
-    uint64_t t = s47_on() ? s47_ns() : 0, a = p->lo, l = p->hi - p->lo; pool_make_0(p, late);
-    if (t) { uint64_t d = s47_ns() - t; s47_add(S47_MAKE, d); s47_big(!p->buf ? "pool_make (no buffer)" : p->zero_copy ? "pool_make (zero-copy)" : "pool_make (copied)", a, l, d); } }
+    uint64_t t = s47_on() ? vk_monotonic_ns() : 0, a = p->lo, l = p->hi - p->lo; pool_make_0(p, late);
+    if (t) { uint64_t d = vk_monotonic_ns() - t; s47_add(S47_MAKE, d); s47_big(!p->buf ? "pool_make (no buffer)" : p->zero_copy ? "pool_make (zero-copy)" : "pool_make (copied)", a, l, d); } }
 static void pool_make_0(vkpool_t *p, int late) {   // the chunk's buffer: imported, else a GPU copy; under the write lock
     const void *mem = (const void *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo; p->serial = ++g_pool_ser; p->retry = 0; p->s48 = 0; p->s48b = 0;   // (s48_bind sets it)
-    uint64_t t47i = s47_on() ? s47_ns() : 0;   // s47
+    uint64_t t47i = s47_on() ? vk_monotonic_ns() : 0;   // s47
     // poolcopy: in copy mode no chunk is imported, bridges included (decided before the bridge path: review P1-4). hybrid1: neither is a chunk of a unit already copied
     const int hy = pc_hybrid();
     int zc = vk_poolcopy_on() == 1 || (hy && hy_is_copy(p)) ? -8 :((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : g_bridging || p->bridge ? bridge_zero_copy(p, (uint8_t *)mem, size) : getenv("DM_VK_NO_ZEROCOPY") ? -4 : zc_over(p->end - p->base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
-    if (t47i) s47_add(S47_IMPORT, s47_ns() - t47i);   // s47
+    if (t47i) s47_add(S47_IMPORT, vk_monotonic_ns() - t47i);   // s47
     if (zc == -2) {   // r78: the driver refused it. Chunks unused for 16 submissions are in no submission in flight (NSLOT) nor in this one (every use this submission
         // stamps them: the descriptor set caches last one submission), so they are destroyed at once and the import tried again; copied only if it is refused still.
         // Not at once while raw global memory's pool table was bound lately (it reaches chunks with no lookup): deferred, and this chunk copied meanwhile
@@ -1980,12 +1979,12 @@ static void pool_make_0(vkpool_t *p, int late) {   // the chunk's buffer: import
         pool_gpu_addr(p);
         if (!g_snaps && (g_snaps = calloc(SNAP_N, sizeof *g_snaps))) nvn_dirty_set_snap_hook(snap_hook);   // (snap_merge)
         if (late) {   // made during a submission's recording, after its sync (mtl_sub_begin): copied whole now, as the sync's first copy of a pool is
-            uint64_t t47c = s47_on() ? s47_ns() : 0;   // s47
+            uint64_t t47c = s47_on() ? vk_monotonic_ns() : 0;   // s47
             uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t st = nvn_dirty_now();
             if (!p->span && pool_tracked(p)) p->span = nvn_dirty_span(lo, size);   // (s28)
             if (p->span) nvn_dirty_protect(lo, size);
             pc_input_captured(p, 0, size);
-            memcpy(p->shadow, lo, size); shadow_range(p, 0, size, 0); pc_upload(p, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->stamp0 = p->stamp = st; p->sync_epoch = g_pool_sync_epoch; g_shadow_pools = 1; if (t47c) s47_add(S47_COPY, s47_ns() - t47c); }
+            memcpy(p->shadow, lo, size); shadow_range(p, 0, size, 0); pc_upload(p, 0, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->stamp0 = p->stamp = st; p->sync_epoch = g_pool_sync_epoch; g_shadow_pools = 1; if (t47c) s47_add(S47_COPY, vk_monotonic_ns() - t47c); }
     }
     if (zc) g_cp_bytes += size; else g_zc_bytes += size;
     static int nlog; static uint64_t mark = 256ull << 20; int big = g_zc_bytes + g_cp_bytes >= mark; if (big) mark += 256ull << 20;
@@ -2044,7 +2043,7 @@ static void s47_big(const char *what, uint64_t a, uint64_t l, uint64_t ns) {   /
     if (ns < 10000000ull) return;
     static int n; if (n++ < 64) VKLOG("[RED] s47: %s %#llx +%#llx took %.1f ms (%d pools, %d bridges)", what, (unsigned long long)a, (unsigned long long)l, ns / 1e6, g_npool, g_nbridge); }
 static void s47_report(void) {   // s47: every 2 s, when the slow parts took over 20 ms in all
-    static uint64_t last; uint64_t now = s47_ns(); if (!last) last = now;
+    static uint64_t last; uint64_t now = vk_monotonic_ns(); if (!last) last = now;
     if (now - last < 2000000000ull) return;
     double s = (now - last) / 1e9; last = now;
     uint64_t ns[S47_N], n[S47_N];
@@ -2066,12 +2065,12 @@ static vkpool_t *pool_find(uint64_t addr, uint64_t len) {   // (a chunk with no 
         if (hp && addr >= hp->lo && addr + len <= hp->hi && (!g_pool_ovl[hp - g_pool] || !pool_rank(hp))) return hp;
         for (int i = 0; i < 4; i++) { vkpool_t *p = c.p[i]; if (p && addr >= p->lo && addr + len <= p->hi && (!g_pool_ovl[p - g_pool] || !pool_rank(p))) { c.ht[hslot] = p; return p; } }   // (s10: shared memory searched)
     }
-    vkpool_t *r = NULL; uint64_t t47 = s47_on() ? s47_ns() : 0, t47s = 0;   // s47
+    vkpool_t *r = NULL; uint64_t t47 = s47_on() ? vk_monotonic_ns() : 0, t47s = 0;   // s47
     pool_rdlock();
     int lo = 0, hi = g_npool;   // the last pool by lo that starts at or below addr
     while (lo < hi) { int m = (lo + hi) / 2; if (g_pool[g_pool_ord[m]].lo <= addr) lo = m + 1; else hi = m; }
     if (lo > 0) { vkpool_t *p = &g_pool[g_pool_ord[lo - 1]]; if (addr + len <= p->hi) r = p; }
-    if (!r && t47) t47s = s47_ns();   // s47
+    if (!r && t47) t47s = vk_monotonic_ns();   // s47
     if (!r)   // O(log N + K) backward walk via prefix-max g_pool_pmax_hi (replaces O(N) full scan over 2,707 pools)
         for (int j = lo - 1; j >= 0 && g_pool_pmax_hi[j] > addr; j--) {
             vkpool_t *p = &g_pool[g_pool_ord[j]];
@@ -2085,7 +2084,7 @@ static vkpool_t *pool_find(uint64_t addr, uint64_t len) {   // (a chunk with no 
         }
         if (r != f) __atomic_fetch_add(&g_ovl_pick, 1, __ATOMIC_RELAXED); }
     pool_unlock();
-    if (t47) { uint64_t e = s47_ns(); s47_add(S47_FIND, e - t47); if (t47s) s47_add(S47_SCAN, e - t47s); s47_big("lookup", addr, len, e - t47); s47_report(); }   // s47
+    if (t47) { uint64_t e = vk_monotonic_ns(); s47_add(S47_FIND, e - t47); if (t47s) s47_add(S47_SCAN, e - t47s); s47_big("lookup", addr, len, e - t47); s47_report(); }   // s47
     if (r) { if (c.gen != g) { memset(&c, 0, sizeof c); c.gen = g; } c.ht[hslot] = r; memmove(&c.p[1], &c.p[0], 3 * sizeof *c.p); c.p[0] = r; }
     return r;
 }
@@ -2109,7 +2108,7 @@ static int neg_hit(uint64_t a, uint64_t l) {
     unsigned s = neg_slot(a, l);
     if (!g_neg[s].kind || g_neg[s].addr != a || g_neg[s].len != l) return 0;
     int hit = g_neg[s].kind == 1 ? g_neg[s].gen == __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE) : (uint64_t)g_nsubs < g_neg[s].until;
-    if (hit) { uint64_t k = ++g_neg_hits; if (k >= 4096 && !(k & (k - 1))) VKLOG("s32: %llu pool lookups on this thread answered by its cache of misses (this one %#llx +%#llx: %s)",
+    if (hit) { uint64_t k = ++g_neg_hits; if (k >= 4096 && log_at_power_of_two(k)) VKLOG("s32: %llu pool lookups on this thread answered by its cache of misses (this one %#llx +%#llx: %s)",
         (unsigned long long)k, (unsigned long long)a, (unsigned long long)l, g_neg[s].kind == 1 ? "in no pool" : "no bridge can be made"); }
     return hit;
 }
@@ -2119,8 +2118,8 @@ static void neg_put(uint64_t a, uint64_t l, int kind, uint32_t gen) {
 }
 static vkpool_t *bridge_make_0(uint64_t addr, uint64_t len, int *neg);
 static vkpool_t *bridge_make(uint64_t addr, uint64_t len, int *neg) {   // s47: timed
-    uint64_t t = s47_on() ? s47_ns() : 0; vkpool_t *r = bridge_make_0(addr, len, neg);
-    if (t) { uint64_t d = s47_ns() - t; s47_add(S47_BRIDGE, d); s47_big(r ? "bridge_make (a bridge)" : *neg == 1 ? "bridge_make (in no pool)" : "bridge_make (none made)", addr, len, d); }
+    uint64_t t = s47_on() ? vk_monotonic_ns() : 0; vkpool_t *r = bridge_make_0(addr, len, neg);
+    if (t) { uint64_t d = vk_monotonic_ns() - t; s47_add(S47_BRIDGE, d); s47_big(r ? "bridge_make (a bridge)" : *neg == 1 ? "bridge_make (in no pool)" : "bridge_make (none made)", addr, len, d); }
     return r; }
 static vkpool_t *bridge_make_0(uint64_t addr, uint64_t len, int *neg) {
     vkpool_t *r = NULL; const vkpool_t *p = NULL; int cross = 0;
@@ -3521,7 +3520,7 @@ void vk_f0_end(nvf0_scope *s, int32_t result) {
     if (s->elapsed >= 50000000ull) slow = atomic_fetch_add(&c->slow, 1) + 1;
     if (result != 0) failed = atomic_fetch_add(&c->failed, 1) + 1;
     uint64_t n = failed ? failed : slow;
-    if (n && (n <= 24 || !(n & (n - 1))))
+    if (n && (n <= 24 || log_at_power_of_two(n)))
         VKLOG("NVN2 F0 span: op=%llu parent=%llu sub=%llu frame=%llu kind=%s bytes=%llu status=%d inclusive_ms=%.3f self_ms=%.3f children_ms=%.3f slow=%llu failed=%llu",
             (unsigned long long)s->id, (unsigned long long)s->parent, (unsigned long long)s->submission, (unsigned long long)s->frame,
             g_f0_names[s->kind], (unsigned long long)s->bytes, result, s->elapsed / 1e6, s->self_ns / 1e6, s->child_ns / 1e6,
@@ -3535,7 +3534,7 @@ VkResult vk_f0_result(VkResult result, const char *site, uint32_t part) {
     if (result >= 0 || !vk_f0_enabled()) return result;
     uint64_t event = atomic_fetch_add(&g_f0_errors, 1) + 1;
     nvf0_error(g_f0_sub, result, site, part, event);
-    if (event <= 64 || !(event & (event - 1)))
+    if (event <= 64 || log_at_power_of_two(event))
         VKLOG("[RED] NVN2 F0 failure: event=%llu sub=%llu frame=%llu call=%s part=%u result=%d first_result=%d first_part=%u accepted_parts=%u accepted_last=%u submitted_fence=%llu gpu_observed=%llu cpu_completed=%llu present_done_ticket=%llu",
             (unsigned long long)event, (unsigned long long)(g_f0_sub ? g_f0_sub->id : 0),
             (unsigned long long)(g_f0_sub ? g_f0_sub->frame : __atomic_load_n(&g_cur_frame, __ATOMIC_RELAXED)), site, part, result,
@@ -5523,9 +5522,19 @@ void vk_seg_part_join(void);
 static void occ2_consume(uint64_t a, uint64_t n, int dst) {
     if (g_occ2 < 2 || tl_wv || !n || !occ2_unres_in(a, n)) return;
     vk_end_pass_land(); occ2_resolve(O2R_READ);
-    if (dst && !(++g_oa_dst & (g_oa_dst - 1))) VKLOG("occaudit: a copy or fill over a pending report word: the report resolved before it (%llu so far)", (unsigned long long)g_oa_dst);
-    if (g_o2_defer && occ2_unres_in(a, n)) { if (!(++g_oa_join & (g_oa_join - 1))) VKLOG("occaudit: a resolve a GPU command needs was deferred over worker segments: the part joined first (%llu so far)", (unsigned long long)g_oa_join); if (g_npar) vk_seg_part_join();
-        if (occ2_unres_in(a, n)) { g_oa_join_left++; o2_red("a report a GPU command reads or writes stayed unresolved after the part's join", a, n); } }
+    if (dst && log_at_power_of_two(++g_oa_dst)) {
+        VKLOG("occaudit: a copy or fill over a pending report word: the report resolved before it (%llu so far)", (unsigned long long)g_oa_dst);
+    }
+    if (g_o2_defer && occ2_unres_in(a, n)) {
+        if (log_at_power_of_two(++g_oa_join)) {
+            VKLOG("occaudit: a resolve a GPU command needs was deferred over worker segments: the part joined first (%llu so far)", (unsigned long long)g_oa_join);
+        }
+        if (g_npar) vk_seg_part_join();
+        if (occ2_unres_in(a, n)) {
+            g_oa_join_left++;
+            o2_red("a report a GPU command reads or writes stayed unresolved after the part's join", a, n);
+        }
+    }
 }
 // A uniform or storage buffer bound over a pending samples-passed report word: the draws after it read the word as the console's GPU wrote it
 // in stream order (Mario Tennis Fever binds its report words as a uniform buffer right after reporting them), so the report resolves first.
@@ -5959,7 +5968,7 @@ void vk_pool_id_args(uint64_t a, int len, int dispatch) {   // gfx_vk_exec.c: an
     else { g_pid_diff++; static int nr; if (nr++ < 16) VKLOG("[RED] bak91c pool id: indirect %s arguments at %#llx read through %s (pool %#llx..%#llx, buffer %p), but dispatch %016llx wrote them through %s (pool from %#llx, buffer %p): two buffers over the same pages (%llu so far)",
         dispatch ? "dispatch" : "draw", (unsigned long long)a, g_pid_kn[pid_kind(p)], (unsigned long long)(p ? p->lo : 0), (unsigned long long)(p ? p->hi : 0), p ? (void *)p->buf : NULL,
         (unsigned long long)g_pid[hit].key, g_pid_kn[g_pid[hit].kind], (unsigned long long)g_pid[hit].plo, (void *)g_pid[hit].buf, (unsigned long long)g_pid_diff); }
-    static uint64_t t; const uint64_t ns = s47_ns(); if (ns - t >= 10000000000ull) { t = ns;
+    static uint64_t t; const uint64_t ns = vk_monotonic_ns(); if (ns - t >= 10000000000ull) { t = ns;
         VKLOG("bak91c pool id: indirect arguments inside a scenery shader's written range: same buffer %llu, a different buffer %llu", (unsigned long long)g_pid_same, (unsigned long long)g_pid_diff); }
 }
 // gwsuffix (11-21, OoT after dirtyidx: images and samplers 1.64 us a draw, 0.94 of it outside tex_desc_for, where a bindless handle read from a uniform buffer goes
@@ -6243,7 +6252,7 @@ uint64_t nvnh_acquire_guest_store(uint64_t a, uint64_t n) {
     return fence;
 }
 uint64_t guest_ns(void);
-static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; } return nvn_timestamp_from_ns(g); }   // r79: was g * 12 / 625 (19.2 MHz): GPU spans read 32x short through nvnDeviceGetTimestampInNanoseconds
+static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) g = vk_monotonic_ns(); return nvn_timestamp_from_ns(g); }   // r79: was g * 12 / 625 (19.2 MHz): GPU spans read 32x short through nvnDeviceGetTimestampInNanoseconds
 // GPU time per NVN frame (the sum of its submissions' timestamp spans), for the timing line's GPU column: the frame a submission belongs to is the one being replayed
 static uint64_t g_frame_gpu[64], g_frame_gpu_of[64];
 void mtl_set_frame(uint64_t f) { __atomic_store_n(&g_cur_frame, f, __ATOMIC_RELAXED); }
@@ -8167,7 +8176,7 @@ int vk_exposure_wait(uint64_t fence, uint64_t start_ns) {
     const uint64_t cut = ok || contended ? atomic_load(&timeouts) : atomic_fetch_add(&timeouts, 1) + 1;
     const uint64_t busy = ok || !contended ? atomic_load(&contentions) : atomic_fetch_add(&contentions, 1) + 1;
     const uint64_t sum = atomic_fetch_add(&total_ns, elapsed) + elapsed;
-    if ((g_exposure_options & NVN_METER_TRACE) || n <= 2 || !(n & (n - 1)))
+    if ((g_exposure_options & NVN_METER_TRACE) || n <= 2 || log_at_power_of_two(n))
         VKLOG("exposure meter wait: fence=%llu outcome=%s us=%llu waits=%llu timeouts=%llu contended=%llu total_us=%llu",
               (unsigned long long)fence, ok ? "completed" : contended ? "contended" : "budget",
               (unsigned long long)(elapsed / 1000), (unsigned long long)n,

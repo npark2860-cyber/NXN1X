@@ -20,6 +20,8 @@ add_executable(tests
     common/undefined_fix.cpp
     common/unique_function.cpp
     core/core_timing.cpp
+    core/patch_storage.cpp
+    core/profile_manager.cpp
     core/nxn1x_go_compact_profile.cpp
     core/internal_network/network.cpp
     video_core/ampere_i2f.cpp
@@ -32,6 +34,10 @@ add_executable(tests
     video_core/vulkan_output_policy.cpp
     input_common/calibration_configuration_job.cpp
 )
+
+# BucketTree::Visitor uses sized delete, as in the core target.
+set_property(SOURCE core/patch_storage.cpp APPEND PROPERTY COMPILE_OPTIONS
+    "$<$<CXX_COMPILER_ID:Clang>:-fsized-deallocation>")
 
 create_target_directory_groups(tests)
 
@@ -70,6 +76,7 @@ target_link_libraries(ampere_tests PRIVATE common core input_common video_core)
 target_link_libraries(ampere_tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 if (WIN32)
     # common/display_hdr.cpp calls DXGI, which the common target does not name; the product gets it through its frontend
+    target_link_libraries(tests PRIVATE dxgi)
     target_link_libraries(ampere_tests PRIVATE dxgi)
 endif()
 if (NOT MSVC)

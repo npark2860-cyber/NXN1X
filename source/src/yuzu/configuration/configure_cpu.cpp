@@ -65,10 +65,6 @@ void ConfigureCpu::Setup(const ConfigurationShared::Builder& builder) {
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         if (setting->Id() == Settings::values.cpu_accuracy.Id()) {
             // Keep track of cpu_accuracy combobox to display/hide the unsafe settings

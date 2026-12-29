@@ -252,10 +252,15 @@ void GDBStubA64::WriteRegisters(Kernel::KThread* thread, std::string_view regist
     }
 }
 
+static std::string FormatThreadStatus(const GDBStubArch& arch, const Kernel::KThread* thread,
+                                      u8 signal, u32 pc, u32 sp, u32 lr) {
+    return fmt::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, pc,
+                       arch.RegRead(thread, pc), sp, arch.RegRead(thread, sp), lr,
+                       arch.RegRead(thread, lr), thread->GetThreadId());
+}
+
 std::string GDBStubA64::ThreadStatus(const Kernel::KThread* thread, u8 signal) const {
-    return fmt::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
-                       RegRead(thread, PC_REGISTER), SP_REGISTER, RegRead(thread, SP_REGISTER),
-                       LR_REGISTER, RegRead(thread, LR_REGISTER), thread->GetThreadId());
+    return FormatThreadStatus(*this, thread, signal, PC_REGISTER, SP_REGISTER, LR_REGISTER);
 }
 
 u32 GDBStubA64::BreakpointInstruction() const {
@@ -462,9 +467,7 @@ void GDBStubA32::WriteRegisters(Kernel::KThread* thread, std::string_view regist
 }
 
 std::string GDBStubA32::ThreadStatus(const Kernel::KThread* thread, u8 signal) const {
-    return fmt::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
-                       RegRead(thread, PC_REGISTER), SP_REGISTER, RegRead(thread, SP_REGISTER),
-                       LR_REGISTER, RegRead(thread, LR_REGISTER), thread->GetThreadId());
+    return FormatThreadStatus(*this, thread, signal, PC_REGISTER, SP_REGISTER, LR_REGISTER);
 }
 
 u32 GDBStubA32::BreakpointInstruction() const {

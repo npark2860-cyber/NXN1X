@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
-#include <QLocale>
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -65,8 +64,6 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
       profile_tab{std::make_unique<ConfigureProfileManager>(system_, this)},
       system_tab{std::make_unique<ConfigureSystem>(system_, nullptr, *builder, this)},
       web_tab{std::make_unique<ConfigureWeb>(this)} {
-    Settings::SetConfiguringGlobal(true);
-
     ui->setupUi(this);
 
     web_tab->SetWebServiceConfigEnabled(enable_web_config);
@@ -79,7 +76,6 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
 
     general_tab->SetResetCallback([&] { this->close(); });
 
-    SetConfiguration();
     graphics_tab->BindGraphicsPath(*cpu_tab, *graphics_advanced_tab, *graphics_extensions_tab);
     connect(ui_tab.get(), &ConfigureUi::LanguageChanged, this, &ConfigureDialog::OnLanguageChanged);
     connect(general_tab.get(), &ConfigureGeneral::ExternalContentDirsChanged, this,
@@ -92,21 +88,18 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
     }
 
     const bool running = system.IsPoweredOn();
-    const bool ko = QLocale::system().language() == QLocale::Korean;
-    setWindowTitle(ko ? QStringLiteral("NXN1X 환경 설정") : tr("NXN1X Configuration"));
+    setWindowTitle(tr("NXN1X Configuration"));
     ui->label->setText(running
-        ? (ko ? QStringLiteral("게임 실행 중에는 일부 설정이 잠깁니다.")
-              : tr("Some settings are locked while running."))
-        : (ko ? QStringLiteral("게임별 변경은 해당 게임의 속성에서 설정하세요.")
-              : tr("Use game properties to override shared values.")));
+        ? (tr("Some settings are locked while running."))
+        : (tr("Use game properties to override shared values.")));
     SettingsPages pages{*cpu_tab, *graphics_tab, *graphics_advanced_tab, *system_tab, *audio_tab,
                         *input_tab, *ui->buttonBox, !running || Settings::CurrentProgramIsSwitch2(),
                         running, input_tab.get(), hotkeys_tab.get(), pointer_tab.get(),
                         general_tab.get(), profile_tab.get(), {}};
     pages.tools = {
-        {ko ? QStringLiteral("사용자 관리") : tr("Profiles"), profile_tab.get()},
-        {ko ? QStringLiteral("콘텐츠 폴더 · 일반") : tr("General"), general_tab.get()},
-        {ko ? QStringLiteral("게임 목록 · 테마") : tr("Game List"), ui_tab.get()},
+        {tr("Profiles"), profile_tab.get()},
+        {tr("General"), general_tab.get()},
+        {tr("Interface language and game list"), ui_tab.get()},
         {tr("Filesystem"), filesystem_tab.get()},
         {tr("Network"), network_tab.get()},
         {tr("Web"), web_tab.get()},
@@ -124,8 +117,6 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
 }
 
 ConfigureDialog::~ConfigureDialog() = default;
-
-void ConfigureDialog::SetConfiguration() {}
 
 void ConfigureDialog::ApplyConfiguration() {
     general_tab->ApplyConfiguration();
@@ -168,10 +159,7 @@ void ConfigureDialog::HandleApplyButtonClicked() {
 
 void ConfigureDialog::OnLanguageChanged(const QString& locale) {
     emit LanguageChanged(locale);
-    //  Reloading the game list is needed to force retranslation.
+    // The main window applies this dialog and then rebuilds its programmatic labels.
     UISettings::values.is_game_list_reload_pending = true;
-    // first apply the configuration, and then restore the display
-    ApplyConfiguration();
-    RetranslateUI();
-    SetConfiguration();
+    accept();
 }

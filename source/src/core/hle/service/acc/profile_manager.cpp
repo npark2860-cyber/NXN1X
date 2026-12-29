@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
+#include <vector>
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/find.hpp>
@@ -20,11 +22,13 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/file_sys/savedata_factory.h"
+#include "core/hle/service/acc/errors.h"
 #include "core/hle/service/acc/profile_manager.h"
 
 namespace Service::Account {
 
 namespace FS = Common::FS;
+namespace fs = std::filesystem;
 using Common::UUID;
 
 struct UserRaw {
@@ -51,24 +55,7 @@ constexpr Result ERROR_ARGUMENT_IS_NULL(ErrorModule::Account, 20);
 constexpr char ACC_SAVE_AVATORS_BASE_PATH[] = "system/save/8000000000000010/su/avators";
 
 ProfileManager::ProfileManager() {
-    ParseUserSaveFile();
-
-    // Create an user if none are present
-    if (user_count == 0) {
-        CreateNewUser(UUID::MakeRandom(), "Eden");
-        WriteUserSaveFile();
-    }
-
-    auto current =
-        std::clamp<int>(static_cast<s32>(Settings::values.current_user), 0, MAX_USERS - 1);
-
-    // If user index don't exist. Load the first user and change the active user
-    if (!UserExistsIndex(current)) {
-        current = 0;
-        Settings::values.current_user = 0;
-    }
-
-    OpenUser(*GetUser(current));
+    ResetUserSaveFile();
 }
 
 ProfileManager::~ProfileManager() = default;
@@ -85,7 +72,7 @@ std::optional<std::size_t> ProfileManager::AddToProfiles(const ProfileInfo& prof
 
 /// Deletes a specific profile based on it's profile index
 bool ProfileManager::RemoveProfileAtIndex(std::size_t index) {
-    if (index >= MAX_USERS || index >= user_count) {
+    if (!IsProfileDataAvailable() || index >= MAX_USERS || index >= user_count) {
         return false;
     }
 
@@ -99,14 +86,11 @@ bool ProfileManager::RemoveProfileAtIndex(std::size_t index) {
     return true;
 }
 
-void ProfileManager::RemoveAllProfiles()
-{
-    user_count = 0;
-    profiles = {};
-}
-
 /// Helper function to register a user to the system
 Result ProfileManager::AddUser(const ProfileInfo& user) {
+    if (!IsProfileDataAvailable()) {
+        return ResultAccountUpdateFailed;
+    }
     if (!AddToProfiles(user)) {
         return ERROR_TOO_MANY_USERS;
     }
@@ -116,6 +100,9 @@ Result ProfileManager::AddUser(const ProfileInfo& user) {
 /// Create a new user on the system. If the uuid of the user already exists, the user is not
 /// created.
 Result ProfileManager::CreateNewUser(UUID uuid, const ProfileUsername& username) {
+    if (!IsProfileDataAvailable()) {
+        return ResultAccountUpdateFailed;
+    }
     if (user_count == MAX_USERS) {
         return ERROR_TOO_MANY_USERS;
     }
@@ -348,8 +335,7 @@ bool ProfileManager::GetProfileBaseAndData(const ProfileInfo& user, ProfileBase&
 
 /// Returns if the system is allowing user registrations or not
 bool ProfileManager::CanSystemRegisterUser() const {
-    // TODO: Both games and applets can register users. Determine when this condition is not meet.
-    return true;
+    return IsProfileDataAvailable();
 }
 
 bool ProfileManager::RemoveUser(UUID uuid) {
@@ -363,7 +349,7 @@ bool ProfileManager::RemoveUser(UUID uuid) {
 
 bool ProfileManager::SetProfileBase(UUID uuid, const ProfileBase& profile_new) {
     const auto index = GetUserIndex(uuid);
-    if (!index || profile_new.user_uuid.IsInvalid()) {
+    if (!IsProfileDataAvailable() || !index || profile_new.user_uuid.IsInvalid()) {
         return false;
     }
 
@@ -393,45 +379,86 @@ bool ProfileManager::SetProfileBaseAndData(Common::UUID uuid, const ProfileBase&
     return false;
 }
 
-void ProfileManager::ParseUserSaveFile() {
-    const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
-                         "profiles.dat");
+static fs::path ProfilePath() {
+    return FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH / "profiles.dat";
+}
 
-    const FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+bool ProfileManager::IsProfileDataAvailable() const {
+    return profile_state != ProfileState::Unavailable && profile_path == ProfilePath();
+}
 
-    if (!save.IsOpen()) {
-        LOG_WARNING(Service_ACC, "Failed to load profile data from save data... Generating new "
-                                 "user 'Eden' with random UUID.");
-        return;
+void ProfileManager::ResetUserSaveFile() {
+    const auto path = ProfilePath();
+    const bool new_path = path != profile_path;
+    if (new_path) {
+        // The frontend can select a different NAND after construction.
+        profile_path = path;
+        profiles = {};
+        stored_opened_profiles = {};
+        last_opened_user = {};
+        user_count = 0;
     }
+    profile_state = ProfileState::Unavailable;
+    is_save_needed = false;
 
-    ProfileDataRaw data;
-    if (!save.ReadObject(data)) {
-        LOG_WARNING(Service_ACC, "profiles.dat is smaller than expected... Generating new user "
-                                 "'Eden' with random UUID.");
-        return;
-    }
-
-    for (const auto& user : data.users) {
-        if (user.uuid.IsInvalid()) {
-            continue;
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    const bool missing = status.type() == fs::file_type::not_found &&
+                         (!ec || ec == std::errc::no_such_file_or_directory);
+    if (missing && new_path) {
+        profile_state = ProfileState::Creating;
+    } else {
+        if (ec || !fs::is_regular_file(path, ec)) {
+            LOG_WARNING(Service_ACC, "Cannot access profiles.dat at {}, preserving accounts",
+                        FS::PathToUTF8String(path));
+            return;
+        }
+        const FS::IOFile save(path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+        ProfileDataRaw data{};
+        if (!save.IsOpen() || !save.ReadObject(data)) {
+            LOG_WARNING(Service_ACC, "Cannot read complete profiles.dat, preserving accounts");
+            return;
         }
 
-        AddUser({
-            .user_uuid = user.uuid,
-            .username = user.username,
-            .creation_time = user.timestamp,
-            .data = user.extra_data,
-            .is_open = false,
-        });
+        // Commit only a complete read. A failed reload keeps the selected and open users.
+        profiles = {};
+        user_count = 0;
+        profile_state = ProfileState::Loaded;
+        for (const auto& user : data.users) {
+            if (user.uuid.IsValid()) {
+                AddUser({
+                    .user_uuid = user.uuid,
+                    .username = user.username,
+                    .creation_time = user.timestamp,
+                    .data = user.extra_data,
+                });
+            }
+        }
     }
 
-    std::stable_partition(profiles.begin(), profiles.end(),
-                          [](const ProfileInfo& profile) { return profile.user_uuid.IsValid(); });
+    // Only initialize a missing first-use file or a completely read, empty database.
+    // Close the read handle before attempting to publish the default account.
+    if (user_count == 0) {
+        CreateNewUser(UUID::MakeRandom(), "Eden");
+        WriteUserSaveFile();
+        if (is_save_needed) {
+            profiles = {};
+            user_count = 0;
+            profile_state = ProfileState::Unavailable;
+            return;
+        }
+    }
+
+    auto current = Settings::values.current_user.GetValue();
+    if (!UserExistsIndex(current)) {
+        current = 0;
+        Settings::values.current_user = 0;
+    }
+    OpenUser(*GetUser(current));
 }
 
 void ProfileManager::WriteUserSaveFile() {
-    if (!is_save_needed) {
+    if (!IsProfileDataAvailable() || !is_save_needed) {
         return;
     }
 
@@ -447,44 +474,38 @@ void ProfileManager::WriteUserSaveFile() {
         };
     }
 
-    const auto raw_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / "system/save/8000000000000010");
-    if (FS::IsFile(raw_path) && !FS::RemoveFile(raw_path)) {
+    if (!FS::CreateParentDirs(profile_path)) {
+        LOG_WARNING(Service_ACC, "Cannot create the profiles.dat directory");
         return;
     }
 
-    const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
-                         "profiles.dat");
-
-    if (FS::IsFile(save_path) && !FS::RemoveFile(save_path)) {
-        LOG_WARNING(Service_ACC, "Could not remove existing profiles.dat");
-        return;
-    } else {
-        LOG_INFO(Service_ACC, "Writing profiles.dat to {}",
-                 Common::FS::PathToUTF8String(save_path));
-    }
-
-    if (!FS::CreateParentDirs(save_path)) {
-        LOG_WARNING(Service_ACC, "Failed to create full path of profiles.dat. Create the directory "
-                                 "nand/system/save/8000000000000010/su/avators to mitigate this "
-                                 "issue.");
+    // Finish and flush a sibling file before touching the previous database.
+    auto temp = profile_path;
+    temp += "." + UUID::MakeRandom().RawString() + ".tmp";
+    FS::IOFile save(temp, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
+    if (!save.IsOpen()) {
         return;
     }
-
-    FS::IOFile save(save_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
-
-    if (!save.IsOpen() || !save.SetSize(sizeof(ProfileDataRaw)) || !save.WriteObject(raw)) {
-        LOG_WARNING(Service_ACC, "Failed to write save data to file... No changes to user data "
-                                 "made in current session will be saved.");
+    const bool written = save.WriteObject(raw) && save.Commit();
+    save.Close();
+    std::error_code ec;
+    if (written) {
+        if (profile_state == ProfileState::Creating) {
+            // Another manager may have initialized the same NAND in the meantime.
+            fs::copy_file(temp, profile_path, fs::copy_options::none, ec);
+        } else {
+            fs::rename(temp, profile_path, ec);
+        }
+    }
+    if (!written || ec || profile_state == ProfileState::Creating) {
+        FS::RemoveFile(temp);
+    }
+    if (!written || ec) {
+        LOG_WARNING(Service_ACC, "Failed to save profiles.dat, preserving existing file");
         return;
     }
-
+    profile_state = ProfileState::Loaded;
     is_save_needed = false;
-}
-
-void ProfileManager::ResetUserSaveFile()
-{
-    RemoveAllProfiles();
-    ParseUserSaveFile();
 }
 
 std::vector<UUID> ProfileManager::FindExistingProfileUUIDs()
@@ -515,8 +536,6 @@ std::vector<std::string> ProfileManager::FindExistingProfileStrings()
 
 std::vector<std::string> ProfileManager::FindGoodProfiles()
 {
-    namespace fs = std::filesystem;
-
     std::vector<std::string> good_uuids;
 
     const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir)
@@ -527,8 +546,14 @@ std::vector<std::string> ProfileManager::FindGoodProfiles()
         = {"00000000000000000000000000000000"};
 
     for (const char *const uuid : EXCEPTION_UUIDS) {
-        if (fs::exists(path / uuid))
+        std::error_code ec;
+        if (fs::exists(path / uuid, ec) || ec) {
+            // An inaccessible system directory must never be reported as an orphan.
             good_uuids.emplace_back(uuid);
+        }
+        if (ec) {
+            LOG_WARNING(Service_ACC, "Cannot inspect system save directory: {}", ec.message());
+        }
     }
 
     auto existing = FindExistingProfileStrings();
@@ -539,9 +564,10 @@ std::vector<std::string> ProfileManager::FindGoodProfiles()
 
 std::vector<std::string> ProfileManager::FindOrphanedProfiles()
 {
-    std::vector<std::string> good_uuids = FindGoodProfiles();
-
-    namespace fs = std::filesystem;
+    if (!IsProfileDataAvailable()) {
+        return {};
+    }
+    const auto good_uuids = FindGoodProfiles();
 
     // TODO: fetch save_id programmatically
     const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir)
@@ -549,65 +575,68 @@ std::vector<std::string> ProfileManager::FindOrphanedProfiles()
 
     std::vector<std::string> orphaned_profiles;
 
-    Common::FS::IterateDirEntries(
-        path,
-        [&good_uuids, &orphaned_profiles](const std::filesystem::directory_entry& entry) -> bool {
-            const std::string uuid = entry.path().stem().string();
+    const auto check_uuid = [&](const fs::path& profile) {
+        const auto uuid = profile.stem().string();
+        const auto upper_uuid = boost::to_upper_copy(uuid);
+        if (std::find(good_uuids.begin(), good_uuids.end(), upper_uuid) == good_uuids.end()) {
+            orphaned_profiles.emplace_back(uuid);
+        }
+    };
 
-            bool override = false;
-
-            // first off, we should always clear empty profiles
-            // 99% of the time these are useless. If not, they are recreated anyways...
-            const auto is_empty = [&entry, &override]() -> bool {
-                try {
-                    for (const auto& file : fs::recursive_directory_iterator(entry.path())) {
-                        // TODO: .yuzu_save_size is a weird file that gets created by certain games
-                        // I have no idea what its purpose is, but TEMPORARY SOLUTION: just mark the profile as valid if
-                        // this file exists (???) e.g. for SSBU
-                        // In short: if .yuzu_save_size is the ONLY file in a profile it's probably fine to keep
-                        if (file.path().filename().string() == FileSys::GetSaveDataSizeFileName())
-                            override = true;
-
-                        // if there are any regular files (NOT directories) there, do NOT delete it :p
-                        // Also: check for symlinks
-                        if (file.is_regular_file() || Common::FS::IsSymlink(file.path()))
-                            return false;
-                    }
-                } catch (const fs::filesystem_error& e) {
-                    // if we get an error--no worries, just pretend it's not empty
-                    return true;
+    const auto inspect_profile = [&](const fs::path& profile) {
+        std::vector<fs::path> directories{profile};
+        try {
+            if (FS::IsSymlink(profile)) {
+                check_uuid(profile);
+                return;
+            }
+            for (const auto& child : fs::recursive_directory_iterator(profile)) {
+                // Preserve the existing exception for save size metadata.
+                if (child.path().filename() == FileSys::GetSaveDataSizeFileName()) {
+                    return;
                 }
-
-                return true;
-            }();
-
-            if (is_empty) {
-                fs::remove_all(entry);
-                return true;
+                if (!child.is_directory() || FS::IsSymlink(child.path())) {
+                    check_uuid(profile);
+                    return;
+                }
+                directories.push_back(child.path());
             }
+        } catch (const std::runtime_error& e) {
+            // Both std::filesystem and the Boost symlink check can fail during a scan.
+            LOG_WARNING(Service_ACC, "Cannot inspect save directory {}, preserving it: {}",
+                        FS::PathToUTF8String(profile), e.what());
+            return;
+        }
 
-            // edge-case: some filesystems forcefully change filenames to lowercase
-            // so we can just ignore any differences
-            // looking at you microsoft... ;)
-            std::string upper_uuid = uuid;
-            boost::to_upper(upper_uuid);
-
-            // if profiles.dat contains the UUID--all good
-            // if not--it's an orphaned profile and should be resolved by the user
-            if (!override
-                && std::find(good_uuids.begin(), good_uuids.end(), upper_uuid) == good_uuids.end()) {
-                orphaned_profiles.emplace_back(uuid);
+        // Only a complete scan can reach cleanup. Never recursively remove a tree:
+        // a save may have appeared since we visited it.
+        for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+            if (!FS::RemoveDir(*it)) {
+                break;
             }
-            return true;
-        },
-        Common::FS::DirEntryFilter::Directory);
+        }
+    };
 
+    // Handle errors at every level, including opening and advancing the parent iterator.
+    std::error_code ec;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code status_error;
+        if (it->is_directory(status_error)) {
+            inspect_profile(it->path());
+        } else if (status_error) {
+            LOG_WARNING(Service_ACC, "Cannot inspect save entry {}: {}",
+                        FS::PathToUTF8String(it->path()), status_error.message());
+        }
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        LOG_WARNING(Service_ACC, "Cannot enumerate save directories: {}", ec.message());
+    }
     return orphaned_profiles;
 }
 
 void ProfileManager::SetUserPosition(u64 position, Common::UUID uuid) {
     auto idxOpt = GetUserIndex(uuid);
-    if (!idxOpt)
+    if (!IsProfileDataAvailable() || !idxOpt)
         return;
 
     size_t oldIdx = *idxOpt;

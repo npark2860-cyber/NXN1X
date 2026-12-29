@@ -72,26 +72,13 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
                                 std::size_t max_players) {
     const bool is_powered_on = system.IsPoweredOn();
     auto& hid_core = system.HIDCore();
-    player_controllers = {
-        new ConfigureInputPlayer(this, 0, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 1, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 2, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 3, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 4, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 5, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 6, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-        new ConfigureInputPlayer(this, 7, ui->consoleInputSettings, input_subsystem, profiles.get(),
-                                 hid_core, is_powered_on),
-    };
+    for (std::size_t i = 0; i < player_controllers.size(); ++i) {
+        player_controllers[i] = new ConfigureInputPlayer(
+            this, i, ui->consoleInputSettings, input_subsystem, profiles.get(), hid_core,
+            is_powered_on);
+    }
 
-    player_tabs = {
+    const std::array player_tabs = {
         ui->tabPlayer1, ui->tabPlayer2, ui->tabPlayer3, ui->tabPlayer4,
         ui->tabPlayer5, ui->tabPlayer6, ui->tabPlayer7, ui->tabPlayer8,
     };
@@ -160,21 +147,18 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
     auto* advanced_layout = new QVBoxLayout(ui->tabAdvanced);
     advanced_layout->setContentsMargins(0, 0, 0, 0);
     advanced_layout->addWidget(scroll);
-
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     auto* player = new QComboBox(this);
     player->setObjectName(QStringLiteral("inputPlayer"));
-    player->setAccessibleName(ko ? QStringLiteral("플레이어") : tr("Player"));
+    player->setAccessibleName(tr("Player"));
     for (int i = 0; i < ui->tabWidget->count() - 1; ++i) {
-        player->addItem((ko ? QStringLiteral("플레이어 %1") : tr("Player %1")).arg(i + 1));
+        player->addItem((tr("Player %1")).arg(i + 1));
     }
-    player->addItem(ko ? QStringLiteral("특수 장치 관리") : tr("Manage special devices"));
+    player->addItem(tr("Manage special devices"));
     ui->tabWidget->tabBar()->hide();
     ui->tabWidget->setDocumentMode(true);
     ui->connectedControllers->hide();
     auto* header = new QHBoxLayout;
-    auto* help = new QLabel(ko ? QStringLiteral("키를 선택하고 새 키를 누르세요. Esc로 취소합니다.")
-                               : tr("Select a binding and press a key. Esc cancels."), this);
+    auto* help = new QLabel(tr("Select a binding and press a key. Esc cancels."), this);
     help->setWordWrap(true);
     header->addWidget(help, 1);
     header->addWidget(player);
@@ -192,10 +176,10 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
             });
     connect(advanced, &ConfigureInputAdvanced::CallTouchscreenConfigDialog,
             [this] { CallConfigureDialog<ConfigureTouchscreenAdvanced>(*this); });
-    connect(advanced, &ConfigureInputAdvanced::CallMotionTouchConfigDialog,
-            [this, input_subsystem] {
-                CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
-            });
+    const auto configure_motion_touch = [this, input_subsystem] {
+        CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
+    };
+    connect(advanced, &ConfigureInputAdvanced::CallMotionTouchConfigDialog, configure_motion_touch);
     connect(advanced, &ConfigureInputAdvanced::CallRingControllerDialog,
             [this, input_subsystem, &hid_core] {
                 CallConfigureDialog<ConfigureRingController>(*this, input_subsystem, hid_core);
@@ -207,12 +191,10 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
     connect(ui->vibrationButton, &QPushButton::clicked,
             [this, &hid_core] { CallConfigureDialog<ConfigureVibration>(*this, hid_core); });
 
-    connect(ui->motionButton, &QPushButton::clicked, [this, input_subsystem] {
-        CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
-    });
-
-    connect(ui->buttonClearAll, &QPushButton::clicked, [this] { ClearAll(); });
-    connect(ui->buttonRestoreDefaults, &QPushButton::clicked, [this] { RestoreDefaults(); });
+    connect(ui->motionButton, &QPushButton::clicked, configure_motion_touch);
+    connect(ui->buttonClearAll, &QPushButton::clicked, [this] { ActivePlayer()->ClearAll(); });
+    connect(ui->buttonRestoreDefaults, &QPushButton::clicked,
+            [this] { ActivePlayer()->RestoreDefaults(); });
 
     RetranslateUI();
     LoadConfiguration();
@@ -268,13 +250,6 @@ void ConfigureInput::PropagatePlayerNumberChanged(size_t player_index, bool chec
     }
 }
 
-QList<QWidget*> ConfigureInput::GetSubTabs() const {
-    return {
-        ui->tabPlayer1, ui->tabPlayer2, ui->tabPlayer3, ui->tabPlayer4,  ui->tabPlayer5,
-        ui->tabPlayer6, ui->tabPlayer7, ui->tabPlayer8, ui->tabAdvanced,
-    };
-}
-
 void ConfigureInput::ApplyConfiguration() {
     const bool was_global = Settings::values.players.UsingGlobal();
     Settings::values.players.SetGlobal(true);
@@ -317,17 +292,15 @@ void ConfigureInput::changeEvent(QEvent* event) {
 
 void ConfigureInput::RetranslateUI() {
     ui->retranslateUi(this);
-    if (QLocale::system().language() == QLocale::Korean) {
-        ui->handheldGroup->setTitle(QStringLiteral("본체 모드"));
-        ui->radioDocked->setText(QStringLiteral("독 모드"));
-        ui->radioUndocked->setText(QStringLiteral("휴대 모드"));
-        ui->vibrationGroup->setTitle(QStringLiteral("진동"));
-        ui->motionGroup->setTitle(QStringLiteral("모션"));
-        ui->vibrationButton->setText(QStringLiteral("설정"));
-        ui->motionButton->setText(QStringLiteral("설정"));
-        ui->buttonRestoreDefaults->setText(QStringLiteral("기본 배치"));
-        ui->buttonClearAll->setText(QStringLiteral("배치 지우기"));
-    }
+    ui->handheldGroup->setTitle(tr("Console mode"));
+    ui->radioDocked->setText(tr("Docked"));
+    ui->radioUndocked->setText(tr("Handheld"));
+    ui->vibrationGroup->setTitle(tr("Vibration"));
+    ui->motionGroup->setTitle(tr("Motion"));
+    ui->vibrationButton->setText(tr("Configure"));
+    ui->motionButton->setText(tr("Configure"));
+    ui->buttonRestoreDefaults->setText(tr("Default bindings"));
+    ui->buttonClearAll->setText(tr("Clear bindings"));
 }
 
 void ConfigureInput::LoadConfiguration() {
@@ -357,19 +330,9 @@ void ConfigureInput::LoadPlayerControllerIndices() {
     }
 }
 
-void ConfigureInput::ClearAll() {
-    // We don't have a good way to know what tab is active, but we can find out by getting the
-    // parent of the consoleInputSettings
-    auto* player_tab = static_cast<ConfigureInputPlayer*>(ui->consoleInputSettings->parent());
-    player_tab->ClearAll();
-}
-
-void ConfigureInput::RestoreDefaults() {
-    // We don't have a good way to know what tab is active, but we can find out by getting the
-    // parent of the consoleInputSettings
-    auto* player_tab = static_cast<ConfigureInputPlayer*>(ui->consoleInputSettings->parent());
-    player_tab->RestoreDefaults();
-
+ConfigureInputPlayer* ConfigureInput::ActivePlayer() const {
+    // ConfigureInputPlayer::showEvent moves this row to the active player.
+    return static_cast<ConfigureInputPlayer*>(ui->consoleInputSettings->parent());
 }
 
 void ConfigureInput::UpdateDockedState(bool is_handheld) {

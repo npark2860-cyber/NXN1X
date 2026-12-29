@@ -157,17 +157,12 @@ public:
     explicit Builder(QWidget* parent, bool runtime_lock);
     ~Builder();
 
+    /// Returns nullptr if the setting is excluded or its controls could not be created.
     Widget* BuildWidget(Settings::BasicSetting* setting,
                         std::vector<std::function<void(bool)>>& apply_funcs,
                         RequestType request = RequestType::Default, bool managed = true,
                         float multiplier = default_multiplier,
                         Settings::BasicSetting* other_setting = nullptr,
-                        const QString& suffix = default_suffix) const;
-
-    Widget* BuildWidget(Settings::BasicSetting* setting,
-                        std::vector<std::function<void(bool)>>& apply_funcs,
-                        Settings::BasicSetting* other_setting,
-                        RequestType request = RequestType::Default,
                         const QString& suffix = default_suffix) const;
 
     const ComboboxTranslationMap& ComboboxTranslations() const;

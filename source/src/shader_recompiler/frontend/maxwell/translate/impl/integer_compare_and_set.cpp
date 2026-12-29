@@ -7,12 +7,6 @@
 
 namespace Shader::Maxwell {
 namespace {
-IR::U1 IsetCompare(IR::IREmitter& ir, const IR::U32& operand_1, const IR::U32& operand_2,
-                   CompareOp compare_op, bool is_signed, bool x) {
-    return x ? ExtendedIntegerCompare(ir, operand_1, operand_2, compare_op, is_signed)
-             : IntegerCompare(ir, operand_1, operand_2, compare_op, is_signed);
-}
-
 void ISET(TranslatorVisitor& v, u64 insn, const IR::U32& src_b) {
     union {
         u64 insn;

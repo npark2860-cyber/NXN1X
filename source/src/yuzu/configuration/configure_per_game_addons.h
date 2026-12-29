@@ -61,6 +61,7 @@ private:
     void RetranslateUI();
 
     void LoadConfiguration();
+    void ReloadAfterModChange();
     void OnItemChanged(QStandardItem* item);
 
     std::unique_ptr<Ui::ConfigurePerGameAddons> ui;

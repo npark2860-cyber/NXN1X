@@ -8,7 +8,6 @@
 #include <memory>
 #include <utility>
 #include <QInputDialog>
-#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -651,7 +650,6 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         });
     }
 
-    ui->mousePanningWidget->hide();
     if (bottom_row) {
         SetupMappingTabs();
     }
@@ -719,7 +717,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     });
 
     connect(ui->comboDevices, qOverload<int>(&QComboBox::activated), this,
-            &ConfigureInputPlayer::UpdateMappingWithDefaults);
+            &ConfigureInputPlayer::RestoreDefaults);
     ui->comboDevices->installEventFilter(this);
 
     ui->comboDevices->setCurrentIndex(-1);
@@ -747,6 +745,9 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             &ConfigureInputPlayer::SaveProfile);
 
     LoadConfiguration();
+    if (bottom_row) {
+        RetranslateUI();
+    }
 }
 
 ConfigureInputPlayer::~ConfigureInputPlayer() {
@@ -809,11 +810,30 @@ void ConfigureInputPlayer::changeEvent(QEvent* event) {
 
 void ConfigureInputPlayer::RetranslateUI() {
     ui->retranslateUi(this);
+    if (auto* tabs = findChild<QTabWidget*>(QStringLiteral("bindingTabs"))) {
+        ui->groupConnectedController->setTitle(tr("Connect player %1").arg(player_index + 1));
+        ui->devicesGroup->setTitle(tr("Input device"));
+        ui->profilesGroup->setTitle(tr("Input profiles"));
+        ui->comboProfiles->setPlaceholderText(tr("Load a profile"));
+        ui->buttonProfilesNew->setText(tr("Save new"));
+        ui->buttonProfilesSave->setText(tr("Save"));
+        ui->buttonProfilesDelete->setText(tr("Delete"));
+        ui->buttonLStickPressedGroup->setTitle(tr("Left stick click"));
+        ui->groupRStickPressed->setTitle(tr("Right stick click"));
+        ui->buttonMotionLeftGroup->setTitle(tr("Left motion"));
+        ui->buttonMotionRightGroup->setTitle(tr("Right motion"));
+        ui->Dpad->setTitle(tr("D-pad"));
+        ui->buttonMiscButtonsMinusGroup->setTitle(QStringLiteral("−"));
+        ui->buttonLStickModGroup->setTitle(tr("Modifier"));
+        ui->buttonRStickModGroup->setTitle(tr("Modifier"));
+        tabs->setTabText(0, tr("Buttons and triggers"));
+        tabs->setTabText(1, tr("Sticks"));
+        tabs->setTabText(2, tr("D-pad and motion"));
+    }
     UpdateUI();
 }
 
 void ConfigureInputPlayer::SetupMappingTabs() {
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     ui->main->setSpacing(9);
     ui->top->setSpacing(10);
     ui->top->setStretch(0, 1);
@@ -822,8 +842,7 @@ void ConfigureInputPlayer::SetupMappingTabs() {
     ui->comboDevices->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     ui->comboProfiles->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     ui->comboProfiles->setMinimumContentsLength(10);
-    ui->comboProfiles->setPlaceholderText(ko ? QStringLiteral("프로필 불러오기")
-                                             : tr("Load a profile"));
+    ui->comboProfiles->setPlaceholderText(tr("Load a profile"));
     ui->devicesGroup->setEnabled(ui->groupConnectedController->isChecked());
     connect(ui->groupConnectedController, &QGroupBox::toggled, ui->devicesGroup,
             &QWidget::setEnabled);
@@ -835,22 +854,6 @@ void ConfigureInputPlayer::SetupMappingTabs() {
     connect(ui->comboProfiles, qOverload<int>(&QComboBox::currentIndexChanged), this,
             update_profile_actions);
     update_profile_actions();
-    if (ko) {
-        ui->groupConnectedController->setTitle(QStringLiteral("플레이어 %1 연결").arg(player_index + 1));
-        ui->devicesGroup->setTitle(QStringLiteral("입력 장치"));
-        ui->profilesGroup->setTitle(QStringLiteral("키 배치 프로필"));
-        ui->buttonProfilesNew->setText(QStringLiteral("새로 저장"));
-        ui->buttonProfilesSave->setText(QStringLiteral("저장"));
-        ui->buttonProfilesDelete->setText(QStringLiteral("삭제"));
-        ui->buttonLStickPressedGroup->setTitle(QStringLiteral("왼쪽 스틱 클릭"));
-        ui->groupRStickPressed->setTitle(QStringLiteral("오른쪽 스틱 클릭"));
-        ui->buttonMotionLeftGroup->setTitle(QStringLiteral("왼쪽 모션"));
-        ui->buttonMotionRightGroup->setTitle(QStringLiteral("오른쪽 모션"));
-        ui->Dpad->setTitle(QStringLiteral("방향키"));
-        ui->buttonMiscButtonsMinusGroup->setTitle(QStringLiteral("−"));
-        ui->buttonLStickModGroup->setTitle(QStringLiteral("보조키"));
-        ui->buttonRStickModGroup->setTitle(QStringLiteral("보조키"));
-    }
 
     // Move the actual editors, not copies. Device polling, context actions, trigger thresholds
     // and profile serialization continue to use the original widget pointers.
@@ -885,13 +888,13 @@ void ConfigureInputPlayer::SetupMappingTabs() {
         button->setMinimumHeight(28);
         grid->addWidget(group, i / 2, i % 2);
     }
-    tabs->addTab(buttons, ko ? QStringLiteral("버튼 · 트리거") : tr("Buttons and triggers"));
+    tabs->addTab(buttons, tr("Buttons and triggers"));
 
     auto* sticks = new QWidget(tabs);
     auto* stick_layout = new QHBoxLayout(sticks);
     stick_layout->addWidget(ui->LStick, 1, Qt::AlignTop);
     stick_layout->addWidget(ui->RStick, 1, Qt::AlignTop);
-    tabs->addTab(sticks, ko ? QStringLiteral("스틱") : tr("Sticks"));
+    tabs->addTab(sticks, tr("Sticks"));
 
     auto* other = new QWidget(tabs);
     auto* extra = new QGridLayout(other);
@@ -903,7 +906,7 @@ void ConfigureInputPlayer::SetupMappingTabs() {
     extra->addWidget(ui->buttonMiscButtonsHomeGroup, 0, 4, Qt::AlignCenter);
     extra->addWidget(ui->controllerFrame, 2, 0, 1, 5);
     extra->setRowStretch(2, 1);
-    tabs->addTab(other, ko ? QStringLiteral("방향키 · 모션") : tr("D-pad and motion"));
+    tabs->addTab(other, tr("D-pad and motion"));
 }
 
 void ConfigureInputPlayer::LoadConfiguration() {
@@ -1007,11 +1010,7 @@ void ConfigureInputPlayer::UpdateInputDeviceCombobox() {
     }
 }
 
-void ConfigureInputPlayer::RestoreDefaults() {
-    UpdateMappingWithDefaults();
-}
-
-void ConfigureInputPlayer::ClearAll() {
+void ConfigureInputPlayer::ClearMappings() {
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
         const auto* const button = button_map[button_id];
         if (button == nullptr) {
@@ -1037,6 +1036,10 @@ void ConfigureInputPlayer::ClearAll() {
         }
         emulated_controller->SetMotionParam(motion_id, {});
     }
+}
+
+void ConfigureInputPlayer::ClearAll() {
+    ClearMappings();
 
     UpdateUI();
     UpdateInputDevices();
@@ -1202,7 +1205,18 @@ void ConfigureInputPlayer::UpdateInputDevices() {
     input_devices = input_subsystem->GetInputDevices();
     ui->comboDevices->clear();
     for (const auto& device : input_devices) {
-        ui->comboDevices->addItem(QString::fromStdString(device.Get("display", "Unknown")), {});
+        const auto name = device.Get("display", "Unknown");
+        QString label = QString::fromStdString(name);
+        if (name == "Keyboard Only") {
+            label = tr("Keyboard Only");
+        } else if (name == "Keyboard/Mouse") {
+            label = tr("Keyboard/Mouse");
+        } else if (name == "Any") {
+            label = tr("Any");
+        } else if (name == "Unknown") {
+            label = tr("Unknown");
+        }
+        ui->comboDevices->addItem(label, {});
     }
 }
 
@@ -1406,16 +1420,12 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
     case Core::HID::NpadStyleIndex::Handheld:
     case Core::HID::NpadStyleIndex::JoyconLeft:
     case Core::HID::NpadStyleIndex::JoyconRight:
-        ui->buttonMiscButtonsPlusGroup->setTitle(QLocale::system().language() == QLocale::Korean
-                                                    ? QStringLiteral("＋")
-                                                    : tr("Plus"));
+        ui->buttonMiscButtonsPlusGroup->setTitle(tr("Plus"));
         ui->buttonShoulderButtonsButtonZLGroup->setTitle(tr("ZL"));
         ui->buttonShoulderButtonsZRGroup->setTitle(tr("ZR"));
         ui->buttonShoulderButtonsRGroup->setTitle(tr("R"));
-        ui->LStick->setTitle(QLocale::system().language() == QLocale::Korean
-                                 ? QStringLiteral("왼쪽 스틱") : tr("Left Stick"));
-        ui->RStick->setTitle(QLocale::system().language() == QLocale::Korean
-                                 ? QStringLiteral("오른쪽 스틱") : tr("Right Stick"));
+        ui->LStick->setTitle(tr("Left Stick"));
+        ui->RStick->setTitle(tr("Right Stick"));
         break;
     case Core::HID::NpadStyleIndex::GameCube:
         ui->buttonMiscButtonsPlusGroup->setTitle(tr("Start / Pause"));
@@ -1430,36 +1440,12 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
     }
 }
 
-void ConfigureInputPlayer::UpdateMappingWithDefaults() {
+void ConfigureInputPlayer::RestoreDefaults() {
     if (ui->comboDevices->currentIndex() == 0) {
         return;
     }
 
-    for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
-        const auto* const button = button_map[button_id];
-        if (button == nullptr) {
-            continue;
-        }
-        emulated_controller->SetButtonParam(button_id, {});
-    }
-
-    for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {
-        for (int sub_button_id = 0; sub_button_id < ANALOG_SUB_BUTTONS_NUM; ++sub_button_id) {
-            const auto* const analog_button = analog_map_buttons[analog_id][sub_button_id];
-            if (analog_button == nullptr) {
-                continue;
-            }
-            emulated_controller->SetStickParam(analog_id, {});
-        }
-    }
-
-    for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
-        const auto* const motion_button = motion_map[motion_id];
-        if (motion_button == nullptr) {
-            continue;
-        }
-        emulated_controller->SetMotionParam(motion_id, {});
-    }
+    ClearMappings();
 
     // Reset keyboard or mouse bindings
     if (ui->comboDevices->currentIndex() == 1 || ui->comboDevices->currentIndex() == 2) {
@@ -1523,9 +1509,7 @@ void ConfigureInputPlayer::HandleClick(
     if (timeout_timer->isActive()) {
         return;
     }
-    if (QLocale::system().language() == QLocale::Korean) {
-        button->setText(QStringLiteral("입력 대기"));
-    } else if (button == ui->buttonMotionLeft || button == ui->buttonMotionRight) {
+    if (button == ui->buttonMotionLeft || button == ui->buttonMotionRight) {
         button->setText(tr("Shake!"));
     } else {
         button->setText(tr("[waiting]"));
@@ -1615,10 +1599,8 @@ void ConfigureInputPlayer::SetPollingResult(const Common::ParamPackage& params, 
     input_setter = std::nullopt;
     mapping_button = nullptr;
     if (!conflict.isEmpty()) {
-        const bool ko = QLocale::system().language() == QLocale::Korean;
-        QMessageBox::warning(this, ko ? QStringLiteral("키 중복") : tr("Key already assigned"),
-                             (ko ? QStringLiteral("%1에 이미 지정된 키입니다. 기존 배치를 유지합니다.")
-                                 : tr("This key is already assigned to %1. The binding was kept."))
+        QMessageBox::warning(this, tr("Key already assigned"),
+                             (tr("This key is already assigned to %1. The binding was kept."))
                                  .arg(conflict));
     }
 }
@@ -1726,11 +1708,9 @@ void ConfigureInputPlayer::DeleteProfile() {
         return;
     }
 
-    const bool ko = QLocale::system().language() == QLocale::Korean;
-    const auto prompt = (ko ? QStringLiteral("‘%1’ 프로필을 삭제할까요? 연결된 게임에도 영향을 줍니다.")
-                            : tr("Delete profile “%1”? Games that use it will be affected."))
+    const auto prompt = (tr("Delete profile “%1”? Games that use it will be affected."))
                             .arg(profile_name);
-    if (QMessageBox::question(this, ko ? QStringLiteral("프로필 삭제") : tr("Delete profile"), prompt,
+    if (QMessageBox::question(this, tr("Delete profile"), prompt,
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
         return;
     }

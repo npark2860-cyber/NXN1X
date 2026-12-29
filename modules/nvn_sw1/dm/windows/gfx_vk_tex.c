@@ -22,18 +22,10 @@
 typedef struct { int state; pthread_mutex_t wmu; } tex_rwlock_t;
 #define TEX_RW_INIT {0, PTHREAD_MUTEX_INITIALIZER}
 enum { TEX_RW_W = 1 << 30 };
-static inline void tex_rw_pause(int *n) {
-#if defined(__aarch64__)
-    if (++*n < 64) { __asm__ volatile("yield"); return; }
-#else
-    if (++*n < 64) return;
-#endif
-    sched_yield();
-}
 static inline void tex_rw_rdlock(tex_rwlock_t *l) {
     for (int n = 0;;) {
         int s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
-        if (s & TEX_RW_W) { tex_rw_pause(&n); continue; }
+        if (s & TEX_RW_W) { dm_rw_pause(&n); continue; }
         if (__atomic_compare_exchange_n(&l->state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
 }
@@ -41,7 +33,7 @@ static inline void tex_rw_rdunlock(tex_rwlock_t *l) { __atomic_fetch_sub(&l->sta
 static inline void tex_rw_wrlock(tex_rwlock_t *l) {
     pthread_mutex_lock(&l->wmu);
     __atomic_fetch_or(&l->state, TEX_RW_W, __ATOMIC_SEQ_CST);
-    for (int n = 0; __atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != TEX_RW_W;) tex_rw_pause(&n);
+    for (int n = 0; __atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != TEX_RW_W;) dm_rw_pause(&n);
 }
 static inline void tex_rw_wrunlock(tex_rwlock_t *l) {
     __atomic_fetch_and(&l->state, ~TEX_RW_W, __ATOMIC_RELEASE);
@@ -3495,7 +3487,6 @@ static VkSamplerAddressMode wrap(int w) {
     switch (w) { case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT; case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; case 2: case 3: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
                  case 4: case 5: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; }
 }
-static VkCompareOp cmp_op(int f) { return f >= 1 && f <= 8 ? (VkCompareOp)(f - 1) : VK_COMPARE_OP_ALWAYS; }   // NVN NEVER..ALWAYS = 1..8, Vulkan 0..7 in the same order
 static VkSampler make_sampler(const samp_par *p) {
     VkSamplerCustomBorderColorCreateInfoEXT cb = {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
     VkSamplerReductionModeCreateInfo rd = {VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO, NULL, p->reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : p->reduction == 2 ? VK_SAMPLER_REDUCTION_MODE_MAX : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE};
@@ -3506,7 +3497,7 @@ static VkSampler make_sampler(const samp_par *p) {
     ci.addressModeU = wrap(p->ws); ci.addressModeV = wrap(p->wt); ci.addressModeW = wrap(p->wr);
     ci.mipLodBias = p->lod_bias;
     ci.anisotropyEnable = p->aniso > 1.0f; ci.maxAnisotropy = p->aniso > V.max_aniso ? V.max_aniso : p->aniso;
-    ci.compareEnable = p->cmp_mode == 1; ci.compareOp = cmp_op(p->cmp_func);
+    ci.compareEnable = p->cmp_mode == 1; ci.compareOp = vk_compare_op(p->cmp_func);
     ci.minLod = p->lod_min; ci.maxLod = p->minf <= 1 ? 0.25f : p->lod_max;   // no mipmap filter: level 0 only (GL's rule)
     int border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;

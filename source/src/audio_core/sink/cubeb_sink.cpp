@@ -299,13 +299,7 @@ SinkStream* CubebSink::AcquireSinkStream(Core::System& system, u32 system_channe
 }
 
 void CubebSink::CloseStream(SinkStream* stream) {
-    for (size_t i = 0; i < sink_streams.size(); i++) {
-        if (sink_streams[i].get() == stream) {
-            sink_streams[i].reset();
-            sink_streams.erase(sink_streams.begin() + i);
-            break;
-        }
-    }
+    CloseOwnedStream(sink_streams, stream);
 }
 
 void CubebSink::CloseStreams() {
@@ -317,10 +311,7 @@ f32 CubebSink::GetDeviceVolume() const {
 }
 
 void CubebSink::SetDeviceVolume(f32 volume) {
-    device_volume = volume;
-    for (auto& stream : sink_streams) {
-        stream->SetDeviceVolume(volume);
-    }
+    ApplyDeviceVolume(sink_streams, volume);
 }
 
 void CubebSink::SetSystemVolume(f32 volume) {

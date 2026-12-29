@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <QListView>
 #include <QPainter>
 #include <QPainterPath>
 #include "game_card.h"
@@ -121,6 +122,14 @@ QRect GameCard::getCardRect(const QStyleOptionViewItem& option, const QModelInde
     }
 
     return QRect(card_left, card_top, card_width - cardMargin, card_height);
+}
+
+QModelIndex GameCard::indexAt(const QListView& view, const GameCard* card, const QPoint& point) {
+    const QModelIndex index = view.QListView::indexAt(point);
+    if (!index.isValid() || (card && !card->hitTest(point, index, &view, view.visualRect(index)))) {
+        return {};
+    }
+    return index;
 }
 
 bool GameCard::hitTest(const QPoint& point, const QModelIndex& index, const QWidget* widget,

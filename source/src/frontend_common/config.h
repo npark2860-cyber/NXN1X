@@ -6,8 +6,10 @@
 
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include "common/settings.h"
 
 // May be defined on command line by system provided packages (FreeBSD devel/simpleini)
@@ -40,6 +42,11 @@ public:
     };
 
     virtual ~Config() = default;
+
+    /// The config name excludes the .ini suffix. Titles without an ID keep their file extension.
+    [[nodiscard]] static std::string GetPerGameConfigName(u64 program_id,
+                                                          const std::filesystem::path& game_path);
+    [[nodiscard]] static std::filesystem::path GetConfigPath(ConfigType type, std::string_view name);
 
     void ClearControlPlayerValues() const;
 
@@ -177,11 +184,7 @@ protected:
         const std::string& key, const T& value,
         const std::optional<T>& default_value = std::nullopt,
         const std::optional<bool>& use_global = std::nullopt) {
-        std::optional<std::string> string_default = std::nullopt;
-        if (default_value.has_value()) {
-            string_default = std::make_optional(ToString(default_value.value()));
-        }
-        WritePreparedSetting(key, AdjustOutputString(ToString(value)), string_default, use_global);
+        WriteScalarSetting(key, value, default_value, use_global);
     }
 
     void ReadCategory(Settings::Category category);
@@ -224,6 +227,17 @@ protected:
     const bool global;
 
 private:
+    template <typename T>
+    void WriteScalarSetting(const std::string& key, const T& value,
+                            const std::optional<T>& default_value,
+                            const std::optional<bool>& use_global) {
+        std::optional<std::string> string_default;
+        if (default_value) {
+            string_default = ToString(*default_value);
+        }
+        WritePreparedSetting(key, AdjustOutputString(ToString(value)), string_default, use_global);
+    }
+
     void WritePreparedSetting(const std::string& key, const std::string& adjusted_value,
                               const std::optional<std::string>& adjusted_default_value,
                               const std::optional<bool>& use_global);

@@ -4,21 +4,16 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
-#include <fmt/ranges.h>
-
 #include <QAbstractButton>
-#include <QCheckBox>
+#include <QGraphicsScene>
+#include <QPixmap>
 #include <QPushButton>
-#include <QLocale>
 #include <QString>
-#include <QTimer>
 
 #include "common/fs/fs_util.h"
 #include "common/settings_enums.h"
@@ -57,8 +52,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
       builder{std::make_unique<ConfigurationShared::Builder>(this, !system_.IsPoweredOn())},
       tab_group{std::make_shared<std::vector<ConfigurationShared::Tab*>>()} {
     const auto file_path = std::filesystem::path(Common::FS::ToU8String(file_name));
-    const auto config_file_name = title_id == 0 ? Common::FS::PathToUTF8String(file_path.filename())
-                                                : fmt::format("{:016X}", title_id);
+    const auto config_file_name = Config::GetPerGameConfigName(title_id, file_path);
     game_config = std::make_unique<QtConfig>(config_file_name, Config::ConfigType::PerGameConfig);
     addons_tab = std::make_unique<ConfigurePerGameAddons>(system_, this);
     audio_tab = std::make_unique<ConfigureAudio>(system_, tab_group, *builder, this);
@@ -75,7 +69,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     if (switch2) {
         graphics_tab->AddSwitch2DockedScale();
     }
-    input_tab = std::make_unique<ConfigureInputPerGame>(system_, game_config.get(), this);
+    input_tab = std::make_unique<ConfigureInputPerGame>(system_, this);
     system_tab = std::make_unique<ConfigureSystem>(system_, tab_group, *builder, this);
     network_tab = std::make_unique<ConfigureNetwork>(system_, this);
     applets_tab = std::make_unique<ConfigureApplets>(system_, tab_group, *builder, this);
@@ -87,8 +81,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
 
     addons_tab->SetTitleId(title_id);
 
-    scene = new QGraphicsScene;
-    ui->icon_view->setScene(scene);
+    ui->icon_view->setScene(new QGraphicsScene(ui->icon_view));
 
     if (system.IsPoweredOn()) {
         QPushButton* apply_button = ui->buttonBox->addButton(QDialogButtonBox::Apply);
@@ -96,17 +89,13 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
                 &ConfigurePerGame::HandleApplyButtonClicked);
     }
 
-    LoadConfiguration();
     graphics_tab->BindGraphicsPath(*cpu_tab, *graphics_advanced_tab, *graphics_extensions_tab);
-    const bool ko = QLocale::system().language() == QLocale::Korean;
-    setWindowTitle(ko ? QStringLiteral("NXN1X 게임 속성") : tr("Properties"));
-    ui->label_8->setText(ko ? QStringLiteral("공통 설정은 전체 환경 설정에서 변경할 수 있습니다.")
-                            : tr("Application-wide options are in global settings."));
+    ui->label_8->setText(tr("Application-wide options are in global settings."));
     SettingsPages pages{*cpu_tab, *graphics_tab, *graphics_advanced_tab, *system_tab, *audio_tab,
                         *input_tab, *ui->buttonBox, switch2, system.IsPoweredOn()};
     pages.tools = {
-        {ko ? QStringLiteral("게임 정보") : tr("Game information"), ui->groupBox},
-        {ko ? QStringLiteral("추가 콘텐츠 · 모드") : tr("Add-Ons"), addons_tab.get()},
+        {tr("Game information"), ui->groupBox},
+        {tr("Add-Ons"), addons_tab.get()},
         {tr("System"), system_tab.get()},
         {tr("CPU"), cpu_tab.get()},
         {tr("Graphics device"), graphics_tab.get()},
@@ -128,7 +117,6 @@ void ConfigurePerGame::ApplyConfiguration() {
     addons_tab->ApplyConfiguration();
     input_tab->ApplyConfiguration();
     network_tab->ApplyConfiguration();
-    applets_tab->ApplyConfiguration();
 
     if (Settings::IsDockedMode() && Settings::values.players.GetValue()[0].controller_type ==
                                         Settings::ControllerType::Handheld) {
@@ -139,6 +127,8 @@ void ConfigurePerGame::ApplyConfiguration() {
     system.ApplySettings();
     Settings::LogSettings();
 
+    // Drop stale overrides for players who returned to the global profile.
+    game_config->ClearControlPlayerValues();
     game_config->SaveAllValues();
 }
 
@@ -159,12 +149,7 @@ void ConfigurePerGame::HandleApplyButtonClicked() {
     ApplyConfiguration();
 }
 
-void ConfigurePerGame::LoadFromFile(FileSys::VirtualFile file_) {
-    file = std::move(file_);
-    LoadConfiguration();
-}
-
-void ConfigurePerGame::LoadConfiguration() {
+void ConfigurePerGame::LoadFromFile(FileSys::VirtualFile file) {
     if (file == nullptr) {
         return;
     }
@@ -195,25 +180,20 @@ void ConfigurePerGame::LoadConfiguration() {
         ui->display_version->setText(QStringLiteral("1.0.0"));
     }
 
-    if (control.second != nullptr) {
+    const auto show_icon = [this](const std::vector<u8>& bytes) {
+        auto* scene = ui->icon_view->scene();
         scene->clear();
-
-        QPixmap map;
-        const auto bytes = control.second->ReadAllBytes();
-        map.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));
-
-        scene->addPixmap(map.scaled(ui->icon_view->width(), ui->icon_view->height(),
-                                    Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        QPixmap icon;
+        icon.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));
+        scene->addPixmap(icon.scaled(ui->icon_view->size(), Qt::IgnoreAspectRatio,
+                                     Qt::SmoothTransformation));
+    };
+    if (control.second != nullptr) {
+        show_icon(control.second->ReadAllBytes());
     } else {
         std::vector<u8> bytes;
         if (loader->ReadIcon(bytes) == Loader::ResultStatus::Success) {
-            scene->clear();
-
-            QPixmap map;
-            map.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));
-
-            scene->addPixmap(map.scaled(ui->icon_view->width(), ui->icon_view->height(),
-                                        Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+            show_icon(bytes);
         }
     }
 

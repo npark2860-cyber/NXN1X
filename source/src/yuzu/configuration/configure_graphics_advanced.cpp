@@ -16,7 +16,6 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLocale>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
@@ -253,7 +252,6 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     auto& normal_layout = *ui->normal_target->layout();
 
     const bool global = Settings::IsConfiguringGlobal();
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     frame_target = new FrameTargetWidget(global, system.IsPoweredOn(), this);
     normal_layout.addWidget(frame_target);
     dlss_panel = new QWidget(this);
@@ -267,18 +265,17 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     source_layout->setContentsMargins(0, 0, 0, 0);
     source_layout->addLayout(fg_row);
     fg_row->addWidget(
-        new QLabel(ko ? QStringLiteral("보간 방식 · 공통") : tr("Frame generation source · Global"),
+        new QLabel(tr("Frame generation source · Global"),
                    source_row));
     fg_row->addStretch();
     dlss_fg_source_box = new QComboBox(source_row);
     dlss_fg_source_box->setObjectName(QStringLiteral("dlssFgSource"));
-    dlss_fg_source_box->addItem(ko ? QStringLiteral("자동 선택") : tr("Auto"), 0);
-    dlss_fg_source_box->addItem(ko ? QStringLiteral("DLSS-G 전용") : tr("DLSS-G only"), 1);
-    dlss_fg_source_box->addItem(ko ? QStringLiteral("광학 전용") : tr("Optical only"), 2);
+    dlss_fg_source_box->addItem(tr("Auto"), 0);
+    dlss_fg_source_box->addItem(tr("DLSS-G only"), 1);
+    dlss_fg_source_box->addItem(tr("Optical only"), 2);
     dlss_fg_source_box->setEnabled(global);
     dlss_fg_source_box->setToolTip(
-        ko ? QStringLiteral("자동은 DLSS-G를 우선하고, 조건이 맞으면 광학 보간을 사용합니다.")
-           : tr("Auto prefers DLSS-G and uses optical interpolation where available."));
+        tr("Auto prefers DLSS-G and uses optical interpolation where available."));
     fg_row->addWidget(dlss_fg_source_box);
     source_warning = new QLabel(source_row);
     source_warning->setWordWrap(true);
@@ -292,8 +289,7 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
             &ConfigureGraphicsAdvanced::UpdateFrameControls);
 
     dlss_upscale_box =
-        new QCheckBox(ko ? QStringLiteral("DLSS SR · 지원 게임에서 업스케일링 · 공통")
-                         : tr("DLSS SR · Upscale supported games · Global"),
+        new QCheckBox(tr("DLSS SR · Upscale supported games · Global"),
                       dlss_panel);
     dlss_upscale_box->setObjectName(QStringLiteral("dlssUpscale"));
     dlss_upscale_box->setEnabled(global);
@@ -346,7 +342,7 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     // DLSS 5 Neural Rendering (NVSDK_NGX_Feature_DLSSNR / Feature 18): checkbox + live tuning
     // options
     auto* nr_group = new QGroupBox(
-        ko ? QStringLiteral("DLSS 5 뉴럴 렌더링") : tr("DLSS 5 Neural Rendering"), dlss_panel);
+        tr("DLSS 5 Neural Rendering"), dlss_panel);
     nr_group->setProperty("settingsSection", true);
     dlss_nr_group = nr_group;
 #ifndef NXN1X_DLSS_UI
@@ -354,16 +350,14 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
 #endif
     auto* nr_layout = new QVBoxLayout(nr_group);
 
-    dlss_nr_inherit = new QCheckBox(ko ? QStringLiteral("세부값과 함께 전체 설정 상속")
-                                       : tr("Inherit global settings and tuning"),
+    dlss_nr_inherit = new QCheckBox(tr("Inherit global settings and tuning"),
                                     nr_group);
     dlss_nr_inherit->setObjectName(QStringLiteral("dlssNrInherit"));
     dlss_nr_inherit->setVisible(!Settings::IsConfiguringGlobal());
     nr_layout->addWidget(dlss_nr_inherit);
 
     dlss_nr_runtime_label =
-        new QLabel(ko ? QStringLiteral("streamline/ 폴더에 ARM64 nvngx_dlssnr.dll이 필요합니다.")
-                      : tr("Requires ARM64 nvngx_dlssnr.dll in the streamline/ folder."),
+        new QLabel(tr("Requires ARM64 nvngx_dlssnr.dll in the streamline/ folder."),
                    nr_group);
     dlss_nr_runtime_label->setObjectName(QStringLiteral("dlssNrRuntimeNotice"));
     dlss_nr_runtime_label->setWordWrap(true);
@@ -372,12 +366,12 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     auto* nr_header_row = new QHBoxLayout();
     nr_header_row->setContentsMargins(0, 0, 0, 0);
     dlss_nr_box = new QCheckBox(
-        ko ? QStringLiteral("뉴럴 렌더링 사용") : tr("Enable neural rendering"), nr_group);
+        tr("Enable neural rendering"), nr_group);
     dlss_nr_box->setObjectName(QStringLiteral("dlssNrEnable"));
     nr_header_row->addWidget(dlss_nr_box, 1);
 
     dlss_nr_reset_btn =
-        new QPushButton(ko ? QStringLiteral("세부값 초기화") : tr("Reset tuning"), nr_group);
+        new QPushButton(tr("Reset tuning"), nr_group);
     dlss_nr_reset_btn->setAutoDefault(false);
     dlss_nr_reset_btn->setObjectName(QStringLiteral("dlssNrResetDefaults"));
     dlss_nr_reset_btn->setToolTip(
@@ -399,20 +393,20 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     nr_grid->setColumnStretch(5, 1);
 
     // Row 0: Input Source (left) | Working Scale (right)
-    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("입력") : tr("Input"), dlss_nr_options), 0,
+    nr_grid->addWidget(new QLabel(tr("Input"), dlss_nr_options), 0,
                        0);
     dlss_nr_input_mode_box = new QComboBox(dlss_nr_options);
     dlss_nr_input_mode_box->setObjectName(QStringLiteral("dlssNrInputMode"));
-    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("자동") : tr("Auto"), 0);
-    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("3D 깊이·모션") : tr("3D depth/MV"), 1);
-    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("합성 입력") : tr("Synthetic"), 2);
+    dlss_nr_input_mode_box->addItem(tr("Auto"), 0);
+    dlss_nr_input_mode_box->addItem(tr("3D depth/MV"), 1);
+    dlss_nr_input_mode_box->addItem(tr("Synthetic"), 2);
     dlss_nr_input_mode_box->setToolTip(
         tr("Input source (Range: 0–2, Default: 0 Auto). Auto uses guest 3D Depth & Motion Vectors "
            "when available and falls back to a synthetic feeder in menus or titles without motion "
            "vectors."));
     nr_grid->addWidget(dlss_nr_input_mode_box, 0, 1, 1, 2);
 
-    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("처리 배율") : tr("Scale"), dlss_nr_options),
+    nr_grid->addWidget(new QLabel(tr("Scale"), dlss_nr_options),
                        0, 4);
     dlss_nr_scale_box = new QComboBox(dlss_nr_options);
     dlss_nr_scale_box->setObjectName(QStringLiteral("dlssNrWorkingScale"));
@@ -425,7 +419,7 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     nr_grid->addWidget(dlss_nr_scale_box, 0, 5, 1, 2);
 
     // Row 1: Neural Model (left) | Network Preset (right)
-    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("모델") : tr("Model"), dlss_nr_options), 1,
+    nr_grid->addWidget(new QLabel(tr("Model"), dlss_nr_options), 1,
                        0);
     dlss_nr_model_box = new QComboBox(dlss_nr_options);
     dlss_nr_model_box->setObjectName(QStringLiteral("dlssNrModel"));
@@ -435,12 +429,12 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     dlss_nr_model_box->setToolTip(tr("DLSSNR.Style variant (Range: 0–2, Default: 0 Model A)."));
     nr_grid->addWidget(dlss_nr_model_box, 1, 1, 1, 2);
 
-    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("프리셋") : tr("Preset"), dlss_nr_options), 1,
+    nr_grid->addWidget(new QLabel(tr("Preset"), dlss_nr_options), 1,
                        4);
     dlss_nr_preset_box = new QComboBox(dlss_nr_options);
     dlss_nr_preset_box->setObjectName(QStringLiteral("dlssNrPreset"));
-    dlss_nr_preset_box->addItem(ko ? QStringLiteral("SDK 기본값") : tr("SDK default"), 0);
-    dlss_nr_preset_box->addItem(ko ? QStringLiteral("A · 품질") : tr("A · Quality"), 1);
+    dlss_nr_preset_box->addItem(tr("SDK default"), 0);
+    dlss_nr_preset_box->addItem(tr("A · Quality"), 1);
     dlss_nr_preset_box->addItem(QStringLiteral("B · FP8"), 2);
     for (int preset = 3; preset <= 7; ++preset) {
         dlss_nr_preset_box->addItem(QString(QChar::fromLatin1(static_cast<char>('A' + preset - 1))),
@@ -498,14 +492,14 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     // Row 2: Overall Intensity (left) | Structure Strength (right)
     make_pct_cell(
         2, 0,
-        new QLabel(ko ? QStringLiteral("강도") : tr("Intensity"), dlss_nr_options),
+        new QLabel(tr("Intensity"), dlss_nr_options),
         QStringLiteral("dlssNrIntensity"),
         tr("Blend strength of the DLSS 5 Neural Rendering output (Range: 0%–100%, Default: %1%).")
             .arg(def_intensity),
         dlss_nr_intensity_slider, dlss_nr_intensity_val, def_intensity);
     make_pct_cell(
         2, 4,
-        new QLabel(ko ? QStringLiteral("구조") : tr("Structure"), dlss_nr_options),
+        new QLabel(tr("Structure"), dlss_nr_options),
         QStringLiteral("dlssNrStructure"),
         tr("Local geometric and surface detail enhancement strength (Range: 0%–100%, Default: %1%).")
             .arg(def_structure),
@@ -513,14 +507,14 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
 
     // Row 3: Tone Strength (left) | [x] Skin Mask + Skin Strength (right)
     make_pct_cell(
-        3, 0, new QLabel(ko ? QStringLiteral("색조") : tr("Tone"), dlss_nr_options),
+        3, 0, new QLabel(tr("Tone"), dlss_nr_options),
         QStringLiteral("dlssNrTone"),
         tr("Local tone and lighting refinement strength (Range: 0%–100%, Default: %1%).")
             .arg(def_tone),
         dlss_nr_tone_slider, dlss_nr_tone_val, def_tone);
 
     dlss_nr_auto_mask_box =
-        new QCheckBox(ko ? QStringLiteral("피부 마스크") : tr("Skin mask"), dlss_nr_options);
+        new QCheckBox(tr("Skin mask"), dlss_nr_options);
     dlss_nr_auto_mask_box->setObjectName(QStringLiteral("dlssNrAutoMask"));
     dlss_nr_auto_mask_box->setChecked(Settings::dlss_nr_auto_mask.GetDefault());
     make_pct_cell(
@@ -619,10 +613,6 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         const auto id = setting->Id();
 
@@ -710,10 +700,7 @@ void ConfigureGraphicsAdvanced::UpdateFrameControls() {
     source_row->setVisible(frame_target->Target() >= 0);
     source_warning->setVisible(frame_target->HasConflict());
     source_warning->setText(
-        QLocale::system().language() == QLocale::Korean
-            ? QStringLiteral("Switch 1 광학 전용은 고정 목표 120 FPS가 필요합니다. 화면 · 성능에서 "
-                             "목표를 바꿀 수 있습니다.")
-            : tr("Switch 1 optical mode needs a 120 FPS fixed target. Change the target in Display "
+        tr("Switch 1 optical mode needs a 120 FPS fixed target. Change the target in Display "
                  "and performance."));
 #else
     frame_target->hide();

@@ -63,11 +63,7 @@ void CaptureInfo::Update(BehaviorInfo::ErrorInfo& error_info, const InParameterV
 }
 
 void CaptureInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
+    UpdateUsageAfterCommand();
 }
 
 void CaptureInfo::InitializeResultState(EffectResultState& result_state) {}

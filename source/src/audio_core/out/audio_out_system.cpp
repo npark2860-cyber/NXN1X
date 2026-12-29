@@ -129,21 +129,9 @@ Result System::Stop() {
 }
 
 bool System::AppendBuffer(const AudioOutBuffer& buffer, u64 tag) {
-    if (buffers.GetTotalBufferCount() == BufferCount) {
+    if (!buffers.AppendBuffer(buffer.samples, buffer.size, channel_count, tag)) {
         return false;
     }
-
-    const auto timestamp{buffers.GetNextTimestamp()};
-    const AudioBuffer new_buffer{
-        .start_timestamp = timestamp,
-        .end_timestamp = timestamp + buffer.size / (channel_count * sizeof(s16)),
-        .played_timestamp = 0,
-        .samples = buffer.samples,
-        .tag = tag,
-        .size = buffer.size,
-    };
-
-    buffers.AppendBuffer(new_buffer);
     RegisterBuffers();
 
     return true;

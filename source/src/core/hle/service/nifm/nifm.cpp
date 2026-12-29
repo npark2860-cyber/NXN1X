@@ -1155,20 +1155,20 @@ public:
     }
 
 private:
-    void CreateGeneralServiceOld(HLERequestContext& ctx) {
-        LOG_DEBUG(Service_NIFM, "called");
-
+    void ReplyWithGeneralService(HLERequestContext& ctx) {
         IPC::ResponseBuilder rb{ctx, 2, 0, 1};
         rb.Push(ResultSuccess);
         rb.PushIpcInterface<IGeneralService>(ctx, system);
     }
 
+    void CreateGeneralServiceOld(HLERequestContext& ctx) {
+        LOG_DEBUG(Service_NIFM, "called");
+        ReplyWithGeneralService(ctx);
+    }
+
     void CreateGeneralService(HLERequestContext& ctx) {
         LOG_DEBUG(Service_NIFM, "called");
-
-        IPC::ResponseBuilder rb{ctx, 2, 0, 1};
-        rb.Push(ResultSuccess);
-        rb.PushIpcInterface<IGeneralService>(ctx, system);
+        ReplyWithGeneralService(ctx);
     }
 };
 

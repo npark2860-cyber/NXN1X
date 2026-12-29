@@ -266,30 +266,32 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
                     continue;
                 }
 
-                // If the last 3 hexadecimal digits of the CNMT TitleID is 0x800 or is missing the
-                // BKTRBaseRomFS, this is an update NCA. Otherwise, this is a base NCA.
-                if ((cnmt.GetTitleID() & 0x800) != 0 ||
+                const u64 nca_id = next_nca->GetTitleId();
+                const u64 meta_id = cnmt.GetTitleID();
+                if ((meta_id & 0x800) != 0 ||
                     next_nca->GetStatus() == Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
-                    // If the last 3 hexadecimal digits of the NCA's TitleID is between 0x1 and
-                    // 0x7FF, this is a multi-program update NCA. Otherwise, this is a regular
-                    // update NCA.
-                    if ((next_nca->GetTitleId() & 0x7FF) != 0 &&
-                        (next_nca->GetTitleId() & 0x800) == 0) {
-                        ncas[next_nca->GetTitleId()][{cnmt.GetType(), rec.type}] =
-                            std::move(next_nca);
-                    } else {
-                        // fix for Bayonetta Origins in Bayonetta 3 and external content
-                        // where multiple update NCAs exist for the same title and type.
-                        auto& target_map = ncas[cnmt.GetTitleID()];
-                        auto existing = target_map.find({cnmt.GetType(), rec.type});
+                    // An update CNMT can cover several programs. BKTR archives already
+                    // carry the update bit, so retain the program index in either form.
+                    const u64 program_update_id = nca_id | 0x800;
+                    u64 target_id = meta_id;
+                    if (cnmt.GetType() == TitleType::Update &&
+                        rec.type == ContentRecordType::Program &&
+                        (program_update_id & ~u64{0x7FF}) == meta_id) {
+                        target_id = program_update_id;
+                    } else if ((nca_id & 0x7FF) != 0 && (nca_id & 0x800) == 0) {
+                        target_id = nca_id;
+                    }
 
-                        if (existing != target_map.end() && rec.type == ContentRecordType::Program) {
-                            continue;
-                        }
-                        ncas[cnmt.GetTitleID()][{cnmt.GetType(), rec.type}] = std::move(next_nca);
+                    auto& records = ncas[target_id];
+                    const auto key = std::pair{cnmt.GetType(), rec.type};
+                    if (rec.type == ContentRecordType::Program) {
+                        // Preserve the first program for each distinct update ID.
+                        records.try_emplace(key, std::move(next_nca));
+                    } else {
+                        records[key] = std::move(next_nca);
                     }
                 } else {
-                    ncas[next_nca->GetTitleId()][{cnmt.GetType(), rec.type}] = std::move(next_nca);
+                    ncas[nca_id][{cnmt.GetType(), rec.type}] = std::move(next_nca);
                 }
             }
 

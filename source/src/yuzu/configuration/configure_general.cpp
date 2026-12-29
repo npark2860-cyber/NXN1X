@@ -77,10 +77,6 @@ void ConfigureGeneral::Setup(const ConfigurationShared::Builder& builder) {
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         switch (setting->GetCategory()) {
         case Settings::Category::UiGeneral:

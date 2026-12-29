@@ -196,6 +196,10 @@ public:
                                                                           : stage);
     }
 
+    [[nodiscard]] std::pair<Id, Id> AtomicArgs() {
+        return {Const(static_cast<u32>(spv::Scope::Device)), u32_zero_value};
+    }
+
     Id Const(u32 value) {
         return CachedConstant(u32_constants, U32[1], value);
     }

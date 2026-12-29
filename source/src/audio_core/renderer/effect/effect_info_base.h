@@ -404,6 +404,17 @@ public:
     }
 
 protected:
+    void UpdateUsageAfterCommand() {
+        SetUsage(enabled ? UsageState::Enabled : UsageState::Disabled);
+    }
+
+    template <typename Parameters>
+    void UpdateParametersAfterCommand() {
+        UpdateUsageAfterCommand();
+        auto& params = *reinterpret_cast<Parameters*>(parameter.data());
+        params.state = ParameterState::Updated;
+    }
+
     // The renderer's two input revisions can carry different-sized effect payloads.
     template <typename Parameters, typename Input>
     void CopyParameters(const Input& input) {

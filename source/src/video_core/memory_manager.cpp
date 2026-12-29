@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <utility>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -354,12 +355,7 @@ template void MemoryManager::Write<u32>(GPUVAddr addr, u32 data);
 template void MemoryManager::Write<u64>(GPUVAddr addr, u64 data);
 
 u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) {
-    const auto address{GpuToCpuAddress(gpu_addr)};
-    if (!address) {
-        return {};
-    }
-
-    return memory.GetPointer<u8>(*address);
+    return const_cast<u8*>(std::as_const(*this).GetPointer(gpu_addr));
 }
 
 const u8* MemoryManager::GetPointer(GPUVAddr gpu_addr) const {
@@ -898,14 +894,7 @@ const u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size
 }
 
 u8* MemoryManager::GetSpan(const GPUVAddr src_addr, const std::size_t size) {
-    if (!IsContinuousRange(src_addr, size)) {
-        return nullptr;
-    }
-    auto dev_addr = GpuToCpuAddress(src_addr);
-    if (dev_addr) {
-        return memory.GetSpan(*dev_addr, size);
-    }
-    return nullptr;
+    return const_cast<u8*>(std::as_const(*this).GetSpan(src_addr, size));
 }
 
 } // namespace Tegra

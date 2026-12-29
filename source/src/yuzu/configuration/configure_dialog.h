@@ -71,8 +71,6 @@ private:
 
     void HandleApplyButtonClicked();
 
-    void SetConfiguration();
-
     std::unique_ptr<Ui::ConfigureDialog> ui;
     HotkeyRegistry& registry;
 

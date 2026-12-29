@@ -1,6 +1,8 @@
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 3.0
+# NXN1X 3.0.1
+
+[Windows ARM64 다운로드](https://github.com/npark2860-cyber/NXN1X/releases/tag/v3.0.1)
 
 Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X(RTX Spark) 노트북에서 게임을 네이티브 코드 실행(NCE)과 NVN 호스트 레이어로 돌립니다.
 
@@ -10,7 +12,7 @@ Windows ARM64용 Nintendo Switch / Switch 2 에뮬레이터입니다. NVIDIA N1X
 
 - **뼈대: SnapRYU 2.0.** NXN1X 2.5는 SnapRYU 2.0을 뼈대로 만들었습니다. SnapRYU 2.0은 이름만 남았고 Ryujinx 기반이 아닙니다. 다만 대상 기기가 다르고(SnapRYU: Snapdragon X Elite / Adreno, NXN1X: NVIDIA N1X), NCE 실행 경로(명령 처리, x18/FPCR, 패처)는 NXN1X가 따로 고친 별개 구현입니다.
 - **에뮬레이터 코어: Eden**(yuzu 계열). 게임 로더, HLE 서비스, 셰이더 변환기, Vulkan 렌더러가 여기서 왔습니다.
-- **NVN 호스트 레이어: nxnative 계열**(`host/`). 게임의 NVN/NVN2 그래픽 호출을 받아 Windows Vulkan으로 재생합니다.
+- **NVN 호스트 레이어**는 nxnative에서 파생했습니다. 기종별 [NVN 모듈](modules/)이 게임의 그래픽 호출을 Windows Vulkan으로 재생합니다.
 
 ## 왜 N1X용인가
 
@@ -31,7 +33,7 @@ NXN1X는 이 기기를 기준으로 NCE(게임 ARM64 코드를 직접 실행)와
 | 업스케일 | NVIDIA DLSS SR (Streamline), 게임의 NVN2 DLSS 호출을 실제 DLSS로 처리 |
 | 뉴럴 렌더링 | NVIDIA DLSS 5 (3D-Guided Neural Rendering, NGX Feature 18; `Shift+F7` 실행 중 토글, 3D Depth/MV + Synthetic Feeder 폴백) |
 | 프레임 생성 | DLSS-G, 광학 보간(F10으로 실행 중 토글) |
-| 게임 파일 | NUP(SPEC v1), NSP/XCI/NCA, 덤프 폴더(`exefs/` + `romfs/`), 폴더 → NUP 변환기 `host/scripts/make_nup.py` |
+| 게임 파일 | NUP(SPEC v1), NSP/XCI/NCA, 덤프 폴더(`exefs/` + `romfs/`), 폴더 → NUP 변환기 [`make_nup.py`](modules/nvn_sw2/scripts/make_nup.py) |
 | 기본 해상도 | Switch 2 게임은 1x (게임별 설정이 우선) |
 
 ## 3.0 설정 안내
@@ -52,17 +54,33 @@ NXN1X는 이 기기를 기준으로 NCE(게임 ARM64 코드를 직접 실행)와
 
 ## 빌드
 
-MSYS2 clangarm64, CMake, Ninja가 필요합니다.
+저장소 루트에서 [빌드 스크립트](tools/build_nx2.py)를 실행합니다. Python 3, MSYS2 clangarm64, CMake, Ninja와 로컬 의존성 캐시(`tools/cpm/`, `build/sl-sdk/`)가 필요합니다. 처음 구성할 때는 `all`, 이후 증분 빌드에는 `build`를 사용합니다.
 
 ```powershell
 $env:PATH="C:\msys64\clangarm64\bin;C:\msys64\usr\bin;$env:PATH"
-ninja -C build/release
+python -B tools/build_nx2.py all --jobs 4 --targets yuzu
 ```
 
 결과: `build\release\bin\NXN1X.exe`. 설정과 로그는 `%APPDATA%\NXN1X\` (로그: `log\nxn1x_log.txt`).
 
+## 코드 위치
+
+[NXN1X 진입점](source/src/yuzu/main.cpp)에서 시작합니다. 게임이 NVN을 사용하면 [NVN 초기화](source/src/core/nvn/nvn_layer.cpp)에서 기종을 확인하고 [`SelectAndLoad`](source/src/nvn_host/nvn_backend_loader.cpp)가 해당 DLL을 선택합니다. 실행 파일은 하나입니다.
+
+| 찾는 기능 | 기준 위치 |
+|---|---|
+| 전역 설정 · 게임 속성 · 화면 구성 | [전역](source/src/yuzu/configuration/configure_dialog.cpp) · [게임별](source/src/yuzu/configuration/configure_per_game.cpp) · [화면](source/src/yuzu/configuration/settings_view.cpp) |
+| 기종별 정책과 빌드 산출물 | [부팅 정책](source/src/core/platform_policy/) · [모듈 목록](config/core_manifest.json) |
+| Switch 1 NVN | [nvn_sw1/dm](modules/nvn_sw1/dm/) → `nxn1x_nvn_sw1.dll` |
+| Switch 2 NVN · Ampere 번역 | [nvn_sw2/dm](modules/nvn_sw2/dm/) → `nxn1x_nvn_sw2.dll` · [Ampere](source/src/shader_recompiler/frontend/ampere/) |
+| 빌드 · 분리 검증 | [빌드](tools/build_nx2.py) · [검사 도구](tools/architecture/) · [회귀 테스트](tests/architecture/) |
+| 그래픽 진단 | [DLSS Map](tools/Run-DlssMap.ps1) · [DrawDiff](tools/Run-DrawDiff.ps1) · [실행과 로그 수집](tools/TraceCapture.ps1) |
+
+두 모듈에서 이름이 같은 파일은 각 기종이 독립적으로 사용합니다. 수정할 때는 대상 기종의 폴더를 먼저 확인하세요.
+
 ## 문서
 
+- [3.0.1 핫픽스 (2026-12-30)](docs/RELEASE_2026-12-30_3.0.1.md) — 계정과 세이브 보호, 업데이트 인식, 종료 오류 수정
 - [3.0 변경 사항 (2026-12-29)](docs/RELEASE_2026-12-29_3.0.md) — 기종별 설정, 키와 마우스 입력, 보간 목표, 야생의 숨결 Switch 2판 지원
 
 - [Windows 실험 스위치 표](docs/EXPERIMENT_SWITCHES_WINDOWS.md)
@@ -86,7 +104,9 @@ GPL-3.0-or-later. 부분별 라이선스는 [NOTICE.md](NOTICE.md)를 보세요.
 
 <p align="center"><img src="docs/images/nxn1x.png" alt="NXN1X" width="200"></p>
 
-# NXN1X 3.0 (English)
+# NXN1X 3.0.1 (English)
+
+[Download for Windows ARM64](https://github.com/npark2860-cyber/NXN1X/releases/tag/v3.0.1)
 
 A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVIDIA N1X (RTX Spark) laptop with native code execution (NCE) and an NVN host layer.
 
@@ -94,7 +114,7 @@ A Nintendo Switch / Switch 2 emulator for Windows ARM64. It runs games on an NVI
 
 - **Skeleton: SnapRYU 2.0.** NXN1X 2.5 is built on the SnapRYU 2.0 skeleton. SnapRYU 2.0 keeps only the name and is not Ryujinx-based. The target device differs (SnapRYU: Snapdragon X Elite / Adreno; NXN1X: NVIDIA N1X), and the NCE execution path (instruction handling, x18/FPCR, patcher) is NXN1X's own separate implementation.
 - **Emulator core: Eden** (yuzu lineage): loaders, HLE services, shader recompiler, Vulkan renderer.
-- **NVN host layer: derived from nxnative** (`host/`): takes the game's NVN/NVN2 graphics calls and replays them on Windows Vulkan.
+- **NVN host layer** derives from nxnative. The [NVN modules](modules/) replay the game's graphics calls on Windows Vulkan.
 
 ## Why N1X
 
@@ -115,7 +135,7 @@ NXN1X is built around this device: NCE (game ARM64 code runs directly), an NVN h
 | Upscaling | NVIDIA DLSS SR through Streamline; the game's NVN2 DLSS calls run real DLSS |
 | Neural rendering | NVIDIA DLSS 5 (3D-Guided Neural Rendering, NGX Feature 18; `Shift+F7` live toggle, 3D Depth/MV + Synthetic Feeder fallback) |
 | Frame generation | DLSS-G and optical interpolation (F10 toggles it while running) |
-| Game files | NUP (SPEC v1), NSP/XCI/NCA, dump folders (`exefs/` + `romfs/`), folder → NUP packer `host/scripts/make_nup.py` |
+| Game files | NUP (SPEC v1), NSP/XCI/NCA, dump folders (`exefs/` + `romfs/`), folder → NUP packer [`make_nup.py`](modules/nvn_sw2/scripts/make_nup.py) |
 | Default resolution | Switch 2 games at 1x (a per-game setting wins) |
 
 ## Settings in 3.0
@@ -136,17 +156,33 @@ See sections 5 and 8 of the [technical document](docs/NXN1X_2.0_TECHNICAL_EN.md)
 
 ## Build
 
-Requires MSYS2 clangarm64, CMake and Ninja.
+Run the [build script](tools/build_nx2.py) from the repository root. It requires Python 3, MSYS2 clangarm64, CMake, Ninja and local dependencies in `tools/cpm/` and `build/sl-sdk/`. Use `all` for initial configuration and compilation, then `build` for incremental builds.
 
 ```powershell
 $env:PATH="C:\msys64\clangarm64\bin;C:\msys64\usr\bin;$env:PATH"
-ninja -C build/release
+python -B tools/build_nx2.py all --jobs 4 --targets yuzu
 ```
 
 Output: `build\release\bin\NXN1X.exe`. Settings and logs: `%APPDATA%\NXN1X\` (log: `log\nxn1x_log.txt`).
 
+## Code map
+
+The [Qt entry point](source/src/yuzu/main.cpp) starts the application. For NVN games, [NVN initialization](source/src/core/nvn/nvn_layer.cpp) passes the platform to [`SelectAndLoad`](source/src/nvn_host/nvn_backend_loader.cpp), which loads the corresponding DLL. The [manifest](config/core_manifest.json) lists the executable and both modules.
+
+| Area | Location |
+|---|---|
+| Settings | [Global](source/src/yuzu/configuration/configure_dialog.cpp) · [Per game](source/src/yuzu/configuration/configure_per_game.cpp) · [Layout](source/src/yuzu/configuration/settings_view.cpp) |
+| Platform selection | [Boot policies](source/src/core/platform_policy/) |
+| Switch 1 NVN | [nvn_sw1/dm](modules/nvn_sw1/dm/) → `nxn1x_nvn_sw1.dll` |
+| Switch 2 NVN and Ampere | [nvn_sw2/dm](modules/nvn_sw2/dm/) → `nxn1x_nvn_sw2.dll` · [Ampere](source/src/shader_recompiler/frontend/ampere/) |
+| Build and isolation checks | [Build script](tools/build_nx2.py) · [Checks](tools/architecture/) · [Tests](tests/architecture/) |
+| Graphics diagnostics | [DLSS Map](tools/Run-DlssMap.ps1) · [DrawDiff](tools/Run-DrawDiff.ps1) · [Process and log handling](tools/TraceCapture.ps1) |
+
+The two modules maintain their own implementations. Check the target platform before editing files with matching names.
+
 ## Documents
 
+- [3.0.1 hotfix (2026-12-30)](docs/RELEASE_2026-12-30_3.0.1.md) — Account and save protection, update detection and shutdown fixes
 - [3.0 changes (2026-12-29)](docs/RELEASE_2026-12-29_3.0.md) — Settings by system, keyboard and mouse input, frame targets and Breath of the Wild Switch 2 support
 
 - [Windows experiment switches (Korean)](docs/EXPERIMENT_SWITCHES_WINDOWS.md)

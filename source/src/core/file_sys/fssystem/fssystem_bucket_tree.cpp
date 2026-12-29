@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <type_traits>
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fssystem/fssystem_bucket_tree.h"
@@ -17,6 +18,27 @@ static_assert(sizeof(Node) == sizeof(BucketTree::NodeHeader));
 static_assert(std::is_trivial_v<Node>);
 
 constexpr inline s32 NodeHeaderSize = sizeof(BucketTree::NodeHeader);
+
+Result ReadRoot(const VirtualFile& storage, Node* node, s32 offset_count, s32 entry_set_count,
+                BucketTree::Offsets& offsets) {
+    // A single-level root ends after the last set offset. Padding may belong
+    // to the original image, which is unavailable when inspecting a patch.
+    // With L2, the remaining slots after the child offsets are direct offsets.
+    R_UNLESS(entry_set_count > 0, ResultInvalidBucketTreeEntryCount);
+    const auto slots = static_cast<size_t>(std::min(entry_set_count, offset_count));
+    const size_t bytes = sizeof(Node) + slots * sizeof(s64);
+    R_UNLESS(storage->Read(reinterpret_cast<u8*>(node), bytes) == bytes, ResultInvalidSize);
+    R_TRY(node->header.Verify(0, bytes, sizeof(s64)));
+
+    const bool has_direct_offsets = offset_count < entry_set_count && node->GetCount() < offset_count;
+    const s64 start = has_direct_offsets ? *node->GetEnd() : node->GetBeginOffset();
+    const s64 end = node->GetEndOffset();
+    R_UNLESS(0 <= start && start <= node->GetBeginOffset(), ResultInvalidBucketTreeEntryOffset);
+    R_UNLESS(start < end, ResultInvalidBucketTreeEntryOffset);
+
+    offsets = {start, end};
+    R_SUCCEED();
+}
 
 class StorageNode {
 private:
@@ -192,28 +214,10 @@ Result BucketTree::Initialize(VirtualFile node_storage, VirtualFile entry_storag
         m_node_l1.Free(node_size);
     };
 
-    // Read node.
-    node_storage->Read(reinterpret_cast<u8*>(m_node_l1.Get()), node_size);
-
-    // Verify node.
-    R_TRY(m_node_l1->Verify(0, node_size, sizeof(s64)));
-
-    // Validate offsets.
     const auto offset_count = GetOffsetCount(node_size);
     const auto entry_set_count = GetEntrySetCount(node_size, entry_size, entry_count);
-    const auto* const node = m_node_l1.Get<Node>();
-
-    s64 start_offset;
-    if (offset_count < entry_set_count && node->GetCount() < offset_count) {
-        start_offset = *node->GetEnd();
-    } else {
-        start_offset = *node->GetBegin();
-    }
-    const auto end_offset = node->GetEndOffset();
-
-    R_UNLESS(0 <= start_offset && start_offset <= node->GetBeginOffset(),
-             ResultInvalidBucketTreeEntryOffset);
-    R_UNLESS(start_offset < end_offset, ResultInvalidBucketTreeEntryOffset);
+    R_TRY(ReadRoot(node_storage, m_node_l1.Get<Node>(), offset_count, entry_set_count,
+                   m_offset_cache.offsets));
 
     // Set member variables.
     m_node_storage = node_storage;
@@ -224,8 +228,6 @@ Result BucketTree::Initialize(VirtualFile node_storage, VirtualFile entry_storag
     m_offset_count = offset_count;
     m_entry_set_count = entry_set_count;
 
-    m_offset_cache.offsets.start_offset = start_offset;
-    m_offset_cache.offsets.end_offset = end_offset;
     m_offset_cache.is_initialized = true;
 
     // We succeeded.
@@ -295,27 +297,8 @@ Result BucketTree::EnsureOffsetCache() {
     // Check again, to be sure.
     R_SUCCEED_IF(m_offset_cache.is_initialized);
 
-    // Read/verify L1.
-    m_node_storage->Read(reinterpret_cast<u8*>(m_node_l1.Get()), m_node_size);
-    R_TRY(m_node_l1->Verify(0, m_node_size, sizeof(s64)));
-
-    // Get the node.
-    auto* const node = m_node_l1.Get<Node>();
-
-    s64 start_offset;
-    if (m_offset_count < m_entry_set_count && node->GetCount() < m_offset_count) {
-        start_offset = *node->GetEnd();
-    } else {
-        start_offset = *node->GetBegin();
-    }
-    const auto end_offset = node->GetEndOffset();
-
-    R_UNLESS(0 <= start_offset && start_offset <= node->GetBeginOffset(),
-             ResultInvalidBucketTreeEntryOffset);
-    R_UNLESS(start_offset < end_offset, ResultInvalidBucketTreeEntryOffset);
-
-    m_offset_cache.offsets.start_offset = start_offset;
-    m_offset_cache.offsets.end_offset = end_offset;
+    R_TRY(ReadRoot(m_node_storage, m_node_l1.Get<Node>(), m_offset_count, m_entry_set_count,
+                   m_offset_cache.offsets));
     m_offset_cache.is_initialized = true;
 
     R_SUCCEED();

@@ -16,7 +16,6 @@
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
-#include <QLocale>
 #include <QPixmap>
 #include <QPushButton>
 #include <QSlider>
@@ -317,10 +316,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     brightness->setObjectName(QStringLiteral("hdrSlidersContainer"));
     auto* grid = new QGridLayout(brightness);
     grid->setContentsMargins(0, 2, 0, 6);
-    const bool korean = QLocale::system().language() == QLocale::Korean;
     // 0 is the display's automatic value. Preserve it (and off-grid values from INI files)
     // until this particular row is edited, even when the dialog is applied multiple times.
-    const auto add_brightness = [this, global, korean, brightness, grid](
+    const auto add_brightness = [this, global, brightness, grid](
                                     int row, auto& setting, const QString& label,
                                     const char* name, int step, int maximum) {
         auto* slider = new QSlider(Qt::Horizontal, brightness);
@@ -337,9 +335,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         grid->addWidget(caption, row, 0);
         grid->addWidget(slider, row, 1);
         grid->addWidget(value, row, 2);
-        const auto display = [value, korean](int nits) {
+        const auto display = [value](int nits) {
             value->setText(nits ? QStringLiteral("%1 nit").arg(nits)
-                                : korean ? QStringLiteral("자동") : tr("Auto"));
+                                : tr("Auto"));
         };
         const auto load = [slider, display, step](int nits) {
             const QSignalBlocker block(slider);
@@ -385,10 +383,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         });
     };
     add_brightness(0, Settings::values.hdr_reference_white,
-                   korean ? QStringLiteral("HDR 기준 흰색") : tr("HDR paper white"),
+                   tr("HDR paper white"),
                    "hdrPaperWhiteSlider", 10, 400);
     add_brightness(1, Settings::values.hdr_peak_luminance,
-                   korean ? QStringLiteral("HDR 최대 밝기") : tr("HDR peak brightness"),
+                   tr("HDR peak brightness"),
                    "hdrPeakBrightnessSlider", 50, 4000);
     const auto update_hdr = [hdr, brightness] {
         const auto state = hdr->checkState();
@@ -445,10 +443,6 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         }();
 
         if (widget == nullptr) {
-            continue;
-        }
-        if (!widget->Valid()) {
-            widget->deleteLater();
             continue;
         }
         if (setting == &Settings::values.scaling_filter) {

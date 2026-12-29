@@ -254,6 +254,33 @@ protected:
 
     virtual void MakeAndUpdateIndices(u8* staging_data, size_t quad_size, u32 quad, u32 first) = 0;
 
+    template <typename T>
+    static std::array<T, 6> MakeIndices(u32 base, const std::array<u8, 6>& offsets) {
+        std::array<T, 6> indices;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = static_cast<T>(base + offsets[i]);
+        }
+        return indices;
+    }
+
+    void WriteIndices(u8* staging_data, size_t quad_size, u32 base,
+                      const std::array<u8, 6>& offsets) const {
+        switch (index_type) {
+        case VK_INDEX_TYPE_UINT8_EXT:
+            std::memcpy(staging_data, MakeIndices<u8>(base, offsets).data(), quad_size);
+            break;
+        case VK_INDEX_TYPE_UINT16:
+            std::memcpy(staging_data, MakeIndices<u16>(base, offsets).data(), quad_size);
+            break;
+        case VK_INDEX_TYPE_UINT32:
+            std::memcpy(staging_data, MakeIndices<u32>(base, offsets).data(), quad_size);
+            break;
+        default:
+            ASSERT(false);
+            break;
+        }
+    }
+
     const Device& device;
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
@@ -278,30 +305,8 @@ private:
         return num_indices_ / 4;
     }
 
-    template <typename T>
-    static std::array<T, 6> MakeIndices(u32 quad, u32 first) {
-        std::array<T, 6> indices{0, 1, 2, 0, 2, 3};
-        for (T& index : indices) {
-            index = static_cast<T>(first + index + quad * 4);
-        }
-        return indices;
-    }
-
     void MakeAndUpdateIndices(u8* staging_data, size_t quad_size, u32 quad, u32 first) override {
-        switch (index_type) {
-        case VK_INDEX_TYPE_UINT8_EXT:
-            std::memcpy(staging_data, MakeIndices<u8>(quad, first).data(), quad_size);
-            break;
-        case VK_INDEX_TYPE_UINT16:
-            std::memcpy(staging_data, MakeIndices<u16>(quad, first).data(), quad_size);
-            break;
-        case VK_INDEX_TYPE_UINT32:
-            std::memcpy(staging_data, MakeIndices<u32>(quad, first).data(), quad_size);
-            break;
-        default:
-            ASSERT(false);
-            break;
-        }
+        WriteIndices(staging_data, quad_size, first + quad * 4, {0, 1, 2, 0, 2, 3});
     }
 };
 
@@ -318,30 +323,8 @@ private:
         return num_indices_ >= 4 ? (num_indices_ - 2) / 2 : 0;
     }
 
-    template <typename T>
-    static std::array<T, 6> MakeIndices(u32 quad, u32 first) {
-        std::array<T, 6> indices{0, 3, 1, 0, 2, 3};
-        for (T& index : indices) {
-            index = static_cast<T>(first + index + quad * 2);
-        }
-        return indices;
-    }
-
     void MakeAndUpdateIndices(u8* staging_data, size_t quad_size, u32 quad, u32 first) override {
-        switch (index_type) {
-        case VK_INDEX_TYPE_UINT8_EXT:
-            std::memcpy(staging_data, MakeIndices<u8>(quad, first).data(), quad_size);
-            break;
-        case VK_INDEX_TYPE_UINT16:
-            std::memcpy(staging_data, MakeIndices<u16>(quad, first).data(), quad_size);
-            break;
-        case VK_INDEX_TYPE_UINT32:
-            std::memcpy(staging_data, MakeIndices<u32>(quad, first).data(), quad_size);
-            break;
-        default:
-            ASSERT(false);
-            break;
-        }
+        WriteIndices(staging_data, quad_size, first + quad * 2, {0, 3, 1, 0, 2, 3});
     }
 };
 

@@ -8,7 +8,6 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLocale>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSlider>
@@ -21,19 +20,13 @@
 #include "yuzu/configuration/configure_pointer.h"
 
 namespace {
-QString Label(const char* english, const char* korean) {
-    return QLocale::system().language() == QLocale::Korean
-               ? QString::fromUtf8(korean)
-               : QCoreApplication::translate("ConfigurePointer", english);
-}
-
 QString Shortcut(const char* action) {
     for (const auto& binding : UISettings::values.shortcuts) {
         if (binding.name == action && !binding.shortcut.keyseq.empty()) {
             return QString::fromStdString(binding.shortcut.keyseq);
         }
     }
-    return Label("Unassigned", "미지정");
+    return QCoreApplication::translate("ConfigurePointer", "Unassigned");
 }
 
 QSlider* AddSlider(QFormLayout* layout, const QString& name,
@@ -65,7 +58,7 @@ QLabel* Note(const QString& text) {
 ConfigurePointer::ConfigurePointer(Core::System& system, QWidget* parent)
     : QWidget(parent), modes(new QButtonGroup(this)), pointer_controls(new QGroupBox(this)),
       panning_controls(new QGroupBox(this)), joycon_controls(new QGroupBox(this)),
-      advanced(new QGroupBox(Label("Right stick panning", "우스틱 패닝"), this)),
+      advanced(new QGroupBox(QCoreApplication::translate("ConfigurePointer", "Right stick panning"), this)),
       click_mode(new QComboBox(this)), hide_idle(new QCheckBox(this)), test_area(new QLabel(this)) {
     setObjectName(QStringLiteral("configurePointer"));
     auto* layout = new QVBoxLayout(this);
@@ -81,15 +74,15 @@ ConfigurePointer::ConfigurePointer(Core::System& system, QWidget* parent)
         modes->addButton(button, id);
         selector->addWidget(button, 1);
     };
-    add_mode(Pointer, QStringLiteral("pointerMode"), Label("Pointer", "일반 포인터"));
-    add_mode(Panning, QStringLiteral("panningMode"), Label("Right stick", "우스틱 패닝"));
+    add_mode(Pointer, QStringLiteral("pointerMode"), QCoreApplication::translate("ConfigurePointer", "Pointer"));
+    add_mode(Panning, QStringLiteral("panningMode"), QCoreApplication::translate("ConfigurePointer", "Right stick"));
     add_mode(JoyCon, QStringLiteral("joyCon2Mode"), QStringLiteral("Joy-Con 2"));
     layout->addLayout(selector);
 
     auto* pointer = new QFormLayout(pointer_controls);
     click_mode->setObjectName(QStringLiteral("mouse_enabled"));
-    click_mode->addItem(Label("Touch screen", "터치로 사용"));
-    click_mode->addItem(Label("Native mouse", "일반 마우스 연결"));
+    click_mode->addItem(QCoreApplication::translate("ConfigurePointer", "Touch screen"));
+    click_mode->addItem(QCoreApplication::translate("ConfigurePointer", "Native mouse"));
     click_mode->setCurrentIndex(Settings::values.mouse_enabled.GetValue() ? 1 : 0);
     connect(click_mode, &QComboBox::activated, this, [this](int index) {
         // Native mouse delivery is shared and mutually exclusive with Joy-Con 2.
@@ -97,55 +90,49 @@ ConfigurePointer::ConfigurePointer(Core::System& system, QWidget* parent)
             mode = Pointer;
         }
     });
-    pointer->addRow(Label("Send left click to", "클릭 전달"), click_mode);
+    pointer->addRow(QCoreApplication::translate("ConfigurePointer", "Send left click to"), click_mode);
     hide_idle->setObjectName(QStringLiteral("hideInactiveMouse"));
-    hide_idle->setText(Label("Hide the cursor after 2.5 seconds of inactivity",
-                             "2.5초 동안 움직이지 않으면 커서 숨김"));
+    hide_idle->setText(QCoreApplication::translate("ConfigurePointer", "Hide the cursor after 2.5 seconds of inactivity"));
     hide_idle->setChecked(UISettings::values.hide_mouse.GetValue());
     pointer->addRow(hide_idle);
     pointer->addRow(
-        Note(Label("Connecting a native mouse disables touch emulation from left clicks.",
-                   "일반 마우스를 연결하면 왼쪽 클릭의 터치 전달이 꺼집니다.")));
+        Note(QCoreApplication::translate("ConfigurePointer", "Connecting a native mouse disables touch emulation from left clicks.")));
     layout->addWidget(pointer_controls);
 
     auto* panning = new QFormLayout(panning_controls);
-    panning->addRow(Label("Toggle for this session", "현재 세션에서 전환"),
+    panning->addRow(QCoreApplication::translate("ConfigurePointer", "Toggle for this session"),
                     new QLabel(Shortcut("Toggle Mouse Panning")));
-    sensitivity_x = AddSlider(panning, Label("Horizontal sensitivity", "가로 감도"),
+    sensitivity_x = AddSlider(panning, QCoreApplication::translate("ConfigurePointer", "Horizontal sensitivity"),
                               Settings::values.mouse_panning_x_sensitivity);
-    sensitivity_y = AddSlider(panning, Label("Vertical sensitivity", "세로 감도"),
+    sensitivity_y = AddSlider(panning, QCoreApplication::translate("ConfigurePointer", "Vertical sensitivity"),
                               Settings::values.mouse_panning_y_sensitivity);
-    panning->addRow(Note(Label("Panning turns off when the game stops. Adjust deadzone and return "
-                               "strength under Input & Shortcuts.",
-                               "게임 종료 시 패닝은 꺼집니다. 데드존과 복귀 강도는 고급 설정의 "
-                               "입력 · 단축키에서 조절합니다.")));
+    panning->addRow(Note(QCoreApplication::translate("ConfigurePointer", "Panning turns off when the game stops. Adjust deadzone and return "
+        "strength under Input & Shortcuts.")));
     layout->addWidget(panning_controls);
 
     auto* details = new QFormLayout(advanced);
-    deadzone = AddSlider(details, Label("Deadzone compensation", "데드존 보정"),
+    deadzone = AddSlider(details, QCoreApplication::translate("ConfigurePointer", "Deadzone compensation"),
                          Settings::values.mouse_panning_deadzone_counterweight);
-    decay = AddSlider(details, Label("Return strength", "스틱 복귀 강도"),
+    decay = AddSlider(details, QCoreApplication::translate("ConfigurePointer", "Return strength"),
                       Settings::values.mouse_panning_decay_strength);
-    minimum_decay = AddSlider(details, Label("Minimum return", "최소 복귀량"),
+    minimum_decay = AddSlider(details, QCoreApplication::translate("ConfigurePointer", "Minimum return"),
                               Settings::values.mouse_panning_min_decay);
 
     auto* joycon = new QFormLayout(joycon_controls);
-    joycon->addRow(Label("Capture / release", "고정 · 해제"),
+    joycon->addRow(QCoreApplication::translate("ConfigurePointer", "Capture / release"),
                    new QLabel(Shortcut("Toggle Joy-Con 2 Mouse Capture")));
-    joycon->addRow(Label("Left click", "왼쪽 클릭"), new QLabel(QStringLiteral("1P  ·  ZR")));
-    joycon->addRow(Label("Right click", "오른쪽 클릭"), new QLabel(QStringLiteral("1P  ·  R")));
-    joycon->addRow(Label("Game input", "게임 입력"),
+    joycon->addRow(QCoreApplication::translate("ConfigurePointer", "Left click"), new QLabel(QStringLiteral("1P  ·  ZR")));
+    joycon->addRow(QCoreApplication::translate("ConfigurePointer", "Right click"), new QLabel(QStringLiteral("1P  ·  R")));
+    joycon->addRow(QCoreApplication::translate("ConfigurePointer", "Game input"),
                    Note(system.IsPoweredOn() && system.HIDCore().IsNmouseInUse()
-                            ? Label("Ready for manual capture", "수동 고정 대기")
-                            : Label("Waiting for game initialization", "게임 초기화 대기 중")));
-    joycon->addRow(Note(Label("After applying, use the shortcut in the game window to capture the "
-                              "pointer. Changing windows or pausing releases it.",
-                              "적용 후 게임 창에서 단축키를 눌러 직접 고정하세요. 창을 전환하거나 "
-                              "일시정지하면 고정이 풀립니다.")));
+                            ? QCoreApplication::translate("ConfigurePointer", "Ready for manual capture")
+                            : QCoreApplication::translate("ConfigurePointer", "Waiting for game initialization")));
+    joycon->addRow(Note(QCoreApplication::translate("ConfigurePointer", "After applying, use the shortcut in the game window to capture the "
+        "pointer. Changing windows or pausing releases it.")));
     layout->addWidget(joycon_controls);
 
     auto* test =
-        new QGroupBox(Label("Test input without capture", "입력 테스트 · 실제 고정 없음"), this);
+        new QGroupBox(QCoreApplication::translate("ConfigurePointer", "Test input without capture"), this);
     auto* test_layout = new QVBoxLayout(test);
     test_area->setObjectName(QStringLiteral("mouseInputTest"));
     test_area->setMouseTracking(true);
@@ -183,7 +170,7 @@ void ConfigurePointer::UpdateMode() {
     panning_controls->setVisible(visible == Panning);
     joycon_controls->setVisible(visible == JoyCon);
     advanced->setVisible(visible == Panning);
-    test_area->setText(Label("Move the mouse or click here", "여기에서 움직이거나 클릭하세요"));
+    test_area->setText(QCoreApplication::translate("ConfigurePointer", "Move the mouse or click here"));
 }
 
 QWidget* ConfigurePointer::AdvancedControls() const {
@@ -210,10 +197,10 @@ bool ConfigurePointer::eventFilter(QObject* watched, QEvent* event) {
         const auto* mouse = static_cast<QMouseEvent*>(event);
         if (mouse->buttons() & Qt::LeftButton) {
             test_area->setText(modes->checkedId() == JoyCon ? QStringLiteral("1P  ·  ZR")
-                                                            : Label("Left click", "왼쪽 클릭"));
+                                                            : QCoreApplication::translate("ConfigurePointer", "Left click"));
         } else if (mouse->buttons() & Qt::RightButton) {
             test_area->setText(modes->checkedId() == JoyCon ? QStringLiteral("1P  ·  R")
-                                                            : Label("Right click", "오른쪽 클릭"));
+                                                            : QCoreApplication::translate("ConfigurePointer", "Right click"));
         } else {
             test_area->setText(QStringLiteral("X  %1       Y  %2")
                                    .arg(qRound(mouse->position().x()))

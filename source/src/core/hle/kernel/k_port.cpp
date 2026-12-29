@@ -53,18 +53,20 @@ bool KPort::IsServerClosed(KernelCore& kernel) const {
     return m_state == State::ServerClosed;
 }
 
-Result KPort::EnqueueSession(KernelCore& kernel, KServerSession* session) {
+template <typename Session>
+Result KPort::EnqueueSessionImpl(KernelCore& kernel, Session* session) {
     KScopedSchedulerLock sl{kernel};
     R_UNLESS(m_state == State::Normal, ResultPortClosed);
     m_server.EnqueueSession(kernel, session);
     R_SUCCEED();
 }
 
+Result KPort::EnqueueSession(KernelCore& kernel, KServerSession* session) {
+    return EnqueueSessionImpl(kernel, session);
+}
+
 Result KPort::EnqueueSession(KernelCore& kernel, KLightServerSession* session) {
-    KScopedSchedulerLock sl{kernel};
-    R_UNLESS(m_state == State::Normal, ResultPortClosed);
-    m_server.EnqueueSession(kernel, session);
-    R_SUCCEED();
+    return EnqueueSessionImpl(kernel, session);
 }
 
 } // namespace Kernel

@@ -83,6 +83,26 @@ Result GetKeyCodeMapImpl(KeyCodeMap& out_key_code_map, KeyboardLayout keyboard_l
     }
 }
 
+Result GetConfiguredKeyCodeMap(KeyCodeMap* out_key_code_map) {
+    R_UNLESS(out_key_code_map != nullptr, ResultNullPointer);
+
+    const auto language_code =
+        available_language_codes[static_cast<s32>(Settings::values.language_index.GetValue())];
+    const auto key_code =
+        std::find_if(language_to_layout.cbegin(), language_to_layout.cend(),
+                     [=](const auto& element) { return element.first == language_code; });
+
+    if (key_code == language_to_layout.cend()) {
+        LOG_ERROR(Service_SET,
+                  "Could not find keyboard layout for language index {}, defaulting to English us",
+                  Settings::values.language_index.GetValue());
+        *out_key_code_map = KeyCodeMapEnglishUsInternational;
+        R_SUCCEED();
+    }
+
+    R_RETURN(GetKeyCodeMapImpl(*out_key_code_map, key_code->second, key_code->first));
+}
+
 } // Anonymous namespace
 
 LanguageCode GetLanguageCodeFromIndex(std::size_t index) {
@@ -186,24 +206,7 @@ Result ISettingsServer::GetAvailableLanguageCodeCount2(Out<s32> out_count) {
 Result ISettingsServer::GetKeyCodeMap(
     OutLargeData<KeyCodeMap, BufferAttr_HipcMapAlias> out_key_code_map) {
     LOG_DEBUG(Service_SET, "called");
-
-    R_UNLESS(out_key_code_map != nullptr, ResultNullPointer);
-
-    const auto language_code =
-        available_language_codes[static_cast<s32>(Settings::values.language_index.GetValue())];
-    const auto key_code =
-        std::find_if(language_to_layout.cbegin(), language_to_layout.cend(),
-                     [=](const auto& element) { return element.first == language_code; });
-
-    if (key_code == language_to_layout.cend()) {
-        LOG_ERROR(Service_SET,
-                  "Could not find keyboard layout for language index {}, defaulting to English us",
-                  Settings::values.language_index.GetValue());
-        *out_key_code_map = KeyCodeMapEnglishUsInternational;
-        R_SUCCEED();
-    }
-
-    R_RETURN(GetKeyCodeMapImpl(*out_key_code_map, key_code->second, key_code->first));
+    R_RETURN(GetConfiguredKeyCodeMap(out_key_code_map.Get()));
 }
 
 Result ISettingsServer::GetQuestFlag(Out<bool> out_quest_flag) {
@@ -216,24 +219,7 @@ Result ISettingsServer::GetQuestFlag(Out<bool> out_quest_flag) {
 Result ISettingsServer::GetKeyCodeMap2(
     OutLargeData<KeyCodeMap, BufferAttr_HipcMapAlias> out_key_code_map) {
     LOG_DEBUG(Service_SET, "called");
-
-    R_UNLESS(out_key_code_map != nullptr, ResultNullPointer);
-
-    const auto language_code =
-        available_language_codes[static_cast<s32>(Settings::values.language_index.GetValue())];
-    const auto key_code =
-        std::find_if(language_to_layout.cbegin(), language_to_layout.cend(),
-                     [=](const auto& element) { return element.first == language_code; });
-
-    if (key_code == language_to_layout.cend()) {
-        LOG_ERROR(Service_SET,
-                  "Could not find keyboard layout for language index {}, defaulting to English us",
-                  Settings::values.language_index.GetValue());
-        *out_key_code_map = KeyCodeMapEnglishUsInternational;
-        R_SUCCEED();
-    }
-
-    R_RETURN(GetKeyCodeMapImpl(*out_key_code_map, key_code->second, key_code->first));
+    R_RETURN(GetConfiguredKeyCodeMap(out_key_code_map.Get()));
 }
 
 Result ISettingsServer::GetDeviceNickName(
@@ -250,25 +236,7 @@ Result ISettingsServer::GetDeviceNickName(
 
 Result ISettingsServer::GetKeyCodeMapByPort(OutLargeData<KeyCodeMap, BufferAttr_HipcMapAlias> out_key_code_map, u32 port) {
     LOG_DEBUG(Service_SET, "called, port={}", port);
-
-    // Similar to other key code map functions, just pass through to the main implementation
-    R_UNLESS(out_key_code_map != nullptr, ResultNullPointer);
-
-    const auto language_code =
-        available_language_codes[static_cast<s32>(Settings::values.language_index.GetValue())];
-    const auto key_code =
-        std::find_if(language_to_layout.cbegin(), language_to_layout.cend(),
-                     [=](const auto& element) { return element.first == language_code; });
-
-    if (key_code == language_to_layout.cend()) {
-        LOG_ERROR(Service_SET,
-                  "Could not find keyboard layout for language index {}, defaulting to English us",
-                  Settings::values.language_index.GetValue());
-        *out_key_code_map = KeyCodeMapEnglishUsInternational;
-        R_SUCCEED();
-    }
-
-    R_RETURN(GetKeyCodeMapImpl(*out_key_code_map, key_code->second, key_code->first));
+    R_RETURN(GetConfiguredKeyCodeMap(out_key_code_map.Get()));
 }
 
 } // namespace Service::Set

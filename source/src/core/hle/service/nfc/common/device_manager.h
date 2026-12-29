@@ -5,7 +5,6 @@
 
 #include <array>
 #include <memory>
-#include <optional>
 #include <span>
 
 #include "core/hle/service/kernel_helpers.h"
@@ -90,9 +89,6 @@ private:
     Result GetDeviceHandle(u64 handle, std::shared_ptr<NfcDevice>& device) const;
     Result VerifyDeviceResult(std::shared_ptr<NfcDevice> device, Result operation_result);
     Result CheckDeviceState(std::shared_ptr<NfcDevice> device) const;
-
-    std::optional<std::shared_ptr<NfcDevice>> GetNfcDevice(u64 handle);
-    const std::optional<std::shared_ptr<NfcDevice>> GetNfcDevice(u64 handle) const;
 
     bool is_initialized = false;
     s64 time_since_last_error = 0;

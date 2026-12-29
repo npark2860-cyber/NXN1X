@@ -22,14 +22,7 @@ void CompressorInfo::Update(BehaviorInfo::ErrorInfo& error_info,
 }
 
 void CompressorInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
-
-    auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
-    params->state = ParameterState::Updated;
+    UpdateParametersAfterCommand<ParameterVersion1>();
 }
 
 CpuAddr CompressorInfo::GetWorkbuffer(s32 index) {

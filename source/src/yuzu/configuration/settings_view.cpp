@@ -11,7 +11,6 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLocale>
 #include <QMenu>
 #include <QPushButton>
 #include <QRadioButton>
@@ -32,12 +31,6 @@
 
 namespace {
 using Row = ConfigurationShared::Widget;
-
-QString Text(const char* korean, const char* english) {
-    return QLocale::system().language() == QLocale::Korean
-               ? QString::fromUtf8(korean)
-               : QCoreApplication::translate("SettingsView", english);
-}
 
 QLabel* Note(const QString& text) {
     auto* label = new QLabel(text);
@@ -82,7 +75,7 @@ void Caption(QWidget* row, const QString& text) {
         combo->setAccessibleName(text);
     }
     if (auto* editor = qobject_cast<Row*>(row); editor && editor->restore_button) {
-        const auto restore = Text("전체 설정 상속 복원", "Restore global value");
+        const auto restore = QCoreApplication::translate("SettingsView", "Restore global value");
         editor->restore_button->setToolTip(restore);
         editor->restore_button->setAccessibleName(text + QStringLiteral(" · ") + restore);
     }
@@ -150,7 +143,7 @@ void SetUpDisplay(QVBoxLayout* basic, QVBoxLayout* detail, QVBoxLayout* compat,
     auto& graphics = pages.graphics;
     auto& advanced = pages.advanced;
     const bool global = pages.input != nullptr;
-    auto* console = Section(basic, Text("본체와 해상도", "Console and resolution"));
+    auto* console = Section(basic, QCoreApplication::translate("SettingsView", "Console and resolution"));
     QRadioButton* docked{};
     if (global) {
         auto* group = pages.input->TakeConsoleMode();
@@ -160,32 +153,32 @@ void SetUpDisplay(QVBoxLayout* basic, QVBoxLayout* detail, QVBoxLayout* compat,
         }
         docked = group->findChild<QRadioButton*>(QStringLiteral("radioDocked"));
         if (docked) {
-            docked->setText(Text("독 모드", "Docked"));
+            docked->setText(QCoreApplication::translate("SettingsView", "Docked"));
         }
         if (auto* handheld = group->findChild<QRadioButton*>(QStringLiteral("radioUndocked"))) {
-            handheld->setText(Text("휴대 모드", "Handheld"));
+            handheld->setText(QCoreApplication::translate("SettingsView", "Handheld"));
         }
         Place(console, group);
     } else if (auto* mode = Move(console, pages.system, "use_docked_mode",
-                                 Text("본체 모드", "Console mode"))) {
+                                 QCoreApplication::translate("SettingsView", "Console mode"))) {
         for (auto [id, button] : mode->radio_buttons) {
             if (id == static_cast<u32>(Settings::ConsoleMode::Docked)) {
                 docked = button;
-                button->setText(Text("독 모드", "Docked"));
+                button->setText(QCoreApplication::translate("SettingsView", "Docked"));
             } else {
-                button->setText(Text("휴대 모드", "Handheld"));
+                button->setText(QCoreApplication::translate("SettingsView", "Handheld"));
             }
         }
     }
     auto* scale = graphics.findChild<QWidget*>(QStringLiteral("dockScaleRow"));
     if (scale) {
-        Caption(scale, Text("독 모드 그래픽 비율", "Docked graphics scale"));
+        Caption(scale, QCoreApplication::translate("SettingsView", "Docked graphics scale"));
         Place(console, scale);
         if (global) {
             auto* combo = scale->findChild<QComboBox*>();
             combo->hide();
             scale->layout()->addWidget(Choices(combo, {{0, QStringLiteral("100%")},
-                {1, QStringLiteral("80%")}, {2, Text("약 67%", "~67%")}}));
+                {1, QStringLiteral("80%")}, {2, QCoreApplication::translate("SettingsView", "~67%")}}));
         }
     }
     // When a Switch 2 title inherits resolution, the launch policy requests 1x even
@@ -193,7 +186,7 @@ void SetUpDisplay(QVBoxLayout* basic, QVBoxLayout* detail, QVBoxLayout* compat,
     auto* resolution = Find(graphics, "resolution_setup");
     const bool game_scale = !global && pages.switch2;
     auto* res_layout = game_scale ? detail : console;
-    Caption(resolution, Text("내부 렌더링 배율", "Internal resolution"));
+    Caption(resolution, QCoreApplication::translate("SettingsView", "Internal resolution"));
     Place(res_layout, resolution);
     auto* selector = resolution->combobox;
     selector->setObjectName(QStringLiteral("internalResolution"));
@@ -206,61 +199,57 @@ void SetUpDisplay(QVBoxLayout* basic, QVBoxLayout* detail, QVBoxLayout* compat,
     auto* scale_note = Note({});
     console->addWidget(scale_note);
     auto* sw2_resolution = Note(global
-        ? Text("내부 렌더링 기본값은 1×입니다. 게임 속성에서 개별 배율을 선택할 수 있습니다.",
-               "Internal resolution defaults to 1×. Override it in the game's properties.")
-        : Text("전체 설정 상속 시 기본 1×입니다. 독 모드 그래픽 비율과 별개입니다.",
-               "Inherited resolution defaults to 1×, independently of docked graphics scale."));
+        ? QCoreApplication::translate("SettingsView", "Internal resolution defaults to 1×. Override it in the game's properties.")
+        : QCoreApplication::translate("SettingsView", "Inherited resolution defaults to 1×, independently of docked graphics scale."));
     detail->addWidget(sw2_resolution);
 
     Place(basic, advanced.FrameTargetPanel());
-    auto* output = Section(basic, Text("화질", "Image quality"));
-    auto* aa = Move(output, graphics, "anti_aliasing", Text("안티앨리어싱", "Anti-aliasing"));
+    auto* output = Section(basic, QCoreApplication::translate("SettingsView", "Image quality"));
+    auto* aa = Move(output, graphics, "anti_aliasing", QCoreApplication::translate("SettingsView", "Anti-aliasing"));
     if (aa && aa->combobox) {
         auto* combo = aa->combobox;
         combo->setObjectName(QStringLiteral("outputAA"));
         combo->hide();
         auto* layout = qobject_cast<QBoxLayout*>(aa->layout());
         layout->insertWidget(layout->indexOf(combo), Choices(combo, {
-            {0, Text("끔", "Off")}, {1, QStringLiteral("FXAA")}, {2, QStringLiteral("SMAA")}}), 1);
+            {0, QCoreApplication::translate("SettingsView", "Off")}, {1, QStringLiteral("FXAA")}, {2, QStringLiteral("SMAA")}}), 1);
     }
     auto* hdr = graphics.findChild<QCheckBox*>(QStringLiteral("hdrEnabled"));
     Place(output, hdr);
     Place(detail, advanced.DlssPanel());
-    auto* display = Section(detail, Text("화면 출력", "Display"));
-    Move(display, graphics, "use_vsync", Text("수직 동기화", "VSync"));
-    Move(display, graphics, "aspect_ratio", Text("화면 비율", "Aspect ratio"));
-    Move(display, graphics, "fullscreen_mode", Text("전체 화면 방식", "Fullscreen mode"));
-    Move(display, graphics, "scaling_filter", Text("화면 확대 필터", "Window scaling filter"));
-    Move(display, graphics, "fsr_sharpening_slider", Text("선명도", "Sharpness"));
+    auto* display = Section(detail, QCoreApplication::translate("SettingsView", "Display"));
+    Move(display, graphics, "use_vsync", QCoreApplication::translate("SettingsView", "VSync"));
+    Move(display, graphics, "aspect_ratio", QCoreApplication::translate("SettingsView", "Aspect ratio"));
+    Move(display, graphics, "fullscreen_mode", QCoreApplication::translate("SettingsView", "Fullscreen mode"));
+    Move(display, graphics, "scaling_filter", QCoreApplication::translate("SettingsView", "Window scaling filter"));
+    Move(display, graphics, "fsr_sharpening_slider", QCoreApplication::translate("SettingsView", "Sharpness"));
     Place(display, graphics.findChild<QWidget*>(QStringLiteral("hdrSlidersContainer")));
 
-    auto* gpu = Section(compat, Text("실행 경로", "Graphics path"));
-    auto* path = Move(gpu, pages.cpu, "nce_gpu_path", Text("NCE 그래픽 경로", "NCE graphics path"));
+    auto* gpu = Section(compat, QCoreApplication::translate("SettingsView", "Graphics path"));
+    auto* path = Move(gpu, pages.cpu, "nce_gpu_path", QCoreApplication::translate("SettingsView", "NCE graphics path"));
     auto* direct = Move(gpu, advanced, "nx2_direct_shaders",
-                        Text("직접 셰이더 변환", "Direct shader translation"));
-    auto* memory = Note(Text("Switch 2 본체 메모리  ·  시작 시 12 GiB 자동 적용",
-                             "Switch 2 memory  ·  12 GiB at launch"));
+                        QCoreApplication::translate("SettingsView", "Direct shader translation"));
+    auto* memory = Note(QCoreApplication::translate("SettingsView", "Switch 2 memory  ·  12 GiB at launch"));
     gpu->addWidget(memory);
-    auto* accuracy = Move(gpu, advanced, "gpu_accuracy", Text("GPU 정확도", "GPU accuracy"));
+    auto* accuracy = Move(gpu, advanced, "gpu_accuracy", QCoreApplication::translate("SettingsView", "GPU accuracy"));
     Move(gpu, graphics, "use_asynchronous_gpu_emulation",
-         Text("비동기 GPU 에뮬레이션", "Asynchronous GPU emulation"));
-    Move(gpu, advanced, "accelerate_astc", Text("ASTC 디코딩", "ASTC decoding"));
+         QCoreApplication::translate("SettingsView", "Asynchronous GPU emulation"));
+    Move(gpu, advanced, "accelerate_astc", QCoreApplication::translate("SettingsView", "ASTC decoding"));
     auto* disk = Move(gpu, advanced, "use_disk_shader_cache",
-                      Text("파이프라인 캐시 파일", "Pipeline cache file"));
+                      QCoreApplication::translate("SettingsView", "Pipeline cache file"));
     Move(gpu, advanced, "use_vulkan_driver_pipeline_cache",
-         Text("Vulkan 드라이버 캐시", "Vulkan driver cache"));
-    Move(gpu, advanced, "nvdec_emulation", Text("영상 디코딩", "Video decoding"));
-    auto* time = Section(compat, Text("게임 진행", "Game speed"));
-    Move(time, pages.system, "speed_limit", Text("게임 속도 제한", "Limit game speed"));
-    time->addWidget(Note(Text("100%가 정상 속도입니다. 보간 목표는 화면 · 성능에서 바꾸세요.",
-                             "100% is normal speed. Set frame generation under Display & performance.")));
+         QCoreApplication::translate("SettingsView", "Vulkan driver cache"));
+    Move(gpu, advanced, "nvdec_emulation", QCoreApplication::translate("SettingsView", "Video decoding"));
+    auto* time = Section(compat, QCoreApplication::translate("SettingsView", "Game speed"));
+    Move(time, pages.system, "speed_limit", QCoreApplication::translate("SettingsView", "Limit game speed"));
+    time->addWidget(Note(QCoreApplication::translate("SettingsView", "100% is normal speed. Set frame generation under Display & performance.")));
 
     const auto refresh = [=, &graphics, &advanced] {
         const bool sw2 = second->isChecked();
         const bool nvn = graphics.UsesNvn(pages.cpu);
         const bool dock = docked ? docked->isChecked() : Settings::IsDockedMode();
         backend->setText(nvn ? sw2 ? QStringLiteral("NVN2 · Vulkan") : QStringLiteral("NVN1 · Vulkan")
-                             : Text("에뮬레이션", "Emulation"));
+                             : QCoreApplication::translate("SettingsView", "Emulation"));
         if (scale) {
             scale->setVisible(sw2 && dock);
         }
@@ -270,23 +259,19 @@ void SetUpDisplay(QVBoxLayout* basic, QVBoxLayout* detail, QVBoxLayout* compat,
         sw2_resolution->setVisible(sw2);
         if (sw2) {
             scale_note->setText(dock
-                ? Text("시작 시 이 값을 조회하는 게임에만 적용됩니다. 실제 해상도는 게임이 결정합니다.",
-                       "Only games that query the scale at launch use it. The game chooses its resolution.")
-                : Text("휴대 모드에서는 게임이 해상도를 결정합니다.",
-                       "The game sets its resolution in handheld mode."));
+                ? QCoreApplication::translate("SettingsView", "Only games that query the scale at launch use it. The game chooses its resolution.")
+                : QCoreApplication::translate("SettingsView", "The game sets its resolution in handheld mode."));
         } else {
-            scale_note->setText(nvn ? Text("NVN1에서 2×는 지원하는 렌더링 단계에만 적용됩니다.",
-                                           "NVN1 scales supported rendering passes only.")
-                                    : Text("게임에 따라 적용 가능한 배율이 다릅니다.",
-                                           "Available scaling depends on the game."));
+            scale_note->setText(nvn ? QCoreApplication::translate("SettingsView", "NVN1 scales supported rendering passes only.")
+                                    : QCoreApplication::translate("SettingsView", "Available scaling depends on the game."));
         }
-        hdr->setText(sw2 ? Text("HDR 출력  ·  게임 HDR 또는 RTX HDR", "HDR  ·  Game HDR or RTX HDR")
-                         : Text("HDR 출력  ·  RTX HDR", "HDR  ·  RTX HDR"));
+        hdr->setText(sw2 ? QCoreApplication::translate("SettingsView", "HDR  ·  Game HDR or RTX HDR")
+                         : QCoreApplication::translate("SettingsView", "HDR  ·  RTX HDR"));
         if (path) {
             for (auto [id, button] : path->radio_buttons) {
                 button->setText(id == static_cast<u32>(Settings::NceGpuPath::Nvn)
                     ? (sw2 ? QStringLiteral("NVN2") : QStringLiteral("NVN1"))
-                    : Text("Maxwell 에뮬레이션", "Maxwell emulation"));
+                    : QCoreApplication::translate("SettingsView", "Maxwell emulation"));
             }
         }
         if (direct) direct->setVisible(sw2 && nvn);
@@ -319,8 +304,8 @@ QWidget* BuildSettingsView(QDialog& dialog, const SettingsPages& pages) {
     auto* brand = new QLabel(QStringLiteral("NXN1X"));
     brand->setObjectName(QStringLiteral("settingsBrand"));
     header->addWidget(brand);
-    auto* scope = new QLabel(global ? Text("전체 설정", "Global settings")
-                                    : Text("이 게임만", "Game properties"));
+    auto* scope = new QLabel(global ? QCoreApplication::translate("SettingsView", "Global settings")
+                                    : QCoreApplication::translate("SettingsView", "Game properties"));
     scope->setObjectName(QStringLiteral("settingsScope"));
     header->addWidget(scope);
     header->addStretch();
@@ -379,32 +364,32 @@ QWidget* BuildSettingsView(QDialog& dialog, const SettingsPages& pages) {
         navigation->addButton(button, stack->addWidget(scroll));
         return layout;
     };
-    heading(Text("기본 설정", "Basic settings"));
-    auto* basic = page(Text("화면 · 성능", "Display & performance"), "navDisplay");
-    auto* input = page(global ? Text("키 · 컨트롤러", "Keys & controllers")
-                              : Text("입력 프로필", "Input profiles"), "navControls");
+    heading(QCoreApplication::translate("SettingsView", "Basic settings"));
+    auto* basic = page(QCoreApplication::translate("SettingsView", "Display & performance"), "navDisplay");
+    auto* input = page(global ? QCoreApplication::translate("SettingsView", "Keys & controllers")
+                              : QCoreApplication::translate("SettingsView", "Input profiles"), "navControls");
     Place(input, &pages.players, 1);
     if (pages.pointer) {
-        auto* mouse = page(Text("마우스", "Mouse"), "navMouse");
+        auto* mouse = page(QCoreApplication::translate("SettingsView", "Mouse"), "navMouse");
         Place(mouse, pages.pointer);
         mouse->addStretch();
     }
-    auto* system = page(Text("시스템 · 소리", "System & audio"), "navSystem");
+    auto* system = page(QCoreApplication::translate("SettingsView", "System & audio"), "navSystem");
     left->addSpacing(14);
-    heading(Text("고급 설정", "Advanced settings"));
-    auto* detail = page(Text("그래픽 · 보간", "Graphics & generation"), "navGraphics");
+    heading(QCoreApplication::translate("SettingsView", "Advanced settings"));
+    auto* detail = page(QCoreApplication::translate("SettingsView", "Graphics & generation"), "navGraphics");
     auto* graphics_button = navigation->button(stack->count() - 1);
     if (global) {
-        auto* keys = page(Text("입력 · 단축키", "Input & shortcuts"), "navShortcuts");
+        auto* keys = page(QCoreApplication::translate("SettingsView", "Input & shortcuts"), "navShortcuts");
         Place(keys, pages.input->TakeAdvancedControls());
         Place(keys, pages.pointer->AdvancedControls());
         Place(keys, pages.hotkeys, 1);
     }
-    auto* compat = page(Text("실행 · 호환성", "Compatibility"), "navCompatibility");
+    auto* compat = page(QCoreApplication::translate("SettingsView", "Compatibility"), "navCompatibility");
     left->addStretch();
-    left->addWidget(Note(global ? Text("공통값은 두 기종에 적용", "Global values are shared")
-                                : Text("변경한 항목만 개별 적용", "Only overridden values apply")));
-    auto* tools = Button(Text("관리 도구  ···", "Manage  ···"), QStringLiteral("settingsTools"));
+    left->addWidget(Note(global ? QCoreApplication::translate("SettingsView", "Global values are shared")
+                                : QCoreApplication::translate("SettingsView", "Only overridden values apply")));
+    auto* tools = Button(QCoreApplication::translate("SettingsView", "Manage  ···"), QStringLiteral("settingsTools"));
     tools->setCheckable(true);
     left->addWidget(tools);
     auto* menu = new QMenu(tools);
@@ -434,34 +419,34 @@ QWidget* BuildSettingsView(QDialog& dialog, const SettingsPages& pages) {
     });
     navigation->button(0)->setChecked(true);
 
-    auto* language = Section(system, Text("시스템", "System"));
+    auto* language = Section(system, QCoreApplication::translate("SettingsView", "System"));
     if (pages.users) {
-        auto* user = Button(Text("저장 데이터 사용자 선택  ›", "Select save data user  ›"),
+        auto* user = Button(QCoreApplication::translate("SettingsView", "Select save data user  ›"),
                             QStringLiteral("selectProfile"));
         language->addWidget(user);
         QObject::connect(user, &QPushButton::clicked, root, [show_tool, users = pages.users] {
             show_tool(users);
         });
     }
-    Move(language, pages.system, "language_index", Text("게임 언어", "Game language"));
-    Move(language, pages.system, "region_index", Text("게임 지역", "Game region"));
+    Move(language, pages.system, "language_index", QCoreApplication::translate("SettingsView", "Game language"));
+    Move(language, pages.system, "region_index", QCoreApplication::translate("SettingsView", "Game region"));
     Place(language, pages.system.findChild<QLabel*>(QStringLiteral("label_warn_invalid_locale")));
-    auto* audio = Section(system, Text("소리", "Audio"));
-    Move(audio, pages.audio, "output_device", Text("출력 장치", "Output device"));
-    Move(audio, pages.audio, "volume", Text("음량", "Volume"));
-    Move(audio, pages.audio, "audio_muted", Text("음소거", "Mute"));
+    auto* audio = Section(system, QCoreApplication::translate("SettingsView", "Audio"));
+    Move(audio, pages.audio, "output_device", QCoreApplication::translate("SettingsView", "Output device"));
+    Move(audio, pages.audio, "volume", QCoreApplication::translate("SettingsView", "Volume"));
+    Move(audio, pages.audio, "audio_muted", QCoreApplication::translate("SettingsView", "Mute"));
     if (pages.general) {
-        auto* window = Section(system, Text("앱 공통", "Application"));
+        auto* window = Section(system, QCoreApplication::translate("SettingsView", "Application"));
         Move(window, *pages.general, "pauseWhenInBackground",
-             Text("다른 창 사용 시 일시정지", "Pause in background"));
+             QCoreApplication::translate("SettingsView", "Pause in background"));
         Move(window, pages.audio, "muteWhenInBackground",
-             Text("다른 창 사용 시 음소거", "Mute in background"));
-        Move(window, *pages.general, "confirmStop", Text("게임 종료 전 확인", "Confirm before stopping"));
+             QCoreApplication::translate("SettingsView", "Mute in background"));
+        Move(window, *pages.general, "confirmStop", QCoreApplication::translate("SettingsView", "Confirm before stopping"));
     }
     system->addStretch();
 
     SetUpDisplay(basic, detail, compat, pages, second, backend);
-    auto* more = Button(Text("그래픽 고급 설정  ›", "Advanced graphics  ›"),
+    auto* more = Button(QCoreApplication::translate("SettingsView", "Advanced graphics  ›"),
                         QStringLiteral("openGraphics"));
     basic->addWidget(more, 0, Qt::AlignRight);
     QObject::connect(more, &QPushButton::clicked, graphics_button, &QAbstractButton::click);
@@ -481,10 +466,10 @@ QWidget* BuildSettingsView(QDialog& dialog, const SettingsPages& pages) {
     QObject::connect(&pages.advanced, &ConfigureGraphicsAdvanced::FrameTargetValidityChanged,
                      root, validate);
     validate(pages.advanced.CanApply());
-    buttons->button(QDialogButtonBox::Ok)->setText(Text("확인", "OK"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(Text("취소", "Cancel"));
+    buttons->button(QDialogButtonBox::Ok)->setText(QCoreApplication::translate("SettingsView", "OK"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QCoreApplication::translate("SettingsView", "Cancel"));
     if (auto* apply = buttons->button(QDialogButtonBox::Apply)) {
-        apply->setText(Text("적용", "Apply"));
+        apply->setText(QCoreApplication::translate("SettingsView", "Apply"));
     }
     // The app stylesheet takes effect at polish time, after this view is constructed.
     const bool dark = UISettings::IsDarkTheme();

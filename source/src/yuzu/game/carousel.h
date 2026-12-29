@@ -4,7 +4,6 @@
 #pragma once
 
 #include <QListView>
-#include <QString>
 
 class GameCard;
 class GameListModel;
@@ -17,7 +16,6 @@ public:
     explicit GameCarousel(QWidget* parent = nullptr);
 
     void SetModel(GameListModel* model);
-    void ApplyFilter(const QString& edit_filter_text, GameListModel* model);
     void UpdateIconSize();
 
     QModelIndex indexAt(const QPoint& point) const override;

@@ -198,14 +198,8 @@ size_t AppendStringToFile(const std::filesystem::path& path, FileType type,
 
 IOFile::IOFile() = default;
 
-IOFile::IOFile(const std::string& path, FileAccessMode mode, FileType type, FileShareFlag flag) {
-#ifdef _WIN32
-    // VFS narrow paths are UTF-8, not the Windows active code page.
-    Open(fs::path{ToU8String(path)}, mode, type, flag);
-#else
-    Open(path, mode, type, flag);
-#endif
-}
+IOFile::IOFile(const std::string& path, FileAccessMode mode, FileType type, FileShareFlag flag)
+    : IOFile(std::string_view{path}, mode, type, flag) {}
 
 IOFile::IOFile(std::string_view path, FileAccessMode mode, FileType type, FileShareFlag flag) {
 #ifdef _WIN32

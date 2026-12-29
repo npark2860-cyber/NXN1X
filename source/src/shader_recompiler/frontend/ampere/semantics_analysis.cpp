@@ -51,6 +51,14 @@ struct Decoded {
 
 using FindingSet = std::set<std::pair<u32, Reason>>;
 
+/// The instruction a block's end tests or carries out.
+[[nodiscard]] u32 ControlOf(const Block& block) noexcept {
+    if (block.decided_by != Block::None) {
+        return block.decided_by;
+    }
+    return block.is_virtual ? block.begin.value : Block::None;
+}
+
 constexpr u8 ClassBit(MemoryClass memory) noexcept {
     return static_cast<u8>(1U << static_cast<u32>(memory));
 }
@@ -395,14 +403,6 @@ private:
         CheckMemory(index, state, current.effects);
         Produce(index, state);
         MarkStale(state, current.operands.writes);
-    }
-
-    /// The instruction a block's end tests or carries out.
-    [[nodiscard]] static u32 ControlOf(const Block& block) noexcept {
-        if (block.decided_by != Block::None) {
-            return block.decided_by;
-        }
-        return block.is_virtual ? block.begin.value : Block::None;
     }
 
     /// A transfer that runs: its waits and what it reads.
@@ -1192,14 +1192,6 @@ private:
             census->uniform_reads_in_run += static_cast<u32>((shared & state.own).count());
             census->uniform_reads_past_transfer += static_cast<u32>((shared & state.own & state.carried).count());
         }
-    }
-
-    /// The instruction a block's end tests or carries out.
-    [[nodiscard]] static u32 ControlOf(const Block& block) noexcept {
-        if (block.decided_by != Block::None) {
-            return block.decided_by;
-        }
-        return block.is_virtual ? block.begin.value : Block::None;
     }
 
     void Process(const Block& block) {

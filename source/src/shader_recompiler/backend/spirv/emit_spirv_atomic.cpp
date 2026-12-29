@@ -47,16 +47,10 @@ Id StoragePointer(EmitContext& ctx, const StorageTypeDefinition& type_def,
     return ctx.OpAccessChain(type_def.element, ssbo, ctx.u32_zero_value, index);
 }
 
-std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
-    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Device))};
-    const Id semantics{ctx.u32_zero_value};
-    return {scope, semantics};
-}
-
 Id SharedAtomicU32(EmitContext& ctx, Id offset, Id value,
                    Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const Id pointer{SharedPointer(ctx, offset)};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const auto [scope, semantics]{ctx.AtomicArgs()};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
 }
 
@@ -64,7 +58,7 @@ Id StorageAtomicU32(EmitContext& ctx, const IR::Value& binding, const IR::Value&
                     Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const Id pointer{StoragePointer(ctx, ctx.storage_types.U32, &StorageDefinitions::U32, binding,
                                     offset, sizeof(u32))};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const auto [scope, semantics]{ctx.AtomicArgs()};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
 }
 
@@ -79,7 +73,7 @@ Id StorageAtomicU64(EmitContext& ctx, const IR::Value& binding, const IR::Value&
     if (ctx.profile.support_int64_atomics) {
         const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
                                         binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
+        const auto [scope, semantics]{ctx.AtomicArgs()};
         return (ctx.*atomic_func)(ctx.U64, pointer, scope, semantics, value);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
@@ -162,7 +156,7 @@ Id EmitSharedAtomicExchange64(EmitContext& ctx, Id offset, Id value) {
         const Id index{ctx.OpShiftRightArithmetic(ctx.U32[1], offset, shift_id)};
         const Id pointer{
             ctx.OpAccessChain(ctx.shared_u64, ctx.shared_memory_u64, ctx.u32_zero_value, index)};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
+        const auto [scope, semantics]{ctx.AtomicArgs()};
         return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");
@@ -252,7 +246,7 @@ Id EmitStorageAtomicCompareExchange32(EmitContext& ctx, const IR::Value& binding
                                       const IR::Value& offset, Id comparator, Id value) {
     const Id pointer{StoragePointer(ctx, ctx.storage_types.U32, &StorageDefinitions::U32, binding,
                                     offset, sizeof(u32))};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const auto [scope, semantics]{ctx.AtomicArgs()};
     return ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, semantics, semantics, value,
                                        comparator);
 }
@@ -310,7 +304,7 @@ Id EmitStorageAtomicExchange64(EmitContext& ctx, const IR::Value& binding, const
     if (ctx.profile.support_int64_atomics) {
         const Id pointer{StoragePointer(ctx, ctx.storage_types.U64, &StorageDefinitions::U64,
                                         binding, offset, sizeof(u64))};
-        const auto [scope, semantics]{AtomicArgs(ctx)};
+        const auto [scope, semantics]{ctx.AtomicArgs()};
         return ctx.OpAtomicExchange(ctx.U64, pointer, scope, semantics, value);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 atomics not supported, fallback to non-atomic");

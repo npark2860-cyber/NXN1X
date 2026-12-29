@@ -26,18 +26,12 @@ Id Image(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index) {
     }
 }
 
-std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
-    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Device))};
-    const Id semantics{ctx.u32_zero_value};
-    return {scope, semantics};
-}
-
 Id ImageAtomicU32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id value,
                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
     const Id image{Image(ctx, info, index)};
     const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, image, coords, ctx.Const(0U))};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const auto [scope, semantics]{ctx.AtomicArgs()};
     return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
 }
 } // Anonymous namespace
@@ -76,7 +70,7 @@ Id EmitImageAtomicUMax64(EmitContext& ctx, IR::Inst* inst, const IR::Value& inde
     const Id image{Image(ctx, inst->Flags<IR::TextureInstInfo>(), index)};
     const Id pointer_type{ctx.TypePointer(spv::StorageClass::Image, ctx.U64)};
     const Id pointer{ctx.OpImageTexelPointer(pointer_type, image, coords, ctx.u32_zero_value)};
-    const auto [scope, semantics]{AtomicArgs(ctx)};
+    const auto [scope, semantics]{ctx.AtomicArgs()};
     return ctx.OpAtomicUMax(ctx.U64, pointer, scope, semantics, value);
 }
 

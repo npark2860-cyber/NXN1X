@@ -153,11 +153,7 @@ void ConfigurePerGameAddons::InstallMods(const QStringList& mods) {
         QtCommon::Frontend::Information(tr("Mod Install Succeeded"),
                                         tr("Successfully installed all mods."));
 
-        item_model->removeRows(0, item_model->rowCount());
-        list_items.clear();
-        LoadConfiguration();
-
-        UISettings::values.is_game_list_reload_pending.exchange(true);
+        ReloadAfterModChange();
     } else {
         QtCommon::Frontend::Critical(
             tr("Mod Install Failed"),
@@ -243,11 +239,7 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
     QtCommon::Frontend::Information(tr("Successfully deleted"),
                                     tr("Successfully deleted all selected mods."));
 
-    item_model->removeRows(0, item_model->rowCount());
-    list_items.clear();
-    LoadConfiguration();
-
-    UISettings::values.is_game_list_reload_pending.exchange(true);
+    ReloadAfterModChange();
 }
 
 void ConfigurePerGameAddons::showContextMenu(const QPoint& pos) {
@@ -290,6 +282,11 @@ void ConfigurePerGameAddons::changeEvent(QEvent* event) {
 
 void ConfigurePerGameAddons::RetranslateUI() {
     ui->retranslateUi(this);
+}
+
+void ConfigurePerGameAddons::ReloadAfterModChange() {
+    LoadConfiguration();
+    UISettings::values.is_game_list_reload_pending.exchange(true);
 }
 
 void ConfigurePerGameAddons::LoadConfiguration() {

@@ -23,7 +23,7 @@ import amp_forms
 LOG = logging.getLogger("amp_rejects")
 
 SCHEMA_VERSION = 1
-AMPERE_DIR = amp_forms.REPO_ROOT / "source/src/shader_recompiler/frontend/ampere"
+AMPERE_DIR = amp_forms.AMPERE_DIR
 DEFAULT_SOURCES = (AMPERE_DIR / "lower_to_maxwell.h", AMPERE_DIR / "geometry_exit.h")
 
 _STRING = re.compile(r'"((?:\\.|[^"\\])*)"')

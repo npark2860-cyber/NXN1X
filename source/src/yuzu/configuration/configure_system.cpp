@@ -141,10 +141,6 @@ void ConfigureSystem::Setup(const ConfigurationShared::Builder& builder) {
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         // Keep track of the region_index (and language_index) combobox to validate the selected
         // settings

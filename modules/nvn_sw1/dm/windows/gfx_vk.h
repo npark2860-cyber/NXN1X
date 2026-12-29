@@ -19,6 +19,7 @@ const uint8_t *vk_drawdiff_scratch(VkBuffer buffer, uint64_t offset, uint64_t si
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <time.h>
 #include <limits.h>   // (S1d (parallel recording): INT_MIN, the dry pass's "no slot named")
 #include "dm.h"
 #include "nvn_obj.h"
@@ -28,6 +29,17 @@ const uint8_t *vk_drawdiff_scratch(VkBuffer buffer, uint64_t offset, uint64_t si
 #include "nvn_memory_content.h"
 #include "nvnh_policy.h"
 #endif
+
+static inline uint64_t vk_monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+// NVN NEVER through ALWAYS are numbered 1..8, Vulkan uses the same order starting at 0.
+static inline VkCompareOp vk_compare_op(unsigned func) {
+    return func >= 1 && func <= 8 ? (VkCompareOp)(func - 1) : VK_COMPARE_OP_ALWAYS;
+}
 
 // Foundation F0: NVN2-only observation; never changes resource/sync decisions.
 int vk_f0_enabled(void);

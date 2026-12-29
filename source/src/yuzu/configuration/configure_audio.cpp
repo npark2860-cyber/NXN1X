@@ -64,10 +64,6 @@ void ConfigureAudio::Setup(const ConfigurationShared::Builder& builder) {
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         hold.emplace(std::pair{setting->Id(), widget});
 

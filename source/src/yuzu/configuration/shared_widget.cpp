@@ -806,15 +806,13 @@ Widget* Builder::BuildWidget(Settings::BasicSetting* setting,
         return nullptr;
     }
 
-    return new Widget(setting, *translations, *combobox_translations, parent, runtime_lock,
-                      apply_funcs, request, managed, multiplier, other_setting, suffix);
-}
-
-Widget* Builder::BuildWidget(Settings::BasicSetting* setting,
-                             std::vector<std::function<void(bool)>>& apply_funcs,
-                             Settings::BasicSetting* other_setting, RequestType request,
-                             const QString& suffix) const {
-    return BuildWidget(setting, apply_funcs, request, true, 1.0f, other_setting, suffix);
+    auto* widget = new Widget(setting, *translations, *combobox_translations, parent, runtime_lock,
+                              apply_funcs, request, managed, multiplier, other_setting, suffix);
+    if (!widget->Valid()) {
+        widget->deleteLater();
+        return nullptr;
+    }
+    return widget;
 }
 
 const ComboboxTranslationMap& Builder::ComboboxTranslations() const {

@@ -14,12 +14,11 @@
 #include <QStandardItemModel>
 #include <QTreeView>
 #include <QVBoxLayout>
-#include "common/fs/path_util.h"
 #include "common/string_util.h"
-#include "core/constants.h"
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "yuzu/applets/qt_profile_select.h"
+#include "yuzu/configuration/system/new_user_dialog.h"
 #include "yuzu/main_window.h"
 #include "yuzu/util/controller_navigation.h"
 
@@ -29,25 +28,6 @@ QString FormatUserEntryText(const QString& username, Common::UUID uuid) {
                "%1\n%2", "%1 is the profile username, %2 is the formatted UUID (e.g. "
                          "00112233-4455-6677-8899-AABBCCDDEEFF))")
         .arg(username, QString::fromStdString(uuid.FormattedString()));
-}
-
-QString GetImagePath(Common::UUID uuid) {
-    const auto path =
-        Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        fmt::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
-    return QString::fromStdString(Common::FS::PathToUTF8String(path));
-}
-
-QPixmap GetIcon(Common::UUID uuid) {
-    QPixmap icon{GetImagePath(uuid)};
-
-    if (!icon) {
-        icon.fill(Qt::black);
-        icon.loadFromData(Core::Constants::ACCOUNT_BACKUP_JPEG.data(),
-                          static_cast<u32>(Core::Constants::ACCOUNT_BACKUP_JPEG.size()));
-    }
-
-    return icon.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 } // Anonymous namespace
 
@@ -119,7 +99,8 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
             reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
 
         list_items.push_back(QList<QStandardItem*>{new QStandardItem{
-            GetIcon(user), FormatUserEntryText(QString::fromStdString(username), user)}});
+            NewUserDialog::GetIcon(user),
+            FormatUserEntryText(QString::fromStdString(username), user)}});
     }
 
     for (const auto& item : list_items)

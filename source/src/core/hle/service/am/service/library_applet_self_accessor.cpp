@@ -40,6 +40,13 @@ AppletIdentityInfo GetCallerIdentity(Applet& applet) {
     }
 }
 
+LibraryAppletInfo MakeLibraryAppletInfo(const Applet& applet) {
+    return {
+        .applet_id = applet.applet_id,
+        .library_applet_mode = applet.library_applet_mode,
+    };
+}
+
 } // namespace
 
 ILibraryAppletSelfAccessor::ILibraryAppletSelfAccessor(Core::System& system_,
@@ -130,10 +137,7 @@ Result ILibraryAppletSelfAccessor::GetPopInteractiveInDataEvent(
 Result ILibraryAppletSelfAccessor::GetLibraryAppletInfo(
     Out<LibraryAppletInfo> out_library_applet_info) {
     LOG_INFO(Service_AM, "called");
-    *out_library_applet_info = {
-        .applet_id = m_applet->applet_id,
-        .library_applet_mode = m_applet->library_applet_mode,
-    };
+    *out_library_applet_info = MakeLibraryAppletInfo(*m_applet);
     R_SUCCEED();
 }
 
@@ -322,10 +326,7 @@ Result ILibraryAppletSelfAccessor::ShouldSetGpuTimeSliceManually(
 Result ILibraryAppletSelfAccessor::GetLibraryAppletInfoEx(
     Out<LibraryAppletInfo> out_library_applet_info) {
     LOG_INFO(Service_AM, "called");
-    *out_library_applet_info = {
-        .applet_id = m_applet->applet_id,
-        .library_applet_mode = m_applet->library_applet_mode,
-    };
+    *out_library_applet_info = MakeLibraryAppletInfo(*m_applet);
     R_SUCCEED();
 }
 

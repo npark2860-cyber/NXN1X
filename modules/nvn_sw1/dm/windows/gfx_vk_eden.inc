@@ -442,7 +442,7 @@ static VkPipeline eden_live_pipe(eden_pipe *e) {   // quickpipe: the pipeline a 
 }
 static int eden_ready_w(eden_pipe *e, int wait) {   // wait: 1 wait (or quickpipe), 0 a draw left out if not built, -1 only ask (csskip; not counted)
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) return 1;
-    uint64_t t0 = tnow();
+    uint64_t t0 = vk_monotonic_ns();
     const int skip = wait <= 0;
     if (wait > 0) __atomic_add_fetch(&g_eden_wait_kept, 1, __ATOMIC_RELAXED);
     nvn_eden_pipeline_info pi; memset(&pi, 0, sizeof pi);
@@ -456,7 +456,7 @@ static int eden_ready_w(eden_pipe *e, int wait) {   // wait: 1 wait (or quickpip
         else VKRED_ONCE(160, "an Eden pipeline was not built in 10 s: its draws are skipped");
         return 0;
     }
-    __atomic_add_fetch(&g_eden_wait_ns, tnow() - t0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_eden_wait_ns, vk_monotonic_ns() - t0, __ATOMIC_RELAXED);
     if (!pi.pipeline) { VKRED_ONCE(161, "an Eden pipeline failed to build: its draws are skipped"); return 0; }
     if (pi.num_entries > EDEN_MAXE) { VKRED_ONCE(162, "an Eden pipeline has %u descriptors (more than %d): its draws are skipped", pi.num_entries, EDEN_MAXE); return 0; }
     if (pi.entry_size != sizeof(eden_entry)) { VKRED_ONCE(163, "Eden's descriptor entry is %u bytes, not %zu: its draws are skipped", pi.entry_size, sizeof(eden_entry)); return 0; }
@@ -505,20 +505,20 @@ static void csskip_ready_line(eden_pipe *e, uint64_t key) {
     const uint64_t pf = __atomic_load_n(&e->cs_first_pf, __ATOMIC_RELAXED), ns = __atomic_load_n(&e->cs_first_ns, __ATOMIC_RELAXED);
     VKLOG("csskip: compute shader %016llx ready: its dispatches came back at present %llu after %llu left out from present %llu (%llu presents, %.1f ms while it compiled)",
           (unsigned long long)key, (unsigned long long)g_tex_frame, (unsigned long long)__atomic_load_n(&e->cs_left, __ATOMIC_RELAXED), (unsigned long long)pf,
-          (unsigned long long)(g_tex_frame - pf), ns ? (double)(tnow() - ns) * 1e-6 : 0.0);
+          (unsigned long long)(g_tex_frame - pf), ns ? (double)(vk_monotonic_ns() - ns) * 1e-6 : 0.0);
 }
 static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatch's pipeline is built; 0: it is left out
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) { csskip_ready_line(e, key); return 1; }
     if (!csskip_on()) return eden_ready_w(e, 1);
     if (eden_ready_w(e, -1)) { csskip_ready_line(e, key); return 1; }
     if (!__atomic_exchange_n(&e->cs_first, 1, __ATOMIC_ACQ_REL)) {
-        const uint64_t t0 = tnow();
-        while (tnow() - t0 < CSSKIP_WAIT_NS) {
+        const uint64_t t0 = vk_monotonic_ns();
+        while (vk_monotonic_ns() - t0 < CSSKIP_WAIT_NS) {
             usleep(200);
             if (eden_ready_w(e, -1)) return 1;
         }
         __atomic_store_n(&e->cs_first_pf, g_tex_frame, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->cs_first_ns, tnow(), __ATOMIC_RELAXED);
+        __atomic_store_n(&e->cs_first_ns, vk_monotonic_ns(), __ATOMIC_RELAXED);
     }
     static uint64_t all;
     const uint64_t n = __atomic_add_fetch(&all, 1, __ATOMIC_RELAXED);
@@ -669,8 +669,8 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
     if (!e) {
         pthread_mutex_lock(&g_eden_mu); e = nvn_hm_get(&g_eden_gp, &k); pthread_mutex_unlock(&g_eden_mu);
         if (!e) {
-            uint64_t t80 = tnow(); nvn_eden_pipeline *p = nvn_eden_graphics_pipeline(k.sh, d, &g_eden_q);   // s21: the real draw state
-            __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, tnow() - t80, __ATOMIC_RELAXED);
+            uint64_t t80 = vk_monotonic_ns(); nvn_eden_pipeline *p = nvn_eden_graphics_pipeline(k.sh, d, &g_eden_q);   // s21: the real draw state
+            __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, vk_monotonic_ns() - t80, __ATOMIC_RELAXED);
             int made = 0; e = eden_pipe_put(&k, p, &made);   // S1c (parallel recording): get-or-insert (the entry another thread put meanwhile, if any)
             if (made && e == (void *)1) pfail_log(prim, d);   // pfail
             if (made) __atomic_add_fetch(&g_vkst.pipes_built, 1, __ATOMIC_RELAXED);
@@ -697,8 +697,8 @@ static eden_pipe *eden_compute(vkshader_t *cs) {
                 LOG("[nvn] [vk] first_store probe: compute shader %016llx (Eden hash %016llx): IR %s", (unsigned long long)cs->key, (unsigned long long)nvn_eden_shader_hash(cs->eden),
                     ok ? "written to the log folder's nvn2_ir_<key>.txt" : "NOT written");
             } }
-        uint64_t t80 = tnow(); nvn_eden_pipeline *p = nvn_eden_compute_pipeline(cs->eden, &g_eden_q);
-        __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, tnow() - t80, __ATOMIC_RELAXED);
+        uint64_t t80 = vk_monotonic_ns(); nvn_eden_pipeline *p = nvn_eden_compute_pipeline(cs->eden, &g_eden_q);
+        __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, vk_monotonic_ns() - t80, __ATOMIC_RELAXED);
         // S1c (parallel recording): get-or-insert in one hold (as eden_pipe_put): a thread that missed the same shader meanwhile put its entry first, this one takes it
         pthread_mutex_lock(&g_eden_mu);
         e = nvn_hm_get(&g_eden_cp, &cs->eden);
@@ -1658,7 +1658,7 @@ static void xprobe_take(vkimg_t *im) {
     const int which = im->w == 3 && im->h == 1 && im->fmt == VK_FORMAT_R16_SFLOAT ? 0 : im->w == 16 && im->h == 16 && im->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : -1;
     if (which < 0) return;
     xprobe_poll();
-    const uint64_t now = tnow(); if (g_xprobe[which].b || now - g_xprobe_t[which] < 2000000000ull) return; g_xprobe_t[which] = now;
+    const uint64_t now = vk_monotonic_ns(); if (g_xprobe[which].b || now - g_xprobe_t[which] < 2000000000ull) return; g_xprobe_t[which] = now;
     xprobe_t *d = &g_xprobe[which]; const VkDeviceSize n = (VkDeviceSize)im->w * im->h * (which ? 8 : 2);
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
     if (vkCreateBuffer(V.dev, &bci, NULL, &d->b) != VK_SUCCESS) { d->b = VK_NULL_HANDLE; return; }

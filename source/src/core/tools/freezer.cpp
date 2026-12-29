@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/assert.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -15,6 +16,10 @@ namespace Tools {
 namespace {
 
 constexpr auto memory_freezer_ns = std::chrono::nanoseconds{1000000000 / 60};
+
+auto FindEntry(auto& entries, VAddr address) {
+    return std::ranges::find(entries, address, &Freezer::Entry::address);
+}
 
 u64 MemoryReadWidth(Core::Memory::Memory& memory, u32 width, VAddr addr) {
     switch (width) {
@@ -113,13 +118,13 @@ void Freezer::Unfreeze(VAddr address) {
 bool Freezer::IsFrozen(VAddr address) const {
     std::scoped_lock lock{entries_mutex};
 
-    return FindEntry(address) != entries.cend();
+    return FindEntry(entries, address) != entries.cend();
 }
 
 void Freezer::SetFrozenValue(VAddr address, u64 value) {
     std::scoped_lock lock{entries_mutex};
 
-    const auto iter = FindEntry(address);
+    const auto iter = FindEntry(entries, address);
 
     if (iter == entries.cend()) {
         LOG_ERROR(Common_Memory,
@@ -136,7 +141,7 @@ void Freezer::SetFrozenValue(VAddr address, u64 value) {
 std::optional<Freezer::Entry> Freezer::GetEntry(VAddr address) const {
     std::scoped_lock lock{entries_mutex};
 
-    const auto iter = FindEntry(address);
+    const auto iter = FindEntry(entries, address);
 
     if (iter == entries.cend()) {
         return std::nullopt;
@@ -149,16 +154,6 @@ std::vector<Freezer::Entry> Freezer::GetEntries() const {
     std::scoped_lock lock{entries_mutex};
 
     return entries;
-}
-
-Freezer::Entries::iterator Freezer::FindEntry(VAddr address) {
-    return std::find_if(entries.begin(), entries.end(),
-                        [address](const Entry& entry) { return entry.address == address; });
-}
-
-Freezer::Entries::const_iterator Freezer::FindEntry(VAddr address) const {
-    return std::find_if(entries.begin(), entries.end(),
-                        [address](const Entry& entry) { return entry.address == address; });
 }
 
 void Freezer::FrameCallback(std::chrono::nanoseconds ns_late) {

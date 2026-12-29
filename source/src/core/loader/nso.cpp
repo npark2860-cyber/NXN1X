@@ -18,6 +18,7 @@
 #include <openssl/evp.h>
 #include <vector>
 
+#include "common/alignment.h"
 #include "common/cityhash.h"
 #include "common/common_funcs.h"
 #include "common/dlss_fg_setting.h"
@@ -51,6 +52,9 @@
 #endif
 
 namespace Loader {
+
+using Core::Memory::YUZU_PAGESIZE;
+
 namespace {
 struct MODHeader {
     u32_le magic;
@@ -63,9 +67,6 @@ struct MODHeader {
 };
 static_assert(sizeof(MODHeader) == 0x1c, "MODHeader has incorrect size.");
 
-constexpr u32 PageAlignSize(u32 size) {
-    return static_cast<u32>((size + Core::Memory::YUZU_PAGEMASK) & ~Core::Memory::YUZU_PAGEMASK);
-}
 } // Anonymous namespace
 
 bool NSOHeader::IsSegmentCompressed(size_t segment_num) const {
@@ -109,7 +110,7 @@ bool PatchOriginsQueueNotify(std::span<u8> image, const NSOHeader& header) {
         0xd4, 0x11, 0xeb, 0x5d, 0x1f, 0x72, 0xaf, 0xc4, 0x03, 0x69,
         0x1b, 0xce, 0x82, 0x56, 0xad, 0xe8, 0x3c, 0xec, 0x3d, 0xc3};
     constexpr u32 Stub = 0x1b628a0;
-    constexpr u32 Limit = PageAlignSize(Stub);
+    constexpr u32 Limit = Common::AlignUp<u32>(Stub, YUZU_PAGESIZE);
     const auto& text = header.segments[0];
     // Include the executable padding, worker layout and import veneers in the
     // same check on both NCE passes. Leave modified or incompatible images alone.
@@ -293,11 +294,12 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     }
 
     codeset.DataSegment().size += nso_header.segments[2].bss_size;
-    u32 image_size = PageAlignSize(u32(codeset.memory.size()) + nso_header.segments[2].bss_size);
+    u32 image_size = Common::AlignUp<u32>(
+        u32(codeset.memory.size()) + nso_header.segments[2].bss_size, YUZU_PAGESIZE);
     codeset.memory.resize(image_size);
 
     for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
-        codeset.segments[i].size = PageAlignSize(codeset.segments[i].size);
+        codeset.segments[i].size = Common::AlignUp<u32>(codeset.segments[i].size, YUZU_PAGESIZE);
     }
 
     // titleplan (NCE_CLEANUP_REVIEW.md 1, "structural hazard"): the planning pass (load_into_process false, which runs PatchText) has no program ID yet,
@@ -404,8 +406,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         const char* const fe_env = std::getenv("NXN1X_FE_60FPS");
         const bool fe_on = !(fe_env && fe_env[0] == '0');
         const auto& text = nso_header.segments[0];
-        const u64 stub_limit = (std::min)(static_cast<u64>(text.location) + PageAlignSize(text.size),
-                                          static_cast<u64>(nso_header.segments[1].location));
+        const u64 stub_limit =
+            (std::min)(static_cast<u64>(text.location) + Common::AlignUp<u32>(text.size, YUZU_PAGESIZE),
+                       static_cast<u64>(nso_header.segments[1].location));
         std::span<u8> img_span{codeset.memory.data() + module_start, codeset.memory.size() - module_start};
         const auto fe = ApplyFortuneWeave60FpsPatch(img_span, text.location, text.size, stub_limit,
                                                     nso_header.segments[2].location, fe_on);
@@ -667,7 +670,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             return 0x90000000U | ((imm & 3) << 29) | ((imm >> 2) << 5) | r;
         };
         const u64 stub = (static_cast<u64>(text.location) + text.size + 3) & ~u64{3};
-        const u64 stub_limit = (std::min)(static_cast<u64>(text.location) + PageAlignSize(text.size), static_cast<u64>(nso_header.segments[1].location));
+        const u64 stub_limit =
+            (std::min)(static_cast<u64>(text.location) + Common::AlignUp<u32>(text.size, YUZU_PAGESIZE),
+                       static_cast<u64>(nso_header.segments[1].location));
         const u64 state = (stub + StubBytes + 15) & ~u64{15};   // in the padding, after the stubs
         int sites_ok = std::equal(Build.begin(), Build.end(), nso_header.build_id.begin()) && rd(Controller) == 0xAA1303E0U;
         for (size_t i = 0; i < Clocks.size(); ++i) {
@@ -810,7 +815,9 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             return 0x90000000U | ((imm & 3) << 29) | ((imm >> 2) << 5) | r;
         };
         const u64 stub = (static_cast<u64>(text.location) + text.size + 3) & ~u64{3};
-        const u64 stub_limit = (std::min)(static_cast<u64>(text.location) + PageAlignSize(text.size), static_cast<u64>(nso_header.segments[1].location));
+        const u64 stub_limit =
+            (std::min)(static_cast<u64>(text.location) + Common::AlignUp<u32>(text.size, YUZU_PAGESIZE),
+                       static_cast<u64>(nso_header.segments[1].location));
         const u64 state = (stub + StubBytes + 15) & ~u64{15};
         const bool site_ok = std::equal(Build.begin(), Build.end(), nso_header.build_id.begin()) && Site + 4 <= text.location + text.size && rd(Site) == SiteInsn;
         bool room = state + StateBytes <= stub_limit && (module_start & 0xFFF) == 0;

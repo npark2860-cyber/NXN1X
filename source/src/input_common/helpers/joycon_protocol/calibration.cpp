@@ -173,6 +173,11 @@ u16 CalibrationProtocol::GetYAxisCalibrationValue(std::span<u8> block) const {
     return static_cast<u16>((block[2] << 4) | (block[1] >> 4));
 }
 
+template <typename T>
+static constexpr T ValidateValue(T value, T default_value) {
+    return value == 0 || value == 0xFFF ? default_value : value;
+}
+
 void CalibrationProtocol::ValidateCalibration(JoyStickCalibration& calibration) {
     constexpr u16 DefaultStickCenter{0x800};
     constexpr u16 DefaultStickRange{0x6cc};
@@ -199,26 +204,6 @@ void CalibrationProtocol::ValidateCalibration(MotionCalibration& calibration) {
         sensor.scale = ValidateValue(sensor.scale, DefaultGyroScale);
         sensor.offset = ValidateValue(sensor.offset, DefaultOffset);
     }
-}
-
-u16 CalibrationProtocol::ValidateValue(u16 value, u16 default_value) const {
-    if (value == 0) {
-        return default_value;
-    }
-    if (value == 0xFFF) {
-        return default_value;
-    }
-    return value;
-}
-
-s16 CalibrationProtocol::ValidateValue(s16 value, s16 default_value) const {
-    if (value == 0) {
-        return default_value;
-    }
-    if (value == 0xFFF) {
-        return default_value;
-    }
-    return value;
 }
 
 } // namespace InputCommon::Joycon

@@ -15,8 +15,6 @@
 namespace Shader::Ampere::Emit {
 namespace {
 
-/// The clamp of a shuffle that may read any lane of the warp.
-constexpr u32 LAST_LANE = 31;
 /// Lanes that hold one 8x8 matrix of LDSM: one row address each.
 constexpr u32 LANES_PER_MATRIX = 8;
 /// LDSM count field (72-73): one, two or four matrices; 3 is INVALID3 to nvdisasm.
@@ -70,21 +68,9 @@ constexpr u32 KIND_INFINITY = 2;
 constexpr u32 KIND_NAN = 4;
 constexpr u32 NEGATIVE_KIND_SHIFT = 4;
 
-/// `value` as lane `lane` holds it, read as the existing path's SHFL.IDX with clamp 31 reads it.
-IR::U32 FromLane(IR::IREmitter& ir, const IR::U32& value, const IR::U32& lane) {
-    return ir.ShuffleIndex(value, lane, ir.Imm32(LAST_LANE), ir.Imm32(0));
-}
-
 /// Whether `count` registers from `first` all lie below the zero register.
 bool FitsBelowZeroRegister(u32 first, u32 count) {
     return first + count <= RZ;
-}
-
-/// nvdisasm reads no field of these forms in bits 92-104 and 126-127 and bit 91 makes another
-/// form; the existing path requires them clear.
-void RequireHighBitsClear(Context& c) {
-    c.RequireClear(91, 14, "encoding bits above the modifiers");
-    c.RequireClear(126, 2, "bits above the scheduling fields");
 }
 
 /// The HMMA modifiers nvdisasm names, besides the shape (75): each is a form the existing path

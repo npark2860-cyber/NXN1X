@@ -272,19 +272,15 @@ Patcher::~Patcher() = default;
 
 bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code,
                         std::span<const EntryHook> hooks) {
-    // If we have patched modules but cannot reach the new module, then it needs its own patcher.
+    // A split module owns both patch sections. For a shared post-data section,
+    // check the image span here and the actual branch offsets after planning.
     const size_t image_size = program_image.size();
+    if (mode == PatchMode::Split ||
+        (mode == PatchMode::PostData && image_size > MaxRelativeBranch - total_program_size)) {
+        return false;
+    }
 
     bool use_split = image_size > MaxRelativeBranch;
-    if (total_program_size != 0 && use_split) {
-        return false;
-    }
-    // rangefb: the patch area grows with every module on this patcher, so it counts too
-    const size_t fit_extra = RangeFallbackOn() ? GetSectionSize() + 4_MiB : 0;
-    if (total_program_size != 0 && total_program_size + image_size + fit_extra > MaxRelativeBranch) {
-        return false;
-    }
-
     const size_t initial_post_words = m_patch_instructions.size();
     const size_t initial_pre_words = m_patch_instructions_pre.size();
 
@@ -1065,21 +1061,20 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
                 if (!RangeFallbackOn()) {
                     return use_split && this_offset < MaxRelativeBranch ? PatchTarget::Pre : PatchTarget::Post;
                 }
+                // Trampolines can call the save helper at the start of the buffer
+                // during emission, before module relocations are checked.
+                const size_t post_off = static_cast<size_t>(c.offset());
+                const bool post_buf_ok = post_off + TrampolineRangeHeadroom < MaxRelativeBranch &&
+                                         (!optional_x18 || post_off < MaxPatchBufferOptionalBytes);
                 if (!use_split) {
-                    if (optional_x18 && static_cast<size_t>(c.offset()) >= MaxPatchBufferOptionalBytes) {
-                        return PatchTarget::Fallback;
-                    }
-                    return PatchTarget::Post;
+                    return post_buf_ok ? PatchTarget::Post : PatchTarget::Fallback;
                 }
                 const size_t pre_off = static_cast<size_t>(c_pre.offset());
-                const size_t post_off = static_cast<size_t>(c.offset());
                 const bool pre_buf_ok = pre_off + TrampolineRangeHeadroom < MaxRelativeBranch &&
                                         (!optional_x18 || pre_off < MaxPatchBufferOptionalBytes);
                 if (pre_buf_ok && max_target <= pre_max_offset) {
                     return PatchTarget::Pre;
                 }
-                const bool post_buf_ok = post_off + TrampolineRangeHeadroom < MaxRelativeBranch &&
-                                         (!optional_x18 || post_off < MaxPatchBufferOptionalBytes);
                 const ptrdiff_t post_dist = static_cast<ptrdiff_t>(image_size) + static_cast<ptrdiff_t>(post_off) +
                                             static_cast<ptrdiff_t>(TrampolineRangeHeadroom) -
                                             static_cast<ptrdiff_t>(min_target);

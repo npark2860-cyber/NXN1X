@@ -14,9 +14,6 @@
 namespace Shader::Ampere::Emit {
 namespace {
 
-constexpr u32 WARP_SIZE = 32;
-/// The clamp of a shuffle that may read any lane of the warp.
-constexpr u32 LAST_LANE = 31;
 /// The shuffle operand that Maxwell's translator turns into a quad operation in a fragment
 /// program: segments of four lanes, clamp 3.
 constexpr u32 QUAD_MASK = (28U << 8) | 3U;
@@ -45,14 +42,6 @@ enum class ReduxOperation : u32 {
     Max = 5,
 };
 
-/// nvdisasm reads no field of these forms in bits 92-104 and 126-127 and bit 91 makes another
-/// form; the existing path requires them clear where it checks them, and no corpus instruction
-/// sets any of them.
-void RequireHighBitsClear(Context& c) {
-    c.RequireClear(91, 14, "encoding bits above the modifiers");
-    c.RequireClear(126, 2, "bits above the scheduling fields");
-}
-
 /// A shuffle as Maxwell's translator makes it: the clamp in bits 0-4 of `mask`, the segment mask
 /// in bits 8-12.
 IR::U32 ShuffleResult(IR::IREmitter& ir, ShuffleMode mode, const IR::U32& value,
@@ -70,11 +59,6 @@ IR::U32 ShuffleResult(IR::IREmitter& ir, ShuffleMode mode, const IR::U32& value,
         break;
     }
     return ir.ShuffleButterfly(value, index, clamp, segment_mask);
-}
-
-/// `value` as lane `lane` holds it: the SHFL.IDX the existing path expands MATCH and REDUX into.
-IR::U32 FromLane(IR::IREmitter& ir, const IR::U32& value, const IR::U32& lane) {
-    return ir.ShuffleIndex(value, lane, ir.Imm32(LAST_LANE), ir.Imm32(0));
 }
 
 /// The lanes that run the instruction, one bit each.

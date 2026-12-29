@@ -58,6 +58,13 @@ void PutValue(std::span<u8> buffer, const T& t) {
     std::memcpy(buffer.data(), &t, (std::min)(sizeof(T), buffer.size()));
 }
 
+void BuildSocketResponse(HLERequestContext& ctx, s32 ret, Errno bsd_errno) {
+    IPC::ResponseBuilder rb{ctx, 4};
+    rb.Push(ResultSuccess);
+    rb.Push<s32>(ret);
+    rb.PushEnum(bsd_errno);
+}
+
 } // Anonymous namespace
 
 void BSD::PollWork::Execute(BSD* bsd) {
@@ -96,10 +103,7 @@ void BSD::ConnectWork::Execute(BSD* bsd) {
 }
 
 void BSD::ConnectWork::Response(HLERequestContext& ctx) {
-    IPC::ResponseBuilder rb{ctx, 4};
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(bsd_errno == Errno::SUCCESS ? 0 : -1);
-    rb.PushEnum(bsd_errno);
+    BuildErrnoResponse(ctx, bsd_errno);
 }
 
 void BSD::RecvWork::Execute(BSD* bsd) {
@@ -137,10 +141,7 @@ void BSD::SendWork::Execute(BSD* bsd) {
 }
 
 void BSD::SendWork::Response(HLERequestContext& ctx) {
-    IPC::ResponseBuilder rb{ctx, 4};
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(ret);
-    rb.PushEnum(bsd_errno);
+    BuildSocketResponse(ctx, ret, bsd_errno);
 }
 
 void BSD::SendToWork::Execute(BSD* bsd) {
@@ -148,10 +149,7 @@ void BSD::SendToWork::Execute(BSD* bsd) {
 }
 
 void BSD::SendToWork::Response(HLERequestContext& ctx) {
-    IPC::ResponseBuilder rb{ctx, 4};
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(ret);
-    rb.PushEnum(bsd_errno);
+    BuildSocketResponse(ctx, ret, bsd_errno);
 }
 
 void BSD::RegisterClient(HLERequestContext& ctx) {
@@ -1250,12 +1248,8 @@ bool BSD::IsFileDescriptorValid(s32 fd) const noexcept {
     return true;
 }
 
-void BSD::BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) const noexcept {
-    IPC::ResponseBuilder rb{ctx, 4};
-
-    rb.Push(ResultSuccess);
-    rb.Push<s32>(bsd_errno == Errno::SUCCESS ? 0 : -1);
-    rb.PushEnum(bsd_errno);
+void BSD::BuildErrnoResponse(HLERequestContext& ctx, Errno bsd_errno) noexcept {
+    BuildSocketResponse(ctx, bsd_errno == Errno::SUCCESS ? 0 : -1, bsd_errno);
 }
 
 void BSD::OnProxyPacketReceived(const Network::ProxyPacket& packet) {

@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <io.h>
@@ -67,14 +68,8 @@ int dm_title_default_key(int key) {
     }
 }
 int dm_profile_key(int key) {
-    switch (key) {
-    case 0: return nvnh_opt(NVNH_OPT_TEX_FLUSH_UPLOAD);
-    case 1: return nvnh_opt(NVNH_OPT_TEX_DIRTY_UPLOAD);
-    case 2: return nvnh_opt(NVNH_OPT_RENDER_COND);
-    case 3: return nvnh_opt(NVNH_OPT_S56_RT_WB);
-    case 4: return nvnh_opt(NVNH_OPT_Z4_LINEAR_WB);
-    default: return 0;
-    }
+    // Profile keys cover only the first five entries and default to zero.
+    return key >= 0 && key <= 4 ? dm_title_default_key(key) : 0;
 }
 unsigned long long dm_profile_app_pool(void) {
     const int mb = nvnh_opt(NVNH_OPT_APP_POOL_MB);
@@ -299,15 +294,8 @@ void nvnh_test_alias_end(void) {   // (the views stay mapped: an import or a cop
 // When a game starts, an unhandled-exception filter is set (NCE's vectored handlers still see every fault first; only what nothing handled reaches it). It writes
 // <exe dir>\nxn1x_crash_<pid>.txt: exception, address as module+offset, x0-x30/sp/pc, and a walk of the frame-pointer chain on the faulting thread's stack, then
 // <exe dir>\nxn1x_crash_<pid>.dmp (dbghelp, threads + data segments + memory the registers and stacks point at; not full memory: the guest's views are GBs), and
-// passes the exception on. Placed after the rest of the file so windows.h meets none of it. DM_CRASH_CATCH=0: not set
+// passes the exception on. DM_CRASH_CATCH=0: not set
 #if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 static LPTOP_LEVEL_EXCEPTION_FILTER c1_prev;
 static char c1_dir[MAX_PATH];
 static int c1_mod(uint64_t a, char *s, size_t n) {   // "name+0xoff" for an address in a loaded module

@@ -78,11 +78,6 @@ void RequireRun(Context& c, u32 first, u32 count) {
     }
 }
 
-s32 SignExtend(u32 field, u32 bits) {
-    const u32 sign{1U << (bits - 1)};
-    return static_cast<s32>((field ^ sign) - sign);
-}
-
 /// The uniform register field at `bit` when the form has one.
 std::optional<u32> UniformField(Context& c, bool is_present, u32 bit) {
     if (!is_present) {

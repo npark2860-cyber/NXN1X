@@ -10,8 +10,9 @@ param(
 # dlssmap: runs NXN1X with the recorder on (NXN1X_DLSSMAP, log only), walks the player through a capture with sound cues,
 # then gathers the logs and shader listings and writes the report (tools/dlssmap.py). docs/DLSSMAP.md has the details.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'TraceCapture.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
-$exe = Get-Item -LiteralPath (Join-Path $repo 'build\release\bin\NXN1X.exe')
+$exe = Get-Nxn1xTraceExecutable $repo
 $archive = Join-Path $repo 'logs_dlssmap'
 if (Get-Process -Name NXN1X -ErrorAction SilentlyContinue) {
     throw 'NXN1X가 이미 실행 중입니다. 종료한 뒤 다시 실행하세요. (기록과 로그가 이번 실행의 것이어야 합니다)'
@@ -60,9 +61,7 @@ Write-Host '순서: 살펴볼 장면(카메라를 돌릴 수 있는 플레이 �
 Write-Host "       $Delay 초 뒤 기록이 시작되고, 소리에 맞춰 1번 카메라 회전, 2번 걷기, 3번 캐릭터만 움직이기 순서이고, 소리 사이는 4~5초 이상, 전체는 20초쯤 걸립니다. 긴 소리가 나면 끝입니다."
 Write-Host '       다른 장면에서 Enter를 다시 누르면 한 번 더 기록합니다 (최대 4번). 다 했으면 게임을 종료하세요.'
 Write-Host ''
-$launch = @{ FilePath = $exe.FullName; WorkingDirectory = $repo; PassThru = $true }
-if ($Game) { $launch.ArgumentList = '"' + $Game + '"' }
-$process = Start-Process @launch
+$process = Start-Nxn1xTraceProcess $exe $repo $Game
 
 $phase = ''
 $sets = 0
@@ -113,13 +112,8 @@ while (-not $process.HasExited) {
     Start-Sleep -Milliseconds 100
 }
 
-$portable = Join-Path $exe.DirectoryName 'user'
-$logDir = if (Test-Path -LiteralPath $portable -PathType Container) { Join-Path $portable 'log' } else { Join-Path $env:APPDATA 'NXN1X\log' }
 $since = $now.ToUniversalTime()
-$appLog = Get-Item -LiteralPath (Join-Path $logDir 'nxn1x_log.txt') -ErrorAction SilentlyContinue
-if ($appLog -and $appLog.LastWriteTimeUtc -ge $since) {
-    Copy-Item -LiteralPath $appLog.FullName -Destination (Join-Path $dir 'nxn1x_log.txt')
-}
+$logDir = Copy-Nxn1xTraceLog $exe $since $dir
 $listings = @(Get-ChildItem -LiteralPath $logDir -File -Filter 'nvn2_ir_*.txt' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -ge $since })
 foreach ($listing in $listings) {
     Copy-Item -LiteralPath $listing.FullName -Destination (Join-Path $dir $listing.Name)
@@ -134,29 +128,14 @@ if (-not (Test-Path -LiteralPath $trace)) {
 }
 Write-Host ("기록 {0:N1} MB, 셰이더 목록 {1}개, 수동 기록 {2}번" -f ((Get-Item -LiteralPath $trace).Length / 1MB), $listings.Count, $sets)
 
-$python = $null
-$pythonArgs = @()
-$py = Get-Command py.exe -ErrorAction SilentlyContinue
-if ($py) {
-    $python = $py.Source
-    $pythonArgs = @('-3')
-} elseif (Test-Path -LiteralPath 'C:\msys64\clangarm64\bin\python.exe') {
-    $python = 'C:\msys64\clangarm64\bin\python.exe'
-} else {
-    foreach ($name in @('python3.exe', 'python.exe')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source -notlike '*\Microsoft\WindowsApps\*') {
-            $python = $cmd.Source
-            break
-        }
-    }
-}
+$python = Find-Nxn1xTracePython
 if (-not $python) {
     throw "분석에는 Python 3이 필요합니다. 기록은 남아 있습니다: $dir"
 }
+$pythonArgs = $python.Arguments
 $env:PYTHONUTF8 = '1'
 Write-Host '기록을 분석하는 중입니다. 1분쯤 걸립니다. 이 창을 닫지 마세요.'
-& $python @pythonArgs (Join-Path $PSScriptRoot 'dlssmap.py') $dir --out $dir
+& $python.Path @pythonArgs (Join-Path $PSScriptRoot 'dlssmap.py') $dir --out $dir
 $analysisExit = $LASTEXITCODE
 $report = Join-Path $dir 'report.md'
 if (Test-Path -LiteralPath $report) { Write-Host "보고서: $report" }

@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "audio_core/sink/sink_stream.h"
 #include "common/common_types.h"
@@ -98,6 +99,23 @@ public:
     }
 
 protected:
+    static void CloseOwnedStream(std::vector<SinkStreamPtr>& streams, SinkStream* stream) {
+        for (auto it = streams.begin(); it != streams.end(); ++it) {
+            if (it->get() == stream) {
+                it->reset();
+                streams.erase(it);
+                break;
+            }
+        }
+    }
+
+    void ApplyDeviceVolume(const std::vector<SinkStreamPtr>& streams, f32 volume) {
+        device_volume = volume;
+        for (const auto& stream : streams) {
+            stream->SetDeviceVolume(volume);
+        }
+    }
+
     /// Master volume, persists stream lifetimes
     f32 device_volume{1.0f};
     /// Number of device channels supported by the hardware

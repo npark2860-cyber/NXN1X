@@ -301,7 +301,6 @@ static _Thread_local int g_tracing;   /* S1c (parallel recording): per thread */
 // replay counters, printed by gfx_vk_present.c every 600 presents (draws done and skipped by reason, passes, clears folded into load ops, dispatches)
 vkst_t g_vkst;   /* R1b (parallel recording): g_pass_draws in struct rec_ctx */   // ns_*: time in the replay, its descriptor sets, its pipeline keys and lookups
 #define g_vkst (*g_rec->vkst)   // S1c (parallel recording): the thread's counters (struct rec_ctx; the replay thread's are the global above)
-static inline uint64_t tnow(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 // r80 (diagnostic): pipelines made where a draw or dispatch waits for them (the replay thread), for the long-frame line (hle_nvn.c reads mtl_create_stats /
 // mtl_create_ns; they were 0 stubs in gfx_vk_win_glue.c); one taking 100 ms or more is logged with its shaders. Also: the prewarm's end, and the viewports drawn into
 // each target size (to see a dynamic resolution that draws part of a fixed target)
@@ -485,7 +484,7 @@ static inline uint64_t tick(void) {
     static uint64_t q; if (!q) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); q = (1000000000ull << 32) / f; }
     uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); return (uint64_t)(((unsigned __int128)c * q) >> 32);
 #else
-    return tnow();
+    return vk_monotonic_ns();
 #endif
 }
 // The per-draw timers (eden_prof, s35, wkcost, the replay line's descriptor / pipeline split): about 15 counter reads a draw at ~16 ns each on the N1X,
@@ -648,18 +647,10 @@ static vbm_t *g_vbm; static int g_nvbm, g_capvbm, g_vbm_on = 1; static _Thread_l
 // Dedicated atomic spin-rwlock for vbm mirror table (decoupled from vk_par_lock/vk_tex; concurrent readers across all recording workers).
 static struct { int state; pthread_mutex_t wmu; } g_vbm_rw = {0, PTHREAD_MUTEX_INITIALIZER};
 enum { VBM_RW_W = 1 << 30 };
-static inline void vbm_rw_pause(int *n) {
-#if defined(__aarch64__)
-    if (++*n < 64) { __asm__ volatile("yield"); return; }
-#else
-    if (++*n < 64) return;
-#endif
-    sched_yield();
-}
 static inline void vbm_rdlock(void) {
     for (int n = 0;;) {
         int s = __atomic_load_n(&g_vbm_rw.state, __ATOMIC_RELAXED);
-        if (s & VBM_RW_W) { vbm_rw_pause(&n); continue; }
+        if (s & VBM_RW_W) { dm_rw_pause(&n); continue; }
         if (__atomic_compare_exchange_n(&g_vbm_rw.state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
 }
@@ -667,7 +658,7 @@ static inline void vbm_rdunlock(void) { __atomic_fetch_sub(&g_vbm_rw.state, 1, _
 static inline void vbm_wrlock(void) {
     pthread_mutex_lock(&g_vbm_rw.wmu);
     __atomic_fetch_or(&g_vbm_rw.state, VBM_RW_W, __ATOMIC_SEQ_CST);
-    for (int n = 0; __atomic_load_n(&g_vbm_rw.state, __ATOMIC_ACQUIRE) != VBM_RW_W;) vbm_rw_pause(&n);
+    for (int n = 0; __atomic_load_n(&g_vbm_rw.state, __ATOMIC_ACQUIRE) != VBM_RW_W;) dm_rw_pause(&n);
 }
 static inline void vbm_wrunlock(void) {
     __atomic_fetch_and(&g_vbm_rw.state, ~VBM_RW_W, __ATOMIC_RELEASE);
@@ -1037,7 +1028,7 @@ static void ctl_poll(void) {
         if (!p || !*p || strlen(p) >= sizeof path) { state = -1; return; }
         strcpy(path, p); state = 1;
     }
-    uint64_t t = tnow(); if (!first && last && t - last < 100000000ull) return; last = t;
+    uint64_t t = vk_monotonic_ns(); if (!first && last && t - last < 100000000ull) return; last = t;
     FILE *f = fopen(path, "rb"); if (!f) return;
     static char buf[1 << 18]; size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
@@ -1088,11 +1079,11 @@ static void cut_ab(void) {
         on = e && sscanf(e, "%d,%d", &vals[0], &vals[1]) == 2 && vals[0] > 0 && vals[1] > 0;
         if (!on) return;
         char v[16]; snprintf(v, sizeof v, "%d", vals[0]); setenv("DM_VK_CB_DRAWS", v, 1);
-        start_frame = g_tex_frame; start_ns = tnow();
+        start_frame = g_tex_frame; start_ns = vk_monotonic_ns();
         VKLOG("cutab: the part cut alternates %d / %d draws every 900 presents (NXN1X_CUT_AB)", vals[0], vals[1]);
     }
     if (!on || g_tex_frame - start_frame < 900) return;
-    const uint64_t now = tnow();
+    const uint64_t now = vk_monotonic_ns();
     VKLOG("cutab: cut %d draws: presents %llu..%llu, %.1f fps", vals[cur], (unsigned long long)start_frame, (unsigned long long)g_tex_frame,
           (double)(g_tex_frame - start_frame) * 1e9 / (double)(now - start_ns));
     cur ^= 1; start_frame = g_tex_frame; start_ns = now;
@@ -1342,7 +1333,7 @@ static void rcd_note(uint64_t a, int known, int skip, uint64_t x, uint64_t y) {
     if (vk_gpu_pending(a, 32)) d->pend++;
 }
 static void rcd_report(void) {
-    const uint64_t t = tnow(); if (t - g_rcd_t < 30000000000ull) return; g_rcd_t = t;
+    const uint64_t t = vk_monotonic_ns(); if (t - g_rcd_t < 30000000000ull) return; g_rcd_t = t;
     VKLOG("render_cond diag: %u condition addresses (%llu not tracked: table full); dropped so far: draws %llu, clears %llu; top 10 by outcome flips:",
           g_rcd_n, (unsigned long long)g_rcd_full, (unsigned long long)g_rcd_drop_draw, (unsigned long long)g_rcd_drop_clear);
     uint32_t top[10]; int nt = 0;
@@ -1771,7 +1762,7 @@ static void render_cond_note(const p_render_cond *rc, int known, int skip, uint6
 }
 
 static void s61_log(void) {   // s61: every 2 s, at a submission's start
-    uint64_t t = tnow(); g_s61_subs++; if (!g_s61_t0) { g_s61_t0 = t; return; } if (t - g_s61_t0 < 2000000000ull) return;
+    uint64_t t = vk_monotonic_ns(); g_s61_subs++; if (!g_s61_t0) { g_s61_t0 = t; return; } if (t - g_s61_t0 < 2000000000ull) return;
     static uint64_t sent0, ns0; double n = g_s61_subs ? (double)g_s61_subs : 1;
     VKLOG("s61: last %.1f s: %llu submissions; parts sent early %llu (%.2f a submission, their submits %.3f ms a submission); ordinary cuts %llu (%.0f draws before each), "
           "past the cap of %d %llu (DM_VK_CB_DRAWS %d)", (t - g_s61_t0) / 1e9, (unsigned long long)g_s61_subs,
@@ -3534,7 +3525,7 @@ static void oot_compose_gain(VkCommandBuffer cb, const VkDescriptorBufferInfo *u
     VkDeviceSize offset;
     vk_oot_flash_record *record = vk_scratch(sizeof *record, _Alignof(vk_oot_flash_record), &scratch, &offset);
     *record = (vk_oot_flash_record){.frame = frame, .recorded_frame = recorded_frame,
-        .capture_ns = tnow(), .key = oot_lighting_key, .eval = draw, .stage = OOT_FLASH_COMPOSE_GAIN, .status = status};
+        .capture_ns = vk_monotonic_ns(), .key = oot_lighting_key, .eval = draw, .stage = OOT_FLASH_COMPOSE_GAIN, .status = status};
     const VkDeviceSize size = sizeof record->compose_constants;
     if (!status && (!ubo->buffer || ubo->buffer == vk_zero_buffer() ||
                     ubo->range < size || ubo->offset > UINT64_MAX - size ||
@@ -4153,7 +4144,6 @@ static const VkBlendFactor BF[0x65] = {
     [0x63] = VK_BLEND_FACTOR_CONSTANT_ALPHA, [0x64] = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA};
 static VkBlendFactor bfac(unsigned f) { return f < 0x65 && (f == 1 || BF[f]) ? BF[f] : VK_BLEND_FACTOR_ONE; }
 static VkBlendOp bop(unsigned e) { return e >= 1 && e <= 5 ? (VkBlendOp)(e - 1) : VK_BLEND_OP_ADD; }
-static VkCompareOp cmpop(unsigned f) { return f >= 1 && f <= 8 ? (VkCompareOp)(f - 1) : VK_COMPARE_OP_ALWAYS; }
 static VkStencilOp sop(unsigned o) { return o >= 1 && o <= 8 ? (VkStencilOp)(o - 1) : VK_STENCIL_OP_KEEP; }
 static VkPrimitiveTopology topo(int p) {
     switch (p) { case 0: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST; case 1: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST; case 2: case 3: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
@@ -4222,7 +4212,7 @@ static VkPipeline graphics_pipeline(const pkey *k, VkPipelineLayout layout) {
     pthread_mutex_lock(&g_pipe_mu); VkPipeline p = nvn_hm_get(&g_pipes, k); pthread_mutex_unlock(&g_pipe_mu);
     if (p) { if (memo) { g_last_k = *k; g_last_p = p; } return p == (void *)1 ? VK_NULL_HANDLE : p; }
     vkshader_t *stg[5] = {S.sh[0], S.sh[1], S.sh[2], S.sh[3], S.sh[4]};
-    { uint64_t t80 = tnow(); p = build_pipeline(k, layout, stg); r80_made(t80, (const struct pkey *)k, NULL); }   // r80
+    { uint64_t t80 = vk_monotonic_ns(); p = build_pipeline(k, layout, stg); r80_made(t80, (const struct pkey *)k, NULL); }   // r80
     pthread_mutex_lock(&g_pipe_mu);
     VkPipeline had = nvn_hm_get(&g_pipes, k);
     if (had) { if (p != (void *)1) vkDestroyPipeline(V.dev, p, NULL); p = had; }   // a prewarm thread made it meanwhile
@@ -4261,12 +4251,12 @@ static void *prewarm_thread(void *arg) {
         if (d == g_pw_n || d % 500 == 0) VKLOG("prewarm: %zu of %zu pipelines", d, g_pw_n);
     }
     if (__atomic_sub_fetch(&g_r80_pw_live, 1, __ATOMIC_ACQ_REL) == 0)   // r80: the last prewarm thread
-        VKLOG("r80: prewarm finished in %.1f s: %zu of %zu pipelines made, %llu made already by the game, %llu with a shader missing", (tnow() - g_r80_pw_t0) / 1e9, (size_t)__atomic_load_n(&g_persist_wb_done, __ATOMIC_RELAXED), g_pw_n,
+        VKLOG("r80: prewarm finished in %.1f s: %zu of %zu pipelines made, %llu made already by the game, %llu with a shader missing", (vk_monotonic_ns() - g_r80_pw_t0) / 1e9, (size_t)__atomic_load_n(&g_persist_wb_done, __ATOMIC_RELAXED), g_pw_n,
               (unsigned long long)__atomic_load_n(&g_r80_pw_have, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_r80_pw_fail, __ATOMIC_RELAXED));
     return NULL;
 }
 static void r80_made(uint64_t t0, const struct pkey *kk, const struct vkshader *cs) {   // r80 (diagnostic): a pipeline made on the replay thread
-    const pkey *k = (const pkey *)kk; uint64_t ns = tnow() - t0;
+    const pkey *k = (const pkey *)kk; uint64_t ns = vk_monotonic_ns() - t0;
     __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, ns, __ATOMIC_RELAXED);
     if (ns < 100000000ull) return; static int n; if (n++ >= 64) return;
     size_t nx = __atomic_load_n(&g_pw_next, __ATOMIC_RELAXED); if (nx > g_pw_n) nx = g_pw_n;
@@ -4292,7 +4282,7 @@ static void prewarm_start(void) {
     g_prec = fopen(path, "wb"); if (g_prec) { fwrite(hdr, sizeof hdr, 1, g_prec); if (g_pw_n) fwrite(g_pw, sizeof(pkey), g_pw_n, g_prec); fflush(g_prec); }
     if (!g_pw_n || getenv("DM_VK_NOPREWARM")) { VKLOG("prewarm: %zu pipelines recorded%s", g_pw_n, g_pw_n ? ", off (DM_VK_NOPREWARM)" : ""); return; }
     long nc = sysconf(_SC_NPROCESSORS_ONLN); int nt = nc >= 8 ? 3 : nc >= 4 ? 2 : 1;
-    VKLOG("prewarm: %zu recorded pipelines on %d threads", g_pw_n, nt); g_r80_pw_t0 = tnow(); g_r80_pw_live = nt;   /* r80 */
+    VKLOG("prewarm: %zu recorded pipelines on %d threads", g_pw_n, nt); g_r80_pw_t0 = vk_monotonic_ns(); g_r80_pw_live = nt;   /* r80 */
     for (int i = 0; i < nt; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, prewarm_thread, NULL); pthread_attr_destroy(&a); }
 }
 static int gs_pass_mode(void) {   // DM_VK_GS_PASS (build_pipeline)
@@ -4338,8 +4328,8 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
         k->mode == 0 ? VK_POLYGON_MODE_POINT : k->mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, k->cull, k->front ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
         k->bias_en, 0, 0, 0, 1.0f};
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, (VkSampleCountFlagBits)k->samples, 0, 0, NULL, k->a2c, 0};
-    VkStencilOpState sf = {sop(k->sfail[0]), sop(k->szpass[0]), sop(k->szfail[0]), cmpop(k->sf[0]), 0xff, 0xff, 0}, sb = {sop(k->sfail[1]), sop(k->szpass[1]), sop(k->szfail[1]), cmpop(k->sf[1]), 0xff, 0xff, 0};
-    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->dt, k->dt && k->dw, cmpop(k->df), k->dbt, k->st, sf, sb, 0, 1};   // r69: depth bounds (dynamic values)
+    VkStencilOpState sf = {sop(k->sfail[0]), sop(k->szpass[0]), sop(k->szfail[0]), vk_compare_op(k->sf[0]), 0xff, 0xff, 0}, sb = {sop(k->sfail[1]), sop(k->szpass[1]), sop(k->szfail[1]), vk_compare_op(k->sf[1]), 0xff, 0xff, 0};
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->dt, k->dt && k->dw, vk_compare_op(k->df), k->dbt, k->st, sf, sb, 0, 1};   // r69: depth bounds (dynamic values)
     // r69: NVN's tessellator is OpenGL's: the domain's origin lower left (as Ryujinx and Witch-Time set it). DM_VK_TESS_ORIGIN=0 (at start, A/B): upper left
     // r82: upper left by default. Our translator's evaluation stages already say VertexOrderCw for the game's GL_CCW (Bayonetta 3 TES 152e86c9 / de621a43), so lower left
     // turned every patch around and back-face culling left fragments of the clouds (glowing-flower fog, city smoke). DM_VK_TESS_ORIGIN=1: lower left (r69)
@@ -5608,7 +5598,7 @@ static int mdi_draw(VkCommandBuffer cb, uint64_t ind, uint64_t cnt, int i, uint3
 // s18 (with the s15 probe, DM_VK_SLOWSUB): a non-indexed draw's time by part, reported with each slow submission (run 19: 35 DRAWs
 // took 45-80 ms of wall time a frame with little CPU). 0 quad conversion, 1 prepare_draw, 2 command buffer and queries, 3 indirect, 4 quads, 5 plain
 extern int g_ss_on; uint64_t g_ss_dr[8], g_ss_drn[8]; static uint64_t g_dr_t; static int g_dr_k = -1;
-static inline void dr_mark(int k) { uint64_t t = tnow(); if (g_dr_k >= 0) g_ss_dr[g_dr_k] += t - g_dr_t; g_dr_t = t; g_dr_k = k; if (k >= 0) g_ss_drn[k]++; }
+static inline void dr_mark(int k) { uint64_t t = vk_monotonic_ns(); if (g_dr_k >= 0) g_ss_dr[g_dr_k] += t - g_dr_t; g_dr_t = t; g_dr_k = k; if (k >= 0) g_ss_drn[k]++; }
 #define DR(k) do { if (g_ss_on > 0) dr_mark(k); } while (0)
 static void draw_body(const p_draw *d);
 static void draw(const p_draw *d) { if (mdi_follower(d->mdi_cnt, d->mdi_i)) return; DR(0); const uint64_t wt = wkcost_on() ? tick() : 0; draw_body(d); if (wt) { tl_wc[0] += tick() - wt; tl_wc[3]++; } if (g_occ2) vk_occ2_end(); DR(-1); }   // (occ-s1: the draw's query ends on every exit of draw_body; occ-s3fast: its conditional block stays open for the next gated draw)
@@ -6349,8 +6339,8 @@ void vk_rec_stress_begin(int nw) {
     g_st.main_draws0 = g_rec_main.vkst->draws;
 }
 static void st_barrier(int r) {   // all workers into round r together (2 s at most: then the round runs anyway and the test fails)
-    __atomic_add_fetch(&g_st.arrived, 1, __ATOMIC_ACQ_REL); const uint64_t t0 = tnow();
-    while (__atomic_load_n(&g_st.arrived, __ATOMIC_ACQUIRE) < g_st.nw * (r + 1)) { if (tnow() - t0 > 2000000000ull) { __atomic_store_n(&g_st.tmo, 1, __ATOMIC_RELAXED); break; } sched_yield(); }
+    __atomic_add_fetch(&g_st.arrived, 1, __ATOMIC_ACQ_REL); const uint64_t t0 = vk_monotonic_ns();
+    while (__atomic_load_n(&g_st.arrived, __ATOMIC_ACQUIRE) < g_st.nw * (r + 1)) { if (vk_monotonic_ns() - t0 > 2000000000ull) { __atomic_store_n(&g_st.tmo, 1, __ATOMIC_RELAXED); break; } sched_yield(); }
 }
 void vk_rec_stress_run(int w) {
     if (w < 0 || w >= g_st.nw) return;
@@ -7028,7 +7018,7 @@ static void dispatch_(const p_dispatch *d) {
     g_drv_fresh = d->ind && g_ind_c0; g_drv_lb = VK_NULL_HANDLE; set = stage_set(5, cs, dofs); g_drv_fresh = 0;   // r75
     uint64_t ck[3] = {cs->key, g_num_um, g_num_im};
     p = nvn_hm_get(&g_cpipes, ck);
-    if (!p) { uint64_t t80 = tnow();   // r80
+    if (!p) { uint64_t t80 = vk_monotonic_ns();   // r80
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, vk_shader_module(cs, ck[1], ck[2], 0, 0, 0, 0), "main", NULL}, layout, VK_NULL_HANDLE, -1};
         if (vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &p)) { LOG("[RED] [vk] compute pipeline failed: %016llx", (unsigned long long)cs->key); p = (VkPipeline)1; }
         nvn_hm_put(&g_cpipes, ck, p); r80_made(t80, NULL, (const struct vkshader *)cs);   // r80
@@ -7622,7 +7612,7 @@ static void prof_tick(void) {
             clockid_t clk = tt && atoi(tt) > 0 ? (clockid_t)((~(unsigned)tid << 3) | 6) : CLOCK_THREAD_CPUTIME_ID;   // Linux MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)
             struct sigevent ev; memset(&ev, 0, sizeof ev); ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIGPROF; ev._sigev_un._tid = tid;
             timer_t tm; if (!timer_create(clk, &ev, &tm)) { struct itimerspec it = {{0, 1000000}, {0, 1000000}}; timer_settime(tm, 0, &it, NULL); VKLOG("[prof] sampling thread %d every 1 ms of its CPU time", (int)tid); } else VKLOG("[RED] [prof] timer_create for thread %d failed", (int)tid); } }
-    if (!on) return; uint64_t now = tnow(); if (!last) last = now; if (now - last < 20000000000ull) return; last = now;
+    if (!on) return; uint64_t now = vk_monotonic_ns(); if (!last) last = now; if (now - last < 20000000000ull) return; last = now;
     uint32_t n = atomic_exchange(&g_prof_n, 0); if (n > 16384) n = 16384;
     { const char *po = getenv("DM_VK_PROF_OUT"); FILE *pf = po ? fopen(po, "ab") : NULL;
       if (pf) { for (uint32_t i = 0; i < n; i++) { uint64_t v[8] = {atomic_load(&g_prof_leaf[i]), atomic_load(&g_prof_lr[i])}; for (int k = 0; k < 6; k++) v[2 + k] = atomic_load(&g_prof_st[i][k]); fwrite(v, sizeof v, 1, pf); } fclose(pf); } }
@@ -7673,7 +7663,7 @@ static uint64_t g_ia_frame, g_ia_lists;
 static void ind_args_window(void) {   // at a top-level list's start: every 10 s, every list until the next present (one frame)
     if (!dm_sdk_ounce()) return;
     extern uint64_t g_tex_frame;
-    const uint64_t now = tnow();
+    const uint64_t now = vk_monotonic_ns();
     if (g_ia_on && g_tex_frame != g_ia_frame) {   // the sampled frame is over: report
         g_ia_on = 0;
         VKLOG("NVN2 indirect args (one frame sampled, %llu lists): %llu indirect draws (%llu outside the pools, %llu multi-draw records); instance count 0: %llu, count 0: %llu, count over 1e7: %llu, other: %llu",
@@ -7709,7 +7699,7 @@ static void ind_prescan(const uint8_t *p, int depth) {
 // its start to the next op's start (an OP_CALL's list counts op by op; the tail of a top-level list goes to its last op); 63 is a list's start (the r127 prescan)
 int g_ss_on = -1; uint64_t g_ss_ns[64], g_ss_n[64];
 static uint64_t g_ss_t; static int g_ss_op = -1;
-static inline void ss_mark(int op) { uint64_t t = tick(); /* replaydiag: the counter register (tnow's clock_gettime cost ~30 ns an op) */ if (g_ss_op >= 0) g_ss_ns[g_ss_op] += t - g_ss_t; g_ss_t = t; g_ss_op = op; if (op >= 0) g_ss_n[op]++; }
+static inline void ss_mark(int op) { uint64_t t = tick(); /* replaydiag: the counter register (vk_monotonic_ns's clock_gettime cost ~30 ns an op) */ if (g_ss_op >= 0) g_ss_ns[g_ss_op] += t - g_ss_t; g_ss_t = t; g_ss_op = op; if (op >= 0) g_ss_n[op]++; }
 _Static_assert(OP_COUNT_ == 60, "s15: the op names below follow nvn_obj.h");
 const char *const g_op_names[64] = {"END", "JUMP", "BEGIN", "CALL", "SIGNAL_EVENT", "REPORT_COUNTER", "COPY_B2B", "UPDATE_UB", "SET_RT", "CLEAR_COLOR", "CLEAR_DS",
     "VIEWPORTS", "SCISSOR", "DEPTH_RANGE", "BIND_PROGRAM", "BIND_STATE", "BIND_VATTR", "BIND_VSTREAM", "BIND_VBUF", "BIND_UBO", "BIND_SSBO", "BIND_TEX", "BIND_SAMP",
@@ -7767,22 +7757,22 @@ static int seg_refuse(void);
 static void o3p_list(const uint8_t *p); static void o3p_end(void);   // occ-s3fast: the list's resolve plan (below, before exec_ops)
 static uint64_t g_rep_tot_ns, g_rep_pre_ns, g_rep_run_ns;   // coarse per-list replay timing breakdown
 void mtl_exec(const uint8_t *p) {   // timed at the top level only (OP_CALL nests)
-    static int depth; uint64_t t0 = depth ? 0 : tnow(); depth++;
+    static int depth; uint64_t t0 = depth ? 0 : vk_monotonic_ns(); depth++;
     const int use_seg = depth == 1 && seg_mode();
     const int dry_prescan = use_seg && !seg_refuse();
     if (depth == 1) {
         static int glyphd_read; if (!glyphd_read++) glyphd_init();
         g_s45_kgen++; g_s45_list++; prof_tick();
         if (g_ss_on > 0 || g_rdiag > 0) ss_mark(63);
-        if (prescan_on() && !dry_prescan) { const uint64_t tp = tnow(); ind_prescan(p, 0); g_rep_pre_ns += tnow() - tp; }
+        if (prescan_on() && !dry_prescan) { const uint64_t tp = vk_monotonic_ns(); ind_prescan(p, 0); g_rep_pre_ns += vk_monotonic_ns() - tp; }
         ind_args_window();
     }   // r127 (merged into seg_dry_list when parallel dry pass runs)
     if (depth == 1 && g_occ2 >= 2) o3p_list(p);   // occ-s3fast: resolve points named before the replay
-    const uint64_t tr = depth == 1 ? tnow() : 0;
+    const uint64_t tr = depth == 1 ? vk_monotonic_ns() : 0;
     if (use_seg) seg_list(p); else exec_ops(p);   // S1b (parallel recording): DM_VK_PARALLEL_DRY / DM_VK_PARALLEL_SERIALSEG (off: as before)
-    if (depth == 1) g_rep_run_ns += tnow() - tr;
+    if (depth == 1) g_rep_run_ns += vk_monotonic_ns() - tr;
     if (depth == 1 && g_occ2 >= 2) o3p_end();
-    if (!--depth) { const uint64_t dt = tnow() - t0; g_xo_op = 63; /* s64a: what ends a pass from here on is the submission's end */ g_vkst.ns_exec += dt; g_rep_tot_ns += dt; if (g_ss_on > 0 || g_rdiag > 0) ss_mark(-1); }   // s15
+    if (!--depth) { const uint64_t dt = vk_monotonic_ns() - t0; g_xo_op = 63; /* s64a: what ends a pass from here on is the submission's end */ g_vkst.ns_exec += dt; g_rep_tot_ns += dt; if (g_ss_on > 0 || g_rdiag > 0) ss_mark(-1); }   // s15
 }
 // A record that cannot be one (size under the header, not 8-aligned or over 1 MiB, or an op past OP_COUNT_): the list is abandoned, as stepping by its size would
 // spin in place or walk off into memory (size 0 kept the render thread on one record forever, 11-04). Logged with the record before it and the bytes around it
@@ -9137,7 +9127,7 @@ static void seg_tls_restore(const seg_tls_t *t) {
 }
 // the worker's (or the helper's) recording of one segment into its own chunk
 static void seg_job_main(void *arg) {
-    seg_job *const j = arg; const uint64_t t0 = tnow();
+    seg_job *const j = arg; const uint64_t t0 = vk_monotonic_ns();
     seg_tls_t sv; seg_tls_save(&sv);
     uint64_t wc0[15];   // wkcost: this thread's counts before the segment
     memcpy(wc0, tl_wc, sizeof wc0);
@@ -9176,7 +9166,7 @@ static void seg_job_main(void *arg) {
     if (vk_par_chunk_end() != VK_SUCCESS) seg_wk_abort(WA_END);
     if (!j->rerun && parck_test()) seg_wk_abort(WA_TEST);   // parck: recorded, then thrown away and recorded again on the replay thread (its own chunk)
 out:;
-    const int ok = !g_wk_abort; j->why = g_wk_abort; j->ns = tnow() - t0; j->oser_end = g_oser;
+    const int ok = !g_wk_abort; j->why = g_wk_abort; j->ns = vk_monotonic_ns() - t0; j->oser_end = g_oser;
     if (wkcost_on()) {   // wkcost: the segment's part
         for (int i = 0; i < 15; i++) __atomic_add_fetch(&g_wc[i], tl_wc[i] - wc0[i], __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_wc[15], j->ns, __ATOMIC_RELAXED);
@@ -9373,7 +9363,7 @@ static int seg_par_handout_ex(uint32_t k, uint8_t bar_in, uint8_t bar_out, const
     j->bar_in = bar_in; j->bar_out = bar_out; j->wrap_ci = -1; j->sec_run_len = 0; j->sec.rp = VK_NULL_HANDLE; j->force = 0;
     if (!seg_grow_n((void **)&j->flow, &j->capflow, s->flow1 - s->flow0, 1) || !seg_grow_n((void **)&j->dec, &j->capdec, s->dec1 - s->dec0, sizeof *j->dec) ||
         !seg_grow_n((void **)&j->bh, &j->capbh, s->bh1 - s->bh0, sizeof *j->bh)) return 0;
-    const uint64_t t0 = tnow();
+    const uint64_t t0 = vk_monotonic_ns();
     uint8_t end_rcg_on = (uint8_t)g_rec->X.rcg_on, end_rcg_inv = (uint8_t)g_rec->X.rcg_inv;
     uint32_t end_rcg_off = g_rec->X.rcg_off, rcg_resolved = 0;
     if (s->has_rcg) {
@@ -9442,7 +9432,7 @@ static int seg_par_handout_ex(uint32_t k, uint8_t bar_in, uint8_t bar_out, const
     seg_snap_copy(&S, &e->s); g_rc_skip = e->rc_skip; g_tf_on = e->tf_on; g_rd_prev = e->rd_prev; g_deq_dir = e->deq_dir; g_rec->X.lop_kept = e->lop_kept; g_rec->X.df_kept = e->df_kept;
     if (s->has_rcg) { g_rec->X.rcg_on = end_rcg_on; g_rec->X.rcg_off = end_rcg_off; g_rec->X.rcg_inv = end_rcg_inv; }
     for (int st = 0; st < 6; st++) { g_bind_gen[st]++; g_ubo_gen[st]++; } g_s45_kgen++;
-    g_pst.handed++; g_pst.hdraws += s->ndraw; g_pst.handout_ns += tnow() - t0;
+    g_pst.handed++; g_pst.hdraws += s->ndraw; g_pst.handout_ns += vk_monotonic_ns() - t0;
     return 1;
 }
 static int seg_par_handout(uint32_t k, uint8_t bar_in, uint8_t bar_out) { return seg_par_handout_ex(k, bar_in, bar_out, NULL, 0, 0); }
@@ -9496,11 +9486,11 @@ static void sec_fallback_runs(void) {
 // gfx_vk_core.c vk_cmd_split / mtl_sub_commit: the open part's worker segments recorded before it is submitted (no pass of the replay thread open)
 void vk_seg_part_join(void) {
     if (!g_pj) return;
-    const uint64_t t0 = tnow();
+    const uint64_t t0 = vk_monotonic_ns();
     while (vk_par_help_one()) g_pst.helped++;   // queued jobs recorded here (the helper context) instead of waiting for them
-    const uint64_t t1 = tnow();
+    const uint64_t t1 = vk_monotonic_ns();
     (void)vk_chunk_wait_all();
-    const uint64_t t2 = tnow();
+    const uint64_t t2 = vk_monotonic_ns();
     g_pst.help_ns += t1 - t0; g_pst.tail_ns += t2 - t1; g_pst.wait_ns += t2 - t0;
     sec_fallback_runs();
     const uint64_t jp0 = tick(); uint64_t rr_sum = 0;
@@ -9761,7 +9751,7 @@ static void seg_list(const uint8_t *p) {   // mtl_exec, a top-level list, DM_VK_
     g_sst.lists++;
     if (why) { g_sst.refl[why]++; exec_ops(p); seg_log(mode); return; }   // as before: nothing walked, nothing asked twice
     g_sd.mode = mode;   // S1e (parallel recording): which snapshots the dry pass keeps (seg_open, seg_end_snap)
-    const uint64_t t0 = tnow(); seg_dry(p); g_sst.dry_ns += tnow() - t0;
+    const uint64_t t0 = vk_monotonic_ns(); seg_dry(p); g_sst.dry_ns += vk_monotonic_ns() - t0;
     if (g_sd.ok) { g_seg_flow = g_sd.flow; g_seg_nflow = g_sd.nflow; g_seg_fi = 0; g_seg_bh = g_sd.bh; g_seg_nbh = g_sd.nbh; g_seg_bhi = 0;   // (an allocation failure: hle_nvn.c is asked again, as without the dry pass; S1c: and the deferred handles read again)
         g_seg_dec = g_sd.dec; g_seg_ndec = g_sd.ndec; g_seg_di = 0; g_seg_cutv = g_sd.cut; g_seg_ncut = g_sd.ncut; g_seg_ci = 0;   // S1d: the decisions and part cuts
         g_seg_cut_next = g_sd.ncut ? g_sd.cut[0].ri : UINT64_MAX; g_seg_cuts = 1; g_seg_ri = 0; g_seg_hot = 1; g_seg_chk = mode == 2; }

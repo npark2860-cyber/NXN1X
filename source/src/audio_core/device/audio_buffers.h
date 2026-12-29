@@ -34,16 +34,27 @@ class AudioBuffers {
 public:
     explicit AudioBuffers(size_t limit) : append_limit{static_cast<u32>(limit)} {}
 
-    /**
-     * Append a new audio buffer to the ring.
-     *
-     * @param buffer - The new buffer.
-     */
-    void AppendBuffer(const AudioBuffer& buffer) {
+    /// Append a PCM16 buffer and return false if the ring is full.
+    bool AppendBuffer(VAddr samples, u64 size, u16 channel_count, u64 tag) {
+        if (GetTotalBufferCount() == N) {
+            return false;
+        }
+
+        const auto timestamp{GetNextTimestamp()};
+        const AudioBuffer buffer{
+            .start_timestamp = timestamp,
+            .end_timestamp = timestamp + size / (channel_count * sizeof(s16)),
+            .played_timestamp = 0,
+            .samples = samples,
+            .tag = tag,
+            .size = size,
+        };
+
         std::scoped_lock l{lock};
         buffers[appended_index] = buffer;
         appended_count++;
         appended_index = (appended_index + 1) % append_limit;
+        return true;
     }
 
     /**

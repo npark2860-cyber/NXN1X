@@ -381,8 +381,8 @@ const SixAxis::SixaxisParameters& SixAxis::GetSixaxisState(
 
 SixAxis::NpadControllerData& SixAxis::GetControllerFromHandle(
     const Core::HID::SixAxisSensorHandle& device_handle) {
-    const auto npad_id = static_cast<Core::HID::NpadIdType>(device_handle.npad_id);
-    return GetControllerFromNpadIdType(npad_id);
+    return const_cast<NpadControllerData&>(
+        std::as_const(*this).GetControllerFromHandle(device_handle));
 }
 
 const SixAxis::NpadControllerData& SixAxis::GetControllerFromHandle(

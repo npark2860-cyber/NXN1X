@@ -706,24 +706,6 @@ Result DeviceManager::GetDeviceFromHandle(u64 handle, std::shared_ptr<NfcDevice>
     return ResultDeviceNotFound;
 }
 
-std::optional<std::shared_ptr<NfcDevice>> DeviceManager::GetNfcDevice(u64 handle) {
-    for (auto& device : devices) {
-        if (device->GetHandle() == handle) {
-            return device;
-        }
-    }
-    return std::nullopt;
-}
-
-const std::optional<std::shared_ptr<NfcDevice>> DeviceManager::GetNfcDevice(u64 handle) const {
-    for (auto& device : devices) {
-        if (device->GetHandle() == handle) {
-            return device;
-        }
-    }
-    return std::nullopt;
-}
-
 Result DeviceManager::GetDeviceHandle(u64 handle, std::shared_ptr<NfcDevice>& device) const {
     const auto result = GetDeviceFromHandle(handle, device, true);
     if (result.IsError()) {

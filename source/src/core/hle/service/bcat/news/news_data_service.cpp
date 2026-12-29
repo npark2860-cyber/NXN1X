@@ -76,11 +76,11 @@ Result INewsDataService::Open(InBuffer<BufferAttr_HipcMapAlias> name) {
     R_RETURN(ResultUnknown);
 }
 
-Result INewsDataService::OpenWithNewsRecordV1(NewsRecordV1 record) {
+Result INewsDataService::OpenRecord(std::span<const char> news_id, std::span<const char> user_id) {
     EnsureBuiltinNewsLoaded();
 
-    const auto key = ToStringView(record.news_id);
-    const auto user = ToStringView(record.user_id);
+    const auto key = ToStringView(news_id);
+    const auto user = ToStringView(user_id);
 
     if (TryOpen(key, user)) {
         R_SUCCEED();
@@ -89,17 +89,12 @@ Result INewsDataService::OpenWithNewsRecordV1(NewsRecordV1 record) {
     R_RETURN(ResultUnknown);
 }
 
+Result INewsDataService::OpenWithNewsRecordV1(NewsRecordV1 record) {
+    return OpenRecord(record.news_id, record.user_id);
+}
+
 Result INewsDataService::OpenWithNewsRecord(NewsRecord record) {
-    EnsureBuiltinNewsLoaded();
-
-    const auto key = ToStringView(record.news_id);
-    const auto user = ToStringView(record.user_id);
-
-    if (TryOpen(key, user)) {
-        R_SUCCEED();
-    }
-
-    R_RETURN(ResultUnknown);
+    return OpenRecord(record.news_id, record.user_id);
 }
 
 Result INewsDataService::Read(Out<u64> out_size, s64 offset,

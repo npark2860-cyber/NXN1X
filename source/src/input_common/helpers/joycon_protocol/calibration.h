@@ -71,12 +71,6 @@ private:
     /// Ensures that all motion calibration values are set
     void ValidateCalibration(MotionCalibration& calibration);
 
-    /// Returns the default value if the value is either zero or 0xFFF
-    u16 ValidateValue(u16 value, u16 default_value) const;
-
-    /// Returns the default value if the value is either zero or 0xFFF
-    s16 ValidateValue(s16 value, s16 default_value) const;
-
     s16 ring_data_max = 0;
     s16 ring_data_default = 0;
     s16 ring_data_min = 0;

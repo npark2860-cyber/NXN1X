@@ -15,11 +15,7 @@ void BufferMixerInfo::Update(BehaviorInfo::ErrorInfo& error_info,
 }
 
 void BufferMixerInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
+    UpdateUsageAfterCommand();
 }
 
 void BufferMixerInfo::InitializeResultState(EffectResultState& result_state) {}

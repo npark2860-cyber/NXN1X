@@ -48,28 +48,32 @@ namespace FS = Common::FS;
 Config::Config(const ConfigType config_type)
     : type(config_type), global{config_type == ConfigType::GlobalConfig} {}
 
-void Config::Initialize(const std::string& config_name) {
-    const std::filesystem::path fs_config_loc = FS::GetEdenPath(FS::EdenPath::ConfigDir);
-    const auto config_file = fmt::format("{}.ini", config_name);
+std::string Config::GetPerGameConfigName(u64 program_id, const std::filesystem::path& game_path) {
+    return program_id == 0 ? FS::PathToUTF8String(game_path.filename())
+                           : fmt::format("{:016X}", program_id);
+}
 
+std::filesystem::path Config::GetConfigPath(ConfigType type, std::string_view name) {
+    const auto& dir = FS::GetEdenPath(FS::EdenPath::ConfigDir);
+    const auto file = fmt::format("{}.ini", name);
     switch (type) {
     case ConfigType::GlobalConfig:
-        config_loc = FS::PathToUTF8String(fs_config_loc / config_file);
-        void(FS::CreateParentDir(config_loc));
-        SetUpIni();
-        Reload();
-        break;
+        return dir / file;
     case ConfigType::PerGameConfig:
-        config_loc = FS::PathToUTF8String(fs_config_loc / "custom" / FS::ToU8String(config_file));
-        void(FS::CreateParentDir(config_loc));
-        SetUpIni();
-        Reload();
-        break;
+        return dir / "custom" / FS::ToU8String(file);
     case ConfigType::InputProfile:
-        config_loc = FS::PathToUTF8String(fs_config_loc / "input" / config_file);
-        void(FS::CreateParentDir(config_loc));
-        SetUpIni();
-        break;
+        return dir / "input" / file;
+    }
+    UNREACHABLE();
+}
+
+void Config::Initialize(const std::string& config_name) {
+    const auto path = GetConfigPath(type, config_name);
+    config_loc = FS::PathToUTF8String(path);
+    void(FS::CreateParentDir(path));
+    SetUpIni();
+    if (type != ConfigType::InputProfile) {
+        Reload();
     }
 }
 
@@ -610,8 +614,7 @@ void Config::SaveValues() {
     SaveRendererValues();
     SaveAudioValues();
     SaveSystemValues();
-
-    WriteToIni();
+    // Qt and SDL append their own values before committing the complete INI once.
 }
 
 void Config::SaveAudioValues() {
@@ -901,21 +904,13 @@ bool Config::Exists(const std::string& section, const std::string& key) const {
 void Config::WriteBooleanSetting(const std::string& key, const bool& value,
                                  const std::optional<bool>& default_value,
                                  const std::optional<bool>& use_global) {
-    std::optional<std::string> string_default = std::nullopt;
-    if (default_value.has_value()) {
-        string_default = std::make_optional(ToString(default_value.value()));
-    }
-    WritePreparedSetting(key, AdjustOutputString(ToString(value)), string_default, use_global);
+    WriteScalarSetting(key, value, default_value, use_global);
 }
 
 void Config::WriteDoubleSetting(const std::string& key, const double& value,
                                 const std::optional<double>& default_value,
                                 const std::optional<bool>& use_global) {
-    std::optional<std::string> string_default = std::nullopt;
-    if (default_value.has_value()) {
-        string_default = std::make_optional(ToString(default_value.value()));
-    }
-    WritePreparedSetting(key, AdjustOutputString(ToString(value)), string_default, use_global);
+    WriteScalarSetting(key, value, default_value, use_global);
 }
 
 void Config::WriteStringSetting(const std::string& key, const std::string& value,

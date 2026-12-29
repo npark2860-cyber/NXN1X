@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TABLE = REPO_ROOT / "source/src/shader_recompiler/frontend/ampere/encoding_table.inc"
+AMPERE_DIR = REPO_ROOT / "source/src/shader_recompiler/frontend/ampere"
+DEFAULT_TABLE = AMPERE_DIR / "encoding_table.inc"
 
 OPCODE_MASK = 0xFFF
 SCOPES = frozenset({"Opcode", "Form"})

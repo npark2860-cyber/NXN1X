@@ -7,7 +7,6 @@
 #include "nvn_hmap.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
-#include <time.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -511,9 +510,8 @@ static uint32_t *spv_full_quads(uint32_t *w, uint32_t *pnw, uint64_t key) {
     static int nlog; if (nlog++ < 8) VKLOG("full quads: shader %016llx shuffles %u times", (unsigned long long)key, nsh);
     free(w); *pnw = no; return o;
 }
-static inline uint64_t r80_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void r80_sh(uint64_t key, int stage, uint64_t t0, uint64_t t1, int loaded) {   // r80 (diagnostic): a shader lookup that took 100 ms or more (the lock, or the load from the bundle)
-    uint64_t t2 = r80_ns(); if (t2 - t0 < 100000000ull) return; static int n; if (n++ >= 64) return;
+    uint64_t t2 = vk_monotonic_ns(); if (t2 - t0 < 100000000ull) return; static int n; if (n++ >= 64) return;
     VKLOG("r80: shader %016llx (stage %d) took %.0f ms: %.0f ms waiting for the shader lock%s", (unsigned long long)key, stage, (t2 - t0) / 1e6, (t1 - t0) / 1e6, loaded ? ", the rest loading it from the bundle" : "");
 }
 vkshader_t *vk_shader(uint64_t key, int stage) {
@@ -530,9 +528,9 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
         return s == (void *)1 ? NULL : s;
     }
     bundle_auto();
-    uint64_t t80 = r80_ns();   // r80
+    uint64_t t80 = vk_monotonic_ns();   // r80
     pthread_mutex_lock(&g_sh_mu);
-    uint64_t t81 = r80_ns();
+    uint64_t t81 = vk_monotonic_ns();
     vkshader_t *s = nvn_hm_get(&g_shaders, &hk);
     if (s) { pthread_mutex_unlock(&g_sh_mu); r80_sh(key, stage, t80, t81, 0); return s == (void *)1 ? NULL : s; }
     const bent *e = g_bundle ? find(key) : NULL;
@@ -705,6 +703,62 @@ static uint32_t *spv_frag_depth(const uint32_t *w, uint32_t nw, uint32_t *onw) {
         memcpy(&o[no], &w[i], n * 4); no += n; i += n; }
     o[3] = c.bound; *onw = no; free(c.nt); return o;
 }
+// Fragment variants accept a single fragment entry point, no existing push constants
+// and a float vec4 output at location zero. Their actual SPIR-V edits differ.
+typedef struct {
+    uint32_t entry, function, first_type, color, vec4_type, float_type;
+} fragment_output;
+
+static int spv_fragment_output(spvi *ctx, fragment_output *output) {
+    const uint32_t *w = ctx->w;
+    const uint32_t nw = ctx->fn;
+    uint32_t ep = 0, epfn = 0, firsttype = 0, out0 = 0, v4 = 0, f32 = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) return 0;
+        if (op == 15) {
+            if (ep || n < 3 || w[i + 1] != 4) return 0;
+            ep = i;
+            epfn = w[i + 2];
+        }
+        if (!firsttype && ((op >= 19 && op <= 39) || (op >= 41 && op <= 52) || op == 59)) firsttype = i;
+        if (op == 59 && n >= 4 && w[i + 3] == 9) return 0;
+        if (op == 54) {
+            ctx->fn = i;
+            break;
+        }
+        i += n;
+    }
+    if (!ep || !firsttype || ctx->fn == nw) return 0;
+
+    // Follow Location 0 from OpDecorate to OpVariable, its pointer and its vector type.
+    for (uint32_t i = 5; i < ctx->fn && !out0; i += w[i] >> 16) {
+        if ((w[i] & 0xffff) != 71 || (w[i] >> 16) != 4 || w[i + 2] != 30 || w[i + 3] != 0) continue;
+        for (uint32_t j = 5; j < ctx->fn; j += w[j] >> 16) {
+            if ((w[j] & 0xffff) != 59 || w[j + 2] != w[i + 1]) continue;
+            if (w[j + 3] != 3 || !spv_is_vec4(w, ctx->fn, w[j + 1])) break;
+            out0 = w[i + 1];
+            for (uint32_t k = 5; k < ctx->fn; k += w[k] >> 16) {
+                if ((w[k] & 0xffff) == 32 && w[k + 1] == w[j + 1]) {
+                    v4 = w[k + 3];
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!out0 || !v4) return 0;
+    for (uint32_t i = 5; i < ctx->fn; i += w[i] >> 16) {
+        if ((w[i] & 0xffff) == 23 && w[i + 1] == v4) {
+            f32 = w[i + 2];
+            break;
+        }
+    }
+    if (!f32) return 0;
+    *output = (fragment_output){ep, epfn, firsttype, out0, v4, f32};
+    return 1;
+}
+
 // r56: NVN's alpha test (nvnColorStateSetAlphaTest, nvnCommandBufferSetAlphaRef), which Vulkan has no state for. Bayonetta 3's particles and cut-out leaves draw their
 // transparent texels as squares without it. A variant of a fragment shader compares its colour 0 alpha with the reference before each return of its entry point and
 // discards the fragment when the test fails; fragment push constants hold the pass mask (NVN function - 1: bit 0 less, bit 1 equal, bit 2 greater, as GL's functions)
@@ -712,28 +766,13 @@ static uint32_t *spv_frag_depth(const uint32_t *w, uint32_t nw, uint32_t *onw) {
 // Witch-Time tests at the shader's exit from push constants the same way (runtime/nvn_vk_draw.c). NULL when colour 0 is not a float vec4 or the module is not as expected
 static uint32_t *spv_alpha_test(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     spvi c = {.w = w, .fn = nw, .bound = w[3]};
-    uint32_t ep = 0, epfn = 0, firsttype = 0, out0 = 0, v4 = 0, f32 = 0;
-    for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) return NULL;
-        if (op == 15) { if (ep || n < 3 || w[i + 1] != 4) return NULL; ep = i; epfn = w[i + 2]; }   // one entry point, a Fragment one
-        if (!firsttype && ((op >= 19 && op <= 39) || (op >= 41 && op <= 52) || op == 59)) firsttype = i;
-        if (op == 59 && n >= 4 && w[i + 3] == 9) return NULL;   // a push constant block of its own: one per entry point
-        if (op == 54) { c.fn = i; break; }
-        i += n; }
-    if (!ep || !firsttype || c.fn == nw) return NULL;
-    for (uint32_t i = 5; i < c.fn && !out0;) { uint32_t n = w[i] >> 16;   // colour 0: the Output variable at Location 0
-        if ((w[i] & 0xffff) == 71 && n == 4 && w[i + 2] == 30 && w[i + 3] == 0)
-            for (uint32_t j = 5; j < c.fn;) { uint32_t m = w[j] >> 16; if ((w[j] & 0xffff) == 59 && w[j + 2] == w[i + 1]) { if (w[j + 3] == 3 && spv_is_vec4(w, c.fn, w[j + 1])) {
-                        for (uint32_t k = 5; k < c.fn;) { uint32_t q = w[k] >> 16; if ((w[k] & 0xffff) == 32 && w[k + 1] == w[j + 1]) { v4 = w[k + 3]; break; } k += q; }
-                        out0 = w[i + 1]; } break; }
-                j += m; }
-        i += n; }
-    if (out0 && v4) for (uint32_t i = 5; i < c.fn;) { uint32_t n = w[i] >> 16; if ((w[i] & 0xffff) == 23 && w[i + 1] == v4) { f32 = w[i + 2]; break; } i += n; }
-    if (!out0 || !v4 || !f32) return NULL;
+    fragment_output output;
+    if (!spv_fragment_output(&c, &output)) return NULL;
     c.nt = malloc(4096 * 4); uint32_t none[1] = {0};
     uint32_t u32 = spvi_scalar(&c, 1), bl = spvi_decl(&c, 20, none, 0, 1);   // OpTypeInt 32 0, OpTypeBool
     if (!u32 || !bl) { free(c.nt); return NULL; }
-    uint32_t st = c.bound++; c.nt[c.nnt++] = 4u << 16 | 30; c.nt[c.nnt++] = st; c.nt[c.nnt++] = u32; c.nt[c.nnt++] = f32;   // OpTypeStruct {uint mask; float ref}: its own, for its Block decoration
-    uint32_t o1[2] = {9, st}, o2[2] = {9, u32}, o3[2] = {9, f32};
+    uint32_t st = c.bound++; c.nt[c.nnt++] = 4u << 16 | 30; c.nt[c.nnt++] = st; c.nt[c.nnt++] = u32; c.nt[c.nnt++] = output.float_type;   // OpTypeStruct {uint mask; float ref}: its own, for its Block decoration
+    uint32_t o1[2] = {9, st}, o2[2] = {9, u32}, o3[2] = {9, output.float_type};
     uint32_t ppc = spvi_decl(&c, 32, o1, 2, 1), ppu = spvi_decl(&c, 32, o2, 2, 1), ppf = spvi_decl(&c, 32, o3, 2, 1);   // PushConstant pointers
     if (!ppc || !ppu || !ppf || c.nnt + 24 > 4096) { free(c.nt); return NULL; }
     uint32_t k[4], kv[4] = {0, 1, 2, 4};
@@ -743,19 +782,19 @@ static uint32_t *spv_alpha_test(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     uint32_t nret = 0; for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16; if (!n) { free(c.nt); return NULL; } nret += (w[i] & 0xffff) == 253; i += n; }
     uint32_t *o = malloc(((size_t)nw + c.nnt + 16 + 96 * nret) * 4), no = 5; memcpy(o, w, 20);
     for (uint32_t i = 5; i < c.fn;) { uint32_t n = w[i] >> 16;
-        if (i == firsttype) { uint32_t d[13] = {3u << 16 | 71, st, 2, 5u << 16 | 72, st, 0, 35, 0, 5u << 16 | 72, st, 1, 35, 4}; memcpy(&o[no], d, sizeof d); no += 13; }   // Block, member Offsets 0 and 4
-        if (i == ep && iface) { o[no++] = (n + 1) << 16 | 15; memcpy(&o[no], &w[i + 1], (n - 1) * 4); no += n - 1; o[no++] = pcv; }
+        if (i == output.first_type) { uint32_t d[13] = {3u << 16 | 71, st, 2, 5u << 16 | 72, st, 0, 35, 0, 5u << 16 | 72, st, 1, 35, 4}; memcpy(&o[no], d, sizeof d); no += 13; }   // Block, member Offsets 0 and 4
+        if (i == output.entry && iface) { o[no++] = (n + 1) << 16 | 15; memcpy(&o[no], &w[i + 1], (n - 1) * 4); no += n - 1; o[no++] = pcv; }
         else { memcpy(&o[no], &w[i], n * 4); no += n; }
         i += n; }
     memcpy(&o[no], c.nt, c.nnt * 4); no += c.nnt;
     int in_ep = 0;
     for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
-        if (op == 54) in_ep = w[i + 2] == epfn; else if (op == 56) in_ep = 0;
+        if (op == 54) in_ep = w[i + 2] == output.function; else if (op == 56) in_ep = 0;
         if (op == 253 && in_ep) {
             uint32_t col = c.bound++, a = c.bound++, pm = c.bound++, m = c.bound++, pr = c.bound++, r = c.bound++, lt = c.bound++, eq = c.bound++, gt = c.bound++;
             uint32_t s1 = c.bound++, s2 = c.bound++, s4 = c.bound++, or1 = c.bound++, or2 = c.bound++, an = c.bound++, fail = c.bound++, lk = c.bound++, lok = c.bound++;
-            uint32_t x[] = {4u << 16 | 61, v4, col, out0,   5u << 16 | 81, f32, a, col, 3,                  // the colour as written, its alpha
-                            5u << 16 | 65, ppu, pm, pcv, k[0],   4u << 16 | 61, u32, m, pm,   5u << 16 | 65, ppf, pr, pcv, k[1],   4u << 16 | 61, f32, r, pr,
+            uint32_t x[] = {4u << 16 | 61, output.vec4_type, col, output.color,   5u << 16 | 81, output.float_type, a, col, 3,                  // the colour as written, its alpha
+                            5u << 16 | 65, ppu, pm, pcv, k[0],   4u << 16 | 61, u32, m, pm,   5u << 16 | 65, ppf, pr, pcv, k[1],   4u << 16 | 61, output.float_type, r, pr,
                             5u << 16 | 184, bl, lt, a, r,   5u << 16 | 180, bl, eq, a, r,   5u << 16 | 186, bl, gt, a, r,   // FOrdLessThan, FOrdEqual, FOrdGreaterThan
                             6u << 16 | 169, u32, s1, lt, k[1], k[0],   6u << 16 | 169, u32, s2, eq, k[2], k[0],   6u << 16 | 169, u32, s4, gt, k[3], k[0],
                             5u << 16 | 197, u32, or1, s1, s2,   5u << 16 | 197, u32, or2, or1, s4,   5u << 16 | 199, u32, an, or2, m,   5u << 16 | 170, bl, fail, an, k[0],
@@ -769,23 +808,8 @@ static uint32_t *spv_alpha_test(const uint32_t *w, uint32_t nw, uint32_t *onw) {
 // sets it. NULL when colour 0 is not a float vec4, the shader has a push constant block of its own, or the module is not as expected
 static uint32_t *spv_push_read(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     spvi c = {.w = w, .fn = nw, .bound = w[3]};
-    uint32_t ep = 0, epfn = 0, firsttype = 0, out0 = 0, v4 = 0, f32 = 0;
-    for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) return NULL;
-        if (op == 15) { if (ep || n < 3 || w[i + 1] != 4) return NULL; ep = i; epfn = w[i + 2]; }
-        if (!firsttype && ((op >= 19 && op <= 39) || (op >= 41 && op <= 52) || op == 59)) firsttype = i;
-        if (op == 59 && n >= 4 && w[i + 3] == 9) return NULL;
-        if (op == 54) { c.fn = i; break; }
-        i += n; }
-    if (!ep || !firsttype || c.fn == nw) return NULL;
-    for (uint32_t i = 5; i < c.fn && !out0;) { uint32_t n = w[i] >> 16;
-        if ((w[i] & 0xffff) == 71 && n == 4 && w[i + 2] == 30 && w[i + 3] == 0)
-            for (uint32_t j = 5; j < c.fn;) { uint32_t m = w[j] >> 16; if ((w[j] & 0xffff) == 59 && w[j + 2] == w[i + 1]) { if (w[j + 3] == 3 && spv_is_vec4(w, c.fn, w[j + 1])) {
-                        for (uint32_t k = 5; k < c.fn;) { uint32_t q = w[k] >> 16; if ((w[k] & 0xffff) == 32 && w[k + 1] == w[j + 1]) { v4 = w[k + 3]; break; } k += q; }
-                        out0 = w[i + 1]; } break; }
-                j += m; }
-        i += n; }
-    if (out0 && v4) for (uint32_t i = 5; i < c.fn;) { uint32_t n = w[i] >> 16; if ((w[i] & 0xffff) == 23 && w[i + 1] == v4) { f32 = w[i + 2]; break; } i += n; }
-    if (!out0 || !v4 || !f32) return NULL;
+    fragment_output output;
+    if (!spv_fragment_output(&c, &output)) return NULL;
     c.nt = malloc(4096 * 4);
     uint32_t u32 = spvi_scalar(&c, 1);
     if (!u32) { free(c.nt); return NULL; }
@@ -799,18 +823,18 @@ static uint32_t *spv_push_read(const uint32_t *w, uint32_t nw, uint32_t *onw) {
     uint32_t nret = 0; for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16; if (!n) { free(c.nt); return NULL; } nret += (w[i] & 0xffff) == 253; i += n; }
     uint32_t *o = malloc(((size_t)nw + c.nnt + 16 + 40 * nret) * 4), no = 5; memcpy(o, w, 20);
     for (uint32_t i = 5; i < c.fn;) { uint32_t n = w[i] >> 16;
-        if (i == firsttype) { uint32_t d[8] = {3u << 16 | 71, st, 2, 5u << 16 | 72, st, 0, 35, 0}; memcpy(&o[no], d, sizeof d); no += 8; }   // Block, member Offset 0
-        if (i == ep && iface) { o[no++] = (n + 1) << 16 | 15; memcpy(&o[no], &w[i + 1], (n - 1) * 4); no += n - 1; o[no++] = pcv; }
+        if (i == output.first_type) { uint32_t d[8] = {3u << 16 | 71, st, 2, 5u << 16 | 72, st, 0, 35, 0}; memcpy(&o[no], d, sizeof d); no += 8; }   // Block, member Offset 0
+        if (i == output.entry && iface) { o[no++] = (n + 1) << 16 | 15; memcpy(&o[no], &w[i + 1], (n - 1) * 4); no += n - 1; o[no++] = pcv; }
         else { memcpy(&o[no], &w[i], n * 4); no += n; }
         i += n; }
     memcpy(&o[no], c.nt, c.nnt * 4); no += c.nnt;
     int in_ep = 0;
     for (uint32_t i = c.fn; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
-        if (op == 54) in_ep = w[i + 2] == epfn; else if (op == 56) in_ep = 0;
+        if (op == 54) in_ep = w[i + 2] == output.function; else if (op == 56) in_ep = 0;
         if (op == 253 && in_ep) {
             uint32_t col = c.bound++, a = c.bound++, pm = c.bound++, m = c.bound++, mf = c.bound++, a2 = c.bound++, col2 = c.bound++;
-            uint32_t x[] = {4u << 16 | 61, v4, col, out0,   5u << 16 | 81, f32, a, col, 3,   5u << 16 | 65, ppu, pm, pcv, k0,   4u << 16 | 61, u32, m, pm,
-                            4u << 16 | 124, f32, mf, m,   5u << 16 | 129, f32, a2, a, mf,   6u << 16 | 82, v4, col2, a2, col, 3,   3u << 16 | 62, out0, col2};   // alpha += bitcast(word 0)
+            uint32_t x[] = {4u << 16 | 61, output.vec4_type, col, output.color,   5u << 16 | 81, output.float_type, a, col, 3,   5u << 16 | 65, ppu, pm, pcv, k0,   4u << 16 | 61, u32, m, pm,
+                            4u << 16 | 124, output.float_type, mf, m,   5u << 16 | 129, output.float_type, a2, a, mf,   6u << 16 | 82, output.vec4_type, col2, a2, col, 3,   3u << 16 | 62, output.color, col2};   // alpha += bitcast(word 0)
             memcpy(&o[no], x, sizeof x); no += sizeof x / 4; }
         memcpy(&o[no], &w[i], n * 4); no += n; i += n; }
     o[3] = c.bound; *onw = no; free(c.nt); return o;

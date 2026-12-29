@@ -26,7 +26,6 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "configuration/system/new_user_dialog.h"
-#include "core/constants.h"
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -35,13 +34,6 @@
 #include "yuzu/util/limitable_input_dialog.h"
 
 namespace {
-
-QString GetImagePath(const Common::UUID& uuid) {
-    const auto path =
-        Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        fmt::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
-    return QString::fromStdString(Common::FS::PathToUTF8String(path));
-}
 
 QString GetAccountUsername(const Service::Account::ProfileManager& manager, Common::UUID uuid) {
     Service::Account::ProfileBase profile{};
@@ -59,18 +51,6 @@ QString FormatUserEntryText(const QString& username, Common::UUID uuid) {
                                        "%1 is the profile username, %2 is the formatted UUID (e.g. "
                                        "00112233-4455-6677-8899-AABBCCDDEEFF))")
         .arg(username, QString::fromStdString(uuid.FormattedString()));
-}
-
-QPixmap GetIcon(const Common::UUID& uuid) {
-    QPixmap icon{GetImagePath(uuid)};
-
-    if (!icon) {
-        icon.fill(Qt::black);
-        icon.loadFromData(Core::Constants::ACCOUNT_BACKUP_JPEG.data(),
-                          static_cast<u32>(Core::Constants::ACCOUNT_BACKUP_JPEG.size()));
-    }
-
-    return icon.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 } // Anonymous namespace
@@ -150,6 +130,7 @@ void ConfigureProfileManager::SetConfiguration() {
 
 void ConfigureProfileManager::PopulateUserList() {
     profile_manager.ResetUserSaveFile();
+    setEnabled(profile_manager.IsProfileDataAvailable());
     const auto& profiles = profile_manager.GetAllUsers();
     for (const auto& user : profiles) {
         Service::Account::ProfileBase profile{};
@@ -161,7 +142,8 @@ void ConfigureProfileManager::PopulateUserList() {
             reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
 
         list_items.push_back(QList<QStandardItem*>{new QStandardItem{
-            GetIcon(user), FormatUserEntryText(QString::fromStdString(username), user)}});
+            NewUserDialog::GetIcon(user),
+            FormatUserEntryText(QString::fromStdString(username), user)}});
     }
 
     for (const auto& item : list_items)
@@ -176,8 +158,7 @@ void ConfigureProfileManager::UpdateCurrentUser() {
     const auto username = GetAccountUsername(profile_manager, *current_user);
 
     scene->clear();
-    scene->addPixmap(
-        GetIcon(*current_user).scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+    scene->addPixmap(NewUserDialog::GetIcon(*current_user));
     ui->current_user_username->setText(username);
 }
 
@@ -188,7 +169,7 @@ void ConfigureProfileManager::ApplyConfiguration() {
 }
 
 void ConfigureProfileManager::saveImage(QPixmap pixmap, Common::UUID uuid) {
-    const auto image_path = GetImagePath(uuid);
+    const auto image_path = NewUserDialog::GetImagePath(uuid);
     if (QFile::exists(image_path) && !QFile::remove(image_path)) {
         QMessageBox::warning(
             this, tr("Error deleting image"),
@@ -396,7 +377,7 @@ void ConfigureProfileManagerDeleteDialog::SetInfo(const QString& username, const
     label_info->setText(
         tr("Name: %1\nUUID: %2").arg(username, QString::fromStdString(uuid.FormattedString())));
     icon_scene->clear();
-    icon_scene->addPixmap(GetIcon(uuid));
+    icon_scene->addPixmap(NewUserDialog::GetIcon(uuid));
 
     m_index = index;
 }

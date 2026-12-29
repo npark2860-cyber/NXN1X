@@ -17,9 +17,7 @@
 #include <tuple>
 #include <utility>
 #if NXN1X_DIAGNOSTICS
-#include <algorithm>
 #include <filesystem>
-#include <cstring>
 #include <fstream>
 #include "common/fs/path_util.h"
 #endif

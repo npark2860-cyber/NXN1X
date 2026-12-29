@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QKeyEvent>
-#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QStandardItemModel>
@@ -27,24 +26,23 @@ constexpr int controller_column = 2;
 namespace {
 struct QuickAction {
     const char* name;
-    const char* korean;
     bool nvn_only = false;
     bool switch2_only = false;
 };
 
 constexpr QuickAction quick_actions[] = {
-    {"Capture Screenshot", "스크린샷"},
-    {"Change Docked Mode", "독 · 휴대 모드 전환"},
-    {"Configure Current Game", "게임별 설정"},
-    {"Continue/Pause Emulation", "일시정지 · 계속"},
-    {"Fullscreen", "전체 화면"},
-    {"Toggle DLSS", "DLSS SR", true},
-    {"Toggle DLSS 5", "DLSS 5 뉴럴 렌더링", true},
-    {"Toggle Frame Generation", "프레임 보간", true},
-    {"Toggle Framerate Limit", "게임 속도 제한"},
-    {"Toggle Mouse Panning", "우스틱 패닝"},
-    {"Toggle Performance Overlay", "성능 표시"},
-    {"Toggle Joy-Con 2 Mouse Capture", "Joy-Con 2 마우스 고정 · 해제", false, true},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Capture Screenshot")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Change Docked Mode")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Configure Current Game")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Continue/Pause Emulation")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Fullscreen")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle DLSS"), true},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle DLSS 5"), true},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle Frame Generation"), true},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle Framerate Limit")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle Mouse Panning")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle Performance Overlay")},
+    {QT_TRANSLATE_NOOP("Hotkeys", "Toggle Joy-Con 2 Mouse Capture"), false, true},
 };
 } // namespace
 
@@ -128,13 +126,9 @@ void ConfigureHotkeys::Populate(const HotkeyRegistry& registry) {
 void ConfigureHotkeys::SetContext(bool switch2, bool nvn) {
     is_switch2 = switch2;
     is_nvn = nvn;
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     // Filter only the view. Unsaved changes and conflicts on hidden rows still count.
     for (int i = 0; i < model->rowCount(); ++i) {
         auto* group = model->item(i, name_column);
-        if (ko && group->data().toString() == QStringLiteral("Main Window")) {
-            group->setText(QStringLiteral("앱 단축키"));
-        }
         bool any = false;
         for (int row = 0; row < group->rowCount(); ++row) {
             auto* action = group->child(row, name_column);
@@ -143,9 +137,6 @@ void ConfigureHotkeys::SetContext(bool switch2, bool nvn) {
             for (const auto& item : quick_actions) {
                 if (key == QLatin1String(item.name)) {
                     show = (!item.nvn_only || nvn) && (!item.switch2_only || switch2);
-                    if (ko) {
-                        action->setText(QString::fromUtf8(item.korean));
-                    }
                     break;
                 }
             }
@@ -184,12 +175,9 @@ void ConfigureHotkeys::RetranslateUI() {
     ui->retranslateUi(this);
 
     model->setHorizontalHeaderLabels({tr("Action"), tr("Hotkey"), tr("Controller Hotkey")});
-    if (QLocale::system().language() == QLocale::Korean) {
-        ui->show_more->setText(QStringLiteral("다른 단축키 보기"));
-        ui->label_2->setText(QStringLiteral("두 번 클릭해 변경 · 마우스 오른쪽으로 해제"));
-        model->setHorizontalHeaderLabels(
-            {QStringLiteral("동작"), QStringLiteral("키보드"), QStringLiteral("컨트롤러")});
-    }
+    ui->show_more->setText(tr("Show other shortcuts"));
+    ui->label_2->setText(tr("Double-click to change. Right-click to clear."));
+    model->setHorizontalHeaderLabels({tr("Action"), tr("Keyboard"), tr("Controller")});
     for (int key_id = 0; key_id < model->rowCount(); key_id++) {
         QStandardItem* parent = model->item(key_id, 0);
         parent->setText(
@@ -220,9 +208,7 @@ void ConfigureHotkeys::Configure(QModelIndex index) {
     const auto previous_key = model->data(index);
 
     SequenceDialog hotkey_dialog{this};
-    if (QLocale::system().language() == QLocale::Korean) {
-        hotkey_dialog.setWindowTitle(QStringLiteral("새 단축키 입력"));
-    }
+    hotkey_dialog.setWindowTitle(tr("Enter shortcut"));
 
     const int return_code = hotkey_dialog.exec();
     const auto key_sequence = hotkey_dialog.GetSequence();
@@ -238,11 +224,8 @@ void ConfigureHotkeys::Configure(QModelIndex index) {
         used_action = input->KeyUsage(key_sequence[0].key());
     }
     if (!used_action.isEmpty()) {
-        const bool ko = QLocale::system().language() == QLocale::Korean;
-        QMessageBox::warning(this, ko ? QStringLiteral("단축키 충돌") : tr("Conflicting Key Sequence"),
-                             (ko ? QStringLiteral("%1에 이미 지정된 키입니다.")
-                                 : tr("The entered key sequence is already assigned to: %1"))
-                                 .arg(used_action));
+        QMessageBox::warning(this, tr("Conflicting Key Sequence"),
+                             tr("The entered key sequence is already assigned to: %1").arg(used_action));
     } else {
         model->setData(index, key_sequence.toString(QKeySequence::NativeText));
     }
@@ -443,9 +426,7 @@ void ConfigureHotkeys::PopupContextMenu(const QPoint& menu_location) {
     // The registry sorts by name independently of the default bindings. Never infer an
     // action's default from its visible row number.
     QMenu context_menu;
-    context_menu.addAction(QLocale::system().language() == QLocale::Korean
-                               ? QStringLiteral("지정 해제")
-                               : tr("Clear"),
+    context_menu.addAction(tr("Clear"),
                            [this, index] { model->setData(index, QString{}); });
     context_menu.exec(ui->hotkey_list->viewport()->mapToGlobal(menu_location));
 }

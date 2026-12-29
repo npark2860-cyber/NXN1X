@@ -11,7 +11,6 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
@@ -194,7 +193,6 @@ private:
 
 FrameTargetWidget::FrameTargetWidget(bool global_, bool running_, QWidget* parent)
     : QWidget(parent), global{global_}, running{running_} {
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     setObjectName(QStringLiteral("frameTargetPanel"));
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -205,7 +203,7 @@ FrameTargetWidget::FrameTargetWidget(bool global_, bool running_, QWidget* paren
     root->addWidget(controls);
 
     auto* header = new QHBoxLayout;
-    auto* title = new QLabel(ko ? QStringLiteral("프레임 보간") : tr("Frame generation"), controls);
+    auto* title = new QLabel(tr("Frame generation"), controls);
     auto bold = font();
     bold.setBold(true);
     title->setFont(bold);
@@ -227,12 +225,12 @@ FrameTargetWidget::FrameTargetWidget(bool global_, bool running_, QWidget* paren
         row->addWidget(button, group == presets ? 1 : 0);
     };
     modes = new QButtonGroup(this);
-    add_button(header, modes, Off, ko ? QStringLiteral("끔") : tr("Off"));
-    add_button(header, modes, Auto, ko ? QStringLiteral("자동") : tr("Auto"));
-    add_button(header, modes, Fixed, ko ? QStringLiteral("고정 목표") : tr("Fixed target"));
+    add_button(header, modes, Off, tr("Off"));
+    add_button(header, modes, Auto, tr("Auto"));
+    add_button(header, modes, Fixed, tr("Fixed target"));
     layout->addLayout(header);
     inherit =
-        new QCheckBox(ko ? QStringLiteral("전체 설정 상속") : tr("Use global settings"), controls);
+        new QCheckBox(tr("Use global settings"), controls);
     inherit->setObjectName(QStringLiteral("dlssInherit"));
     inherit->setVisible(!global);
     inherit->setEnabled(!running);
@@ -259,17 +257,15 @@ FrameTargetWidget::FrameTargetWidget(bool global_, bool running_, QWidget* paren
     original_title = make_label(0, 0);
     original_rate = make_label(1, 0);
     auto* output_title = make_label(0, 2);
-    output_title->setText(ko ? QStringLiteral("◆  출력 목표") : tr("◆  Output target"));
+    output_title->setText(tr("◆  Output target"));
     output_rate = make_label(1, 2);
     multiplier = new QLabel(controls);
     multiplier->setAlignment(Qt::AlignCenter);
     values->addWidget(multiplier, 0, 1, 2, 1);
     layout->addLayout(values);
     rail = new FrameRateRail(controls, [this](int fps) { SelectTarget(fps); });
-    rail->Original()->setAccessibleName(ko ? QStringLiteral("조건부 원본 상한 FPS")
-                                           : tr("Conditional original FPS cap"));
-    rail->Output()->setAccessibleName(ko ? QStringLiteral("보간 출력 목표 FPS")
-                                         : tr("Frame generation target FPS"));
+    rail->Original()->setAccessibleName(tr("Conditional original FPS cap"));
+    rail->Output()->setAccessibleName(tr("Frame generation target FPS"));
     layout->addWidget(rail);
     auto* rates = new QHBoxLayout;
     presets = new QButtonGroup(this);
@@ -347,13 +343,10 @@ bool FrameTargetWidget::HasConflict() const {
 }
 
 void FrameTargetWidget::Refresh() {
-    const bool ko = QLocale::system().language() == QLocale::Korean;
     controls->setVisible(nvn);
     if (!nvn) {
         note->setText(
-            ko ? QStringLiteral(
-                     "보간은 NCE · NVN · Vulkan에서 사용할 수 있습니다. 기존 설정은 유지됩니다.")
-               : tr("Frame generation needs NCE, NVN and Vulkan. Your settings are kept."));
+            tr("Frame generation needs NCE, NVN and Vulkan. Your settings are kept."));
         return;
     }
     const bool optical = source == OpticalOnly;
@@ -367,15 +360,15 @@ void FrameTargetWidget::Refresh() {
     modes->button(target < 0 ? Off : fixed_target ? Fixed : Auto)->setChecked(true);
     source_link->setVisible(target >= 0);
     original_title->setText(
-        paired ? (ko ? QStringLiteral("●  조건부 원본 상한") : tr("●  Conditional original cap"))
-               : (ko ? QStringLiteral("원본 프레임") : tr("Original rate")));
+        paired ? (tr("●  Conditional original cap"))
+               : (tr("Original rate")));
     original_rate->setText(paired ? QStringLiteral("%1 FPS").arg(target / 2.0)
-                                  : (ko ? QStringLiteral("게임 기준") : tr("Game rate")));
-    multiplier->setText(paired ? (ko ? QStringLiteral("→  2배 연동") : tr("→  Linked 2×"))
+                                  : (tr("Game rate")));
+    multiplier->setText(paired ? (tr("→  Linked 2×"))
                                : QStringLiteral("→"));
     output_rate->setText(fixed_target ? QStringLiteral("%1 FPS").arg(target)
-                         : target < 0 ? (ko ? QStringLiteral("원본") : tr("Original"))
-                                      : (ko ? QStringLiteral("주사율") : tr("Refresh rate")));
+                         : target < 0 ? (tr("Original"))
+                                      : (tr("Refresh rate")));
     // Preserve non-preset values read from older configurations until the user
     // explicitly selects a mode or preset. Do not silently round them to Auto.
     const bool regular = std::ranges::find(OutputRates, target) != OutputRates.end();
@@ -398,37 +391,26 @@ void FrameTargetWidget::Refresh() {
     QString help;
     if (target < 0) {
         help =
-            ko ? QStringLiteral("앱의 프레임 생성을 끕니다. 게임 자체 보간은 유지될 수 있습니다.")
-               : tr("App frame generation is off. The game may still generate its own frames.");
+            tr("App frame generation is off. The game may still generate its own frames.");
     } else if (HasConflict()) {
-        help = ko ? QStringLiteral("Switch 1 광학 전용은 고정 목표 120 FPS와 원본 50 FPS 이상이 "
-                                   "필요합니다. 보간 방식 또는 목표를 변경하세요.")
-                  : tr("Switch 1 optical mode needs a fixed target of 120 FPS and at least 50 "
+        help = tr("Switch 1 optical mode needs a fixed target of 120 FPS and at least 50 "
                        "original FPS. Change the source or target.");
     } else if (target == 0) {
-        help = ko ? QStringLiteral("원본을 제한하지 않고 디스플레이 주사율을 목표로 합니다.")
-                  : tr("Target the display refresh rate without capping original frames.");
+        help = tr("Target the display refresh rate without capping original frames.");
     } else if (optical) {
-        help = ko ? QStringLiteral("광학 보간은 원본 FPS를 제한하지 않습니다.")
-                  : tr("Optical interpolation does not cap the original rate.");
+        help = tr("Optical interpolation does not cap the original rate.");
     } else if (target == 30) {
-        help = ko ? QStringLiteral("출력 30은 DLSS-G 준비 시 원본 상한이 15 FPS입니다. 원본 30을 "
-                                   "원하면 30 → 60을 선택하세요.")
-                  : tr("At 30 FPS output, DLSS-G may cap original frames at 15 FPS. Choose 30 → 60 "
+        help = tr("At 30 FPS output, DLSS-G may cap original frames at 15 FPS. Choose 30 → 60 "
                        "for a 30 FPS cap.");
     } else {
-        help = ko ? QStringLiteral("DLSS-G 입력이 준비될 때만 원본 상한이 연동됩니다. 실제 출력은 "
-                                   "게임과 주사율에 따라 달라집니다.")
-                  : tr("The linked cap applies only with ready DLSS-G inputs. Actual FPS depends "
+        help = tr("The linked cap applies only with ready DLSS-G inputs. Actual FPS depends "
                        "on the game and refresh rate.");
     }
     if (limited && target >= 0 && !HasConflict()) {
-        help += ko ? QStringLiteral(" Switch 1은 목표 120 FPS와 원본 50 FPS 이상이 필요합니다.")
-                   : tr(" Switch 1 needs a 120 FPS target and at least 50 original FPS.");
+        help += tr(" Switch 1 needs a 120 FPS target and at least 50 original FPS.");
     }
     if (running) {
-        help += ko ? QStringLiteral(" 목표는 게임 실행 전에 변경할 수 있습니다.")
-                   : tr(" Set the target before starting a game.");
+        help += tr(" Set the target before starting a game.");
     }
     note->setText(help);
 }

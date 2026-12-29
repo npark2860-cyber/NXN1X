@@ -105,3 +105,43 @@ TEST_CASE("Docked mode hotkeys migrate and survive reordered configuration saves
         REQUIRE(shortcut("Toggle Joy-Con 2 Mouse Capture").keyseq == "Alt+M");
     }
 }
+
+TEST_CASE("Per-game settings resolve to the same INI from UTF-16 and UTF-8 paths",
+          "[qt][config]") {
+    namespace FS = Common::FS;
+    using Type = Config::ConfigType;
+    QTemporaryDir temporary(QDir::currentPath() + QStringLiteral("/nxn1x-path-test-XXXXXX"));
+    REQUIRE(temporary.isValid());
+    const std::filesystem::path dir{temporary.path().toStdU16String()};
+    const auto old_dir = FS::GetEdenPath(FS::EdenPath::ConfigDir);
+    const bool was_global = Settings::IsConfiguringGlobal();
+    FS::SetEdenPath(FS::EdenPath::ConfigDir, dir);
+    Settings::SetConfiguringGlobal(false);
+    SCOPE_EXIT {
+        Settings::SetConfiguringGlobal(was_global);
+        FS::SetEdenPath(FS::EdenPath::ConfigDir, old_dir);
+    };
+
+    REQUIRE(Config::GetConfigPath(Type::GlobalConfig, "qt-config") == dir / "qt-config.ini");
+    QtConfig profile("player", Type::InputProfile);
+    REQUIRE(profile.GetConfigFilePath() == FS::PathToUTF8String(dir / "input" / "player.ini"));
+
+    const std::filesystem::path game{u"games/한글 テスト.v1.nro"};
+    const auto utf8_game = std::filesystem::path{FS::ToU8String(FS::PathToUTF8String(game))};
+    const auto check_path = [&](u64 id, const std::filesystem::path& filename) {
+        const auto name = Config::GetPerGameConfigName(id, game);
+        const auto expected = dir / "custom" / filename;
+        REQUIRE(Config::GetPerGameConfigName(id, utf8_game) == name);
+        REQUIRE(Config::GetConfigPath(Type::PerGameConfig, name) == expected);
+        {
+            QtConfig config(name, Type::PerGameConfig);
+            REQUIRE(config.GetConfigFilePath() == FS::PathToUTF8String(expected));
+            config.SaveAllValues();
+        }
+        REQUIRE(std::filesystem::is_regular_file(expected));
+        REQUIRE(std::filesystem::file_size(expected) > 0);
+    };
+    check_path(0, u8"한글 テスト.v1.nro.ini");
+    check_path(0x01004A4010FEA000ULL, "01004A4010FEA000.ini");
+    check_path(0x0400FD8022DAA000ULL, "0400FD8022DAA000.ini");
+}

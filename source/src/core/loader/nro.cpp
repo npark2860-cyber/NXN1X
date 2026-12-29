@@ -38,6 +38,8 @@
 
 namespace Loader {
 
+using Core::Memory::YUZU_PAGESIZE;
+
 struct NroSegmentHeader {
     u32_le offset;
     u32_le size;
@@ -149,10 +151,6 @@ bool AppLoader_NRO::IsHomebrew() {
            nro_header.magic_ext2 == Common::MakeMagic('B', 'R', 'E', 'W');
 }
 
-static constexpr u32 PageAlignSize(u32 size) {
-    return static_cast<u32>((size + Core::Memory::YUZU_PAGEMASK) & ~Core::Memory::YUZU_PAGEMASK);
-}
-
 static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
                         const std::vector<u8>& data) {
     if (data.size() < sizeof(NroHeader)) {
@@ -167,9 +165,10 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     }
 
     // Build program image
-    std::vector<u8> program_image(PageAlignSize(nro_header.file_size));
+    const u32 program_size = Common::AlignUp<u32>(nro_header.file_size, YUZU_PAGESIZE);
+    std::vector<u8> program_image(program_size);
     std::memcpy(program_image.data(), data.data(), program_image.size());
-    if (program_image.size() != PageAlignSize(nro_header.file_size)) {
+    if (program_image.size() != program_size) {
         return {};
     }
 
@@ -177,11 +176,12 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     for (std::size_t i = 0; i < nro_header.segments.size(); ++i) {
         codeset.segments[i].addr = nro_header.segments[i].offset;
         codeset.segments[i].offset = nro_header.segments[i].offset;
-        codeset.segments[i].size = PageAlignSize(nro_header.segments[i].size);
+        codeset.segments[i].size =
+            Common::AlignUp<u32>(nro_header.segments[i].size, YUZU_PAGESIZE);
     }
 
     // Default .bss to NRO header bss size if MOD0 section doesn't exist
-    u32 bss_size{PageAlignSize(nro_header.bss_size)};
+    u32 bss_size{Common::AlignUp<u32>(nro_header.bss_size, YUZU_PAGESIZE)};
 
     // Read MOD header
     ModHeader mod_header{};
@@ -191,7 +191,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     const bool has_mod_header{mod_header.magic == Common::MakeMagic('M', 'O', 'D', '0')};
     if (has_mod_header) {
         // Resize program image to include .bss section and page align each section
-        bss_size = PageAlignSize(mod_header.bss_end_offset - mod_header.bss_start_offset);
+        bss_size = Common::AlignUp<u32>(mod_header.bss_end_offset - mod_header.bss_start_offset,
+                                        YUZU_PAGESIZE);
     }
 
     codeset.DataSegment().size += bss_size;

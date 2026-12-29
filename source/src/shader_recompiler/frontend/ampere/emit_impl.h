@@ -36,6 +36,7 @@ namespace Shader::Ampere::Emit {
 inline constexpr u32 RZ = 255;
 inline constexpr u32 URZ = 63;
 inline constexpr u32 PT = 7;
+inline constexpr u32 WARP_SIZE = 32;
 
 /// The bits that hold the modifiers of an arithmetic form.
 inline constexpr u32 MODIFIER_BASE = 72;
@@ -54,6 +55,12 @@ inline constexpr u32 HOST_BANK_COUNT = 18;
 /// The mask of `count` modifier bits from `first`, for Context::RequireOnly.
 [[nodiscard]] constexpr u32 Modifier(u32 first, u32 count = 1) noexcept {
     return ((1U << count) - 1U) << (first - MODIFIER_BASE);
+}
+
+/// A signed offset from an already extracted instruction field.
+[[nodiscard]] constexpr s32 SignExtend(u32 field, u32 bits) {
+    const u32 sign{1U << (bits - 1)};
+    return static_cast<s32>((field ^ sign) - sign);
 }
 
 /// Where an operand of an arithmetic form sits. Bits 9-11 of the opcode choose it. Both register
@@ -240,6 +247,18 @@ private:
     boost::container::static_vector<PredicateWrite, 4> predicate_writes;
     std::vector<std::function<void()>> effects;
 };
+
+/// Warp and tensor instructions use SHFL.IDX with the full warp as one segment.
+[[nodiscard]] inline IR::U32 FromLane(IR::IREmitter& ir, const IR::U32& value, const IR::U32& lane) {
+    constexpr u32 LAST_LANE = WARP_SIZE - 1;
+    return ir.ShuffleIndex(value, lane, ir.Imm32(LAST_LANE), ir.Imm32(0));
+}
+
+/// These warp and tensor forms reserve bits 92-104 and 126-127. Bit 91 selects another form.
+inline void RequireHighBitsClear(Context& c) {
+    c.RequireClear(91, 14, "encoding bits above the modifiers");
+    c.RequireClear(126, 2, "bits above the scheduling fields");
+}
 
 /// A comparison's result joined with the predicate beside it: 0 and, 1 or, 2 exclusive or.
 [[nodiscard]] IR::U1 CombinePredicates(Context& c, u32 operation, const IR::U1& value,

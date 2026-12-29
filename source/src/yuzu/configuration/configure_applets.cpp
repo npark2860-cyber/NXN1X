@@ -52,10 +52,6 @@ void ConfigureApplets::Setup(const ConfigurationShared::Builder& builder) {
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         // Untested applets
         if (setting->Id() == Settings::values.data_erase_applet_mode.Id() ||

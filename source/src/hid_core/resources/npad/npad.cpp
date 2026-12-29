@@ -1160,12 +1160,6 @@ void NPad::SetNpadExternals(std::shared_ptr<AppletResource> resource,
     }
 }
 
-NPad::NpadControllerData& NPad::GetControllerFromHandle(
-    u64 aruid, const Core::HID::SixAxisSensorHandle& device_handle) {
-    const auto npad_id = static_cast<Core::HID::NpadIdType>(device_handle.npad_id);
-    return GetControllerFromNpadIdType(aruid, npad_id);
-}
-
 const NPad::NpadControllerData& NPad::GetControllerFromHandle(
     u64 aruid, const Core::HID::SixAxisSensorHandle& device_handle) const {
     const auto npad_id = static_cast<Core::HID::NpadIdType>(device_handle.npad_id);

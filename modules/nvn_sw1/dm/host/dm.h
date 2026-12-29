@@ -1,6 +1,7 @@
 // Common header of the native Switch host (multi-module).
 #pragma once
 #include <pthread.h>
+#include <sched.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +13,7 @@
 // tex_flush_upload, tex_dirty_upload and render_cond (dm/games/README.md). Env DM_GAME_TEX_FLUSH_UPLOAD / DM_GAME_TEX_DIRTY_UPLOAD / DM_GAME_RENDER_COND
 // = 0 or 1, else the compiled value (dm/nxn1x/nvnh_rt.c dm_profile_key). Xenoblade 3 differs from Bayonetta 3 here (CPU-filled textures, flashes)
 enum { DM_GAME_BUILT_TEX_FLUSH_UPLOAD = DM_GAME_TEX_FLUSH_UPLOAD, DM_GAME_BUILT_TEX_DIRTY_UPLOAD = DM_GAME_TEX_DIRTY_UPLOAD, DM_GAME_BUILT_RENDER_COND = DM_GAME_RENDER_COND };
-int dm_profile_key(int key);   // 0 tex_flush_upload, 1 tex_dirty_upload, 2 render_cond
+int dm_profile_key(int key);   // 0 tex_flush_upload, 1 tex_dirty_upload, 2 render_cond, 3 S56, 4 Z4
 #undef DM_GAME_TEX_FLUSH_UPLOAD
 #define DM_GAME_TEX_FLUSH_UPLOAD dm_profile_key(0)
 #undef DM_GAME_TEX_DIRTY_UPLOAD
@@ -25,6 +26,17 @@ unsigned long long dm_profile_app_pool(void);
 #undef DM_GAME_APP_POOL
 #define DM_GAME_APP_POOL dm_profile_app_pool()
 #endif
+
+// Only the backoff is identical. Each replay lock owns its state and memory ordering.
+static inline void dm_rw_pause(int *attempts) {
+    if (++*attempts < 64) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+        return;
+    }
+    sched_yield();
+}
 
 // Explicit host work does not occupy a guest core (Metal submission, or a blocked native codec lock). A contended host mutex must count as blocked: a signal's same-core handoff
 // can otherwise wait forever for a peer that needs the signaller's native lock. Uncontended locks retain guest ordering; the counter nests inside existing host work.

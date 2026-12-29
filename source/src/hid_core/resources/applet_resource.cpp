@@ -188,13 +188,7 @@ bool AppletResource::IsVibrationAruidActive(u64 aruid) const {
 }
 
 u64 AppletResource::GetIndexFromAruid(u64 aruid) {
-    for (std::size_t i = 0; i < AruidIndexMax; i++) {
-        if (registration_list.flag[i] == RegistrationStatus::Initialized &&
-            registration_list.aruid[i] == aruid) {
-            return i;
-        }
-    }
-    return AruidIndexMax;
+    return registration_list.FindIndex(aruid);
 }
 
 Result AppletResource::DestroySevenSixAxisTransferMemory() {

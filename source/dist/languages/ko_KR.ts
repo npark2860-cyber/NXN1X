@@ -2981,6 +2981,38 @@ When a program attempts to open the controller applet, it is immediately closed.
         <source>Web</source>
         <translation>웹</translation>
     </message>
+    <message>
+        <source>NXN1X Configuration</source>
+        <translation>NXN1X 환경 설정</translation>
+    </message>
+    <message>
+        <source>Some settings are locked while running.</source>
+        <translation>게임 실행 중에는 일부 설정이 잠깁니다.</translation>
+    </message>
+    <message>
+        <source>Use game properties to override shared values.</source>
+        <translation>게임별 변경은 해당 게임의 속성에서 설정하세요.</translation>
+    </message>
+    <message>
+        <source>Interface language and game list</source>
+        <translation>앱 언어 · 게임 목록</translation>
+    </message>
+    <message>
+        <source>Graphics device</source>
+        <translation>그래픽 장치</translation>
+    </message>
+    <message>
+        <source>Advanced graphics</source>
+        <translation>그래픽 고급 설정</translation>
+    </message>
+    <message>
+        <source>Graphics extensions</source>
+        <translation>그래픽 확장</translation>
+    </message>
+    <message>
+        <source>Audio devices</source>
+        <translation>오디오 장치</translation>
+    </message>
 </context>
 <context>
     <name>ConfigureFilesystem</name>
@@ -3333,6 +3365,42 @@ Would you like to delete the old save data?</source>
         <source>VSync On</source>
         <translation>수직 동기화 켬</translation>
     </message>
+    <message>
+        <source>Auto</source>
+        <translation>자동</translation>
+    </message>
+    <message>
+        <source>HDR paper white</source>
+        <translation>HDR 기준 흰색</translation>
+    </message>
+    <message>
+        <source>HDR peak brightness</source>
+        <translation>HDR 최대 밝기</translation>
+    </message>
+    <message>
+        <source>Graphics device</source>
+        <translation>그래픽 장치</translation>
+    </message>
+    <message>
+        <source>Switch 2 docked graphics scale</source>
+        <translation>Switch 2 독 모드 그래픽 비율</translation>
+    </message>
+    <message>
+        <source>100% (default)</source>
+        <translation>100% (기본값)</translation>
+    </message>
+    <message>
+        <source>Approx. 67%</source>
+        <translation>약 67%</translation>
+    </message>
+    <message>
+        <source>Use global setting (%1)</source>
+        <translation>전체 설정 사용 (%1)</translation>
+    </message>
+    <message>
+        <source>Applies at launch to Switch 2 games that query the graphics scale in docked mode.</source>
+        <translation>시작할 때 독 모드 그래픽 비율을 읽는 Switch 2 게임에 적용됩니다.</translation>
+    </message>
 </context>
 <context>
     <name>ConfigureGraphicsAdvanced</name>
@@ -3366,6 +3434,102 @@ Would you like to delete the old save data?</source>
         <location filename="../../src/yuzu/configuration/configure_graphics_advanced.ui" line="23"/>
         <source>Advanced Graphics Settings</source>
         <translation>고급 그래픽 설정</translation>
+    </message>
+    <message>
+        <source>3D depth/MV</source>
+        <translation>3D 깊이·모션</translation>
+    </message>
+    <message>
+        <source>A · Quality</source>
+        <translation>A · 품질</translation>
+    </message>
+    <message>
+        <source>Auto</source>
+        <translation>자동 선택</translation>
+    </message>
+    <message>
+        <source>Auto prefers DLSS-G and uses optical interpolation where available.</source>
+        <translation>자동은 DLSS-G를 우선하고, 조건이 맞으면 광학 보간을 사용합니다.</translation>
+    </message>
+    <message>
+        <source>DLSS 5 Neural Rendering</source>
+        <translation>DLSS 5 뉴럴 렌더링</translation>
+    </message>
+    <message>
+        <source>DLSS SR · Upscale supported games · Global</source>
+        <translation>DLSS SR · 지원 게임에서 업스케일링 · 공통</translation>
+    </message>
+    <message>
+        <source>DLSS-G only</source>
+        <translation>DLSS-G 전용</translation>
+    </message>
+    <message>
+        <source>Enable neural rendering</source>
+        <translation>뉴럴 렌더링 사용</translation>
+    </message>
+    <message>
+        <source>Frame generation source · Global</source>
+        <translation>보간 방식 · 공통</translation>
+    </message>
+    <message>
+        <source>Inherit global settings and tuning</source>
+        <translation>세부값과 함께 전체 설정 상속</translation>
+    </message>
+    <message>
+        <source>Input</source>
+        <translation>입력</translation>
+    </message>
+    <message>
+        <source>Intensity</source>
+        <translation>강도</translation>
+    </message>
+    <message>
+        <source>Model</source>
+        <translation>모델</translation>
+    </message>
+    <message>
+        <source>Optical only</source>
+        <translation>광학 전용</translation>
+    </message>
+    <message>
+        <source>Preset</source>
+        <translation>프리셋</translation>
+    </message>
+    <message>
+        <source>Requires ARM64 nvngx_dlssnr.dll in the streamline/ folder.</source>
+        <translation>streamline/ 폴더에 ARM64 nvngx_dlssnr.dll이 필요합니다.</translation>
+    </message>
+    <message>
+        <source>Reset tuning</source>
+        <translation>세부값 초기화</translation>
+    </message>
+    <message>
+        <source>SDK default</source>
+        <translation>SDK 기본값</translation>
+    </message>
+    <message>
+        <source>Scale</source>
+        <translation>처리 배율</translation>
+    </message>
+    <message>
+        <source>Skin mask</source>
+        <translation>피부 마스크</translation>
+    </message>
+    <message>
+        <source>Structure</source>
+        <translation>구조</translation>
+    </message>
+    <message>
+        <source>Switch 1 optical mode needs a 120 FPS fixed target. Change the target in Display and performance.</source>
+        <translation>Switch 1 광학 전용은 고정 목표 120 FPS가 필요합니다. 화면 · 성능에서 목표를 바꿀 수 있습니다.</translation>
+    </message>
+    <message>
+        <source>Synthetic</source>
+        <translation>합성 입력</translation>
+    </message>
+    <message>
+        <source>Tone</source>
+        <translation>색조</translation>
     </message>
 </context>
 <context>
@@ -3506,6 +3670,26 @@ Would you like to delete the old save data?</source>
         <location filename="../../src/yuzu/configuration/configure_hotkeys.cpp" line="422"/>
         <source>The default key sequence is already assigned to: %1</source>
         <translation>기본 키 시퀀스가 이미 다음에 할당되었습니다: %1</translation>
+    </message>
+    <message>
+        <source>Show other shortcuts</source>
+        <translation>다른 단축키 보기</translation>
+    </message>
+    <message>
+        <source>Enter shortcut</source>
+        <translation>새 단축키 입력</translation>
+    </message>
+    <message>
+        <source>Double-click to change. Right-click to clear.</source>
+        <translation>두 번 클릭해 변경 · 마우스 오른쪽으로 해제</translation>
+    </message>
+    <message>
+        <source>Keyboard</source>
+        <translation>키보드</translation>
+    </message>
+    <message>
+        <source>Controller</source>
+        <translation>컨트롤러</translation>
     </message>
 </context>
 <context>
@@ -3659,6 +3843,34 @@ Would you like to delete the old save data?</source>
         <location filename="../../src/yuzu/configuration/configure_input.ui" line="537"/>
         <source>Clear</source>
         <translation>비우기</translation>
+    </message>
+    <message>
+        <source>Manage special devices</source>
+        <translation>특수 장치 관리</translation>
+    </message>
+    <message>
+        <source>Player</source>
+        <translation>플레이어</translation>
+    </message>
+    <message>
+        <source>Player %1</source>
+        <translation>플레이어 %1</translation>
+    </message>
+    <message>
+        <source>Select a binding and press a key. Esc cancels.</source>
+        <translation>키를 선택하고 새 키를 누르세요. Esc로 취소합니다.</translation>
+    </message>
+    <message>
+        <source>Console mode</source>
+        <translation>본체 모드</translation>
+    </message>
+    <message>
+        <source>Default bindings</source>
+        <translation>기본 배치</translation>
+    </message>
+    <message>
+        <source>Clear bindings</source>
+        <translation>배치 지우기</translation>
     </message>
 </context>
 <context>
@@ -3876,6 +4088,14 @@ Would you like to delete the old save data?</source>
         <source>Disable SDL WGI/XInput (Requires restart)</source>
         <translation>SDL WGI/XInput 비활성화(재시작 필요)</translation>
     </message>
+    <message>
+        <source>Connect keyboard directly to game</source>
+        <translation>게임에 키보드 직접 연결</translation>
+    </message>
+    <message>
+        <source>Navigate menus with controller</source>
+        <translation>패드로 메뉴 이동</translation>
+    </message>
 </context>
 <context>
     <name>ConfigureInputPerGame</name>
@@ -3943,6 +4163,10 @@ Would you like to delete the old save data?</source>
         <location filename="../../src/yuzu/configuration/configure_input_per_game.cpp" line="47"/>
         <source>Player %1 profile</source>
         <translation>플레이어 %1 프로필</translation>
+    </message>
+    <message>
+        <source>Game input profiles</source>
+        <translation>게임별 입력 프로필</translation>
     </message>
 </context>
 <context>
@@ -4440,6 +4664,90 @@ To invert the axes, first move your joystick vertically, and then horizontally.<
         <source>Failed to save the input profile &quot;%1&quot;</source>
         <translation>&quot;%1&quot; 입력 프로필 저장 실패</translation>
     </message>
+    <message>
+        <source>Buttons and triggers</source>
+        <translation>버튼 · 트리거</translation>
+    </message>
+    <message>
+        <source>D-pad and motion</source>
+        <translation>방향키 · 모션</translation>
+    </message>
+    <message>
+        <source>Delete profile</source>
+        <translation>프로필 삭제</translation>
+    </message>
+    <message>
+        <source>Delete profile “%1”? Games that use it will be affected.</source>
+        <translation>‘%1’ 프로필을 삭제할까요? 연결된 게임에도 영향을 줍니다.</translation>
+    </message>
+    <message>
+        <source>Key already assigned</source>
+        <translation>키 중복</translation>
+    </message>
+    <message>
+        <source>Load a profile</source>
+        <translation>프로필 불러오기</translation>
+    </message>
+    <message>
+        <source>Sticks</source>
+        <translation>스틱</translation>
+    </message>
+    <message>
+        <source>This key is already assigned to %1. The binding was kept.</source>
+        <translation>%1에 이미 지정된 키입니다. 기존 배치를 유지합니다.</translation>
+    </message>
+    <message>
+        <source>Connect player %1</source>
+        <translation>플레이어 %1 연결</translation>
+    </message>
+    <message>
+        <source>Input device</source>
+        <translation>입력 장치</translation>
+    </message>
+    <message>
+        <source>Input profiles</source>
+        <translation>키 배치 프로필</translation>
+    </message>
+    <message>
+        <source>Save new</source>
+        <translation>새로 저장</translation>
+    </message>
+    <message>
+        <source>Left stick click</source>
+        <translation>왼쪽 스틱 클릭</translation>
+    </message>
+    <message>
+        <source>Right stick click</source>
+        <translation>오른쪽 스틱 클릭</translation>
+    </message>
+    <message>
+        <source>Left motion</source>
+        <translation>왼쪽 모션</translation>
+    </message>
+    <message>
+        <source>Right motion</source>
+        <translation>오른쪽 모션</translation>
+    </message>
+    <message>
+        <source>D-pad</source>
+        <translation>방향키</translation>
+    </message>
+    <message>
+        <source>Keyboard Only</source>
+        <translation>키보드만 사용</translation>
+    </message>
+    <message>
+        <source>Keyboard/Mouse</source>
+        <translation>키보드와 마우스</translation>
+    </message>
+    <message>
+        <source>Any</source>
+        <translation>모든 장치</translation>
+    </message>
+    <message>
+        <source>Unknown</source>
+        <translation>알 수 없는 장치</translation>
+    </message>
 </context>
 <context>
     <name>ConfigureInputProfileDialog</name>
@@ -4837,6 +5145,14 @@ Current values are %1% and %2% respectively.</source>
         <location filename="../../src/yuzu/configuration/configure_per_game.cpp" line="90"/>
         <source>Properties</source>
         <translation>속성</translation>
+    </message>
+    <message>
+        <source>Application-wide options are in global settings.</source>
+        <translation>공통 설정은 전체 환경 설정에서 변경할 수 있습니다.</translation>
+    </message>
+    <message>
+        <source>Game information</source>
+        <translation>게임 정보</translation>
     </message>
 </context>
 <context>
@@ -6513,7 +6829,7 @@ Debug Message: </source>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="65"/>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="66"/>
         <source>Main Window</source>
-        <translation>메인 윈도우</translation>
+        <translation>앱 단축키</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="35"/>
@@ -6528,7 +6844,7 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="37"/>
         <source>Capture Screenshot</source>
-        <translation>스크린샷 캡처</translation>
+        <translation>스크린샷</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="38"/>
@@ -6538,7 +6854,7 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="39"/>
         <source>Change Docked Mode</source>
-        <translation>독 모드 변경</translation>
+        <translation>독 · 휴대 모드 전환</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="40"/>
@@ -6553,12 +6869,12 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="42"/>
         <source>Configure Current Game</source>
-        <translation>현재 게임 구성</translation>
+        <translation>게임별 설정</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="43"/>
         <source>Continue/Pause Emulation</source>
-        <translation>재개/에뮬레이션 일시중지</translation>
+        <translation>일시정지 · 계속</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="44"/>
@@ -6643,7 +6959,7 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="60"/>
         <source>Toggle Framerate Limit</source>
-        <translation>프레임속도 제한 토글</translation>
+        <translation>게임 속도 제한</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="61"/>
@@ -6658,7 +6974,7 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="63"/>
         <source>Toggle Mouse Panning</source>
-        <translation>마우스 패닝 토글</translation>
+        <translation>우스틱 패닝</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="64"/>
@@ -6673,7 +6989,23 @@ Debug Message: </source>
     <message>
         <location filename="../../src/qt_common/config/uisettings.cpp" line="66"/>
         <source>Toggle Performance Overlay</source>
-        <translation>성능 오버레이 토글</translation>
+        <translation>성능 표시</translation>
+    </message>
+    <message>
+        <source>Toggle DLSS</source>
+        <translation>DLSS SR</translation>
+    </message>
+    <message>
+        <source>Toggle DLSS 5</source>
+        <translation>DLSS 5 뉴럴 렌더링</translation>
+    </message>
+    <message>
+        <source>Toggle Frame Generation</source>
+        <translation>프레임 보간</translation>
+    </message>
+    <message>
+        <source>Toggle Joy-Con 2 Mouse Capture</source>
+        <translation>Joy-Con 2 마우스 고정 · 해제</translation>
     </message>
 </context>
 <context>
@@ -6833,6 +7165,14 @@ Debug Message: </source>
 </context>
 <context>
     <name>MainWindow</name>
+    <message>
+        <source>Profiles unavailable</source>
+        <translation>프로필을 불러올 수 없음</translation>
+    </message>
+    <message>
+        <source>NXN1X could not read profiles.dat. To protect your saves, the game was not started. Check the file and try again.</source>
+        <translation>profiles.dat를 읽을 수 없습니다. 세이브를 보호하기 위해 게임을 시작하지 않았습니다. 파일을 확인한 후 다시 시도하세요.</translation>
+    </message>
     <message>
         <location filename="../../src/yuzu/main.ui" line="14"/>
         <source>yuzu</source>
@@ -10665,6 +11005,491 @@ Error code: %3</source>
         <location filename="../../src/yuzu/updater/update_dialog.cpp" line="172"/>
         <source>Successfully downloaded %1. Would you like to open it?</source>
         <translation>%1이(가) 성공적으로 다운로드됐습니다. 열어보겠습니까?</translation>
+    </message>
+</context>
+<context>
+    <name>ConfigurePointer</name>
+    <message>
+        <source>After applying, use the shortcut in the game window to capture the pointer. Changing windows or pausing releases it.</source>
+        <translation>적용 후 게임 창에서 단축키를 눌러 직접 고정하세요. 창을 전환하거나 일시정지하면 고정이 풀립니다.</translation>
+    </message>
+    <message>
+        <source>Capture / release</source>
+        <translation>고정 · 해제</translation>
+    </message>
+    <message>
+        <source>Connecting a native mouse disables touch emulation from left clicks.</source>
+        <translation>일반 마우스를 연결하면 왼쪽 클릭의 터치 전달이 꺼집니다.</translation>
+    </message>
+    <message>
+        <source>Deadzone compensation</source>
+        <translation>데드존 보정</translation>
+    </message>
+    <message>
+        <source>Game input</source>
+        <translation>게임 입력</translation>
+    </message>
+    <message>
+        <source>Hide the cursor after 2.5 seconds of inactivity</source>
+        <translation>2.5초 동안 움직이지 않으면 커서 숨김</translation>
+    </message>
+    <message>
+        <source>Horizontal sensitivity</source>
+        <translation>가로 감도</translation>
+    </message>
+    <message>
+        <source>Left click</source>
+        <translation>왼쪽 클릭</translation>
+    </message>
+    <message>
+        <source>Minimum return</source>
+        <translation>최소 복귀량</translation>
+    </message>
+    <message>
+        <source>Move the mouse or click here</source>
+        <translation>여기에서 움직이거나 클릭하세요</translation>
+    </message>
+    <message>
+        <source>Native mouse</source>
+        <translation>일반 마우스 연결</translation>
+    </message>
+    <message>
+        <source>Panning turns off when the game stops. Adjust deadzone and return strength under Input &amp; Shortcuts.</source>
+        <translation>게임 종료 시 패닝은 꺼집니다. 데드존과 복귀 강도는 고급 설정의 입력 · 단축키에서 조절합니다.</translation>
+    </message>
+    <message>
+        <source>Pointer</source>
+        <translation>일반 포인터</translation>
+    </message>
+    <message>
+        <source>Ready for manual capture</source>
+        <translation>수동 고정 대기</translation>
+    </message>
+    <message>
+        <source>Return strength</source>
+        <translation>스틱 복귀 강도</translation>
+    </message>
+    <message>
+        <source>Right click</source>
+        <translation>오른쪽 클릭</translation>
+    </message>
+    <message>
+        <source>Right stick</source>
+        <translation>우스틱 패닝</translation>
+    </message>
+    <message>
+        <source>Right stick panning</source>
+        <translation>우스틱 패닝</translation>
+    </message>
+    <message>
+        <source>Send left click to</source>
+        <translation>클릭 전달</translation>
+    </message>
+    <message>
+        <source>Test input without capture</source>
+        <translation>입력 테스트 · 실제 고정 없음</translation>
+    </message>
+    <message>
+        <source>Toggle for this session</source>
+        <translation>현재 세션에서 전환</translation>
+    </message>
+    <message>
+        <source>Touch screen</source>
+        <translation>터치로 사용</translation>
+    </message>
+    <message>
+        <source>Unassigned</source>
+        <translation>미지정</translation>
+    </message>
+    <message>
+        <source>Vertical sensitivity</source>
+        <translation>세로 감도</translation>
+    </message>
+    <message>
+        <source>Waiting for game initialization</source>
+        <translation>게임 초기화 대기 중</translation>
+    </message>
+</context>
+<context>
+    <name>FrameTargetWidget</name>
+    <message>
+        <source> Set the target before starting a game.</source>
+        <translation> 목표는 게임 실행 전에 변경할 수 있습니다.</translation>
+    </message>
+    <message>
+        <source> Switch 1 needs a 120 FPS target and at least 50 original FPS.</source>
+        <translation> Switch 1은 목표 120 FPS와 원본 50 FPS 이상이 필요합니다.</translation>
+    </message>
+    <message>
+        <source>App frame generation is off. The game may still generate its own frames.</source>
+        <translation>앱의 프레임 생성을 끕니다. 게임 자체 보간은 유지될 수 있습니다.</translation>
+    </message>
+    <message>
+        <source>At 30 FPS output, DLSS-G may cap original frames at 15 FPS. Choose 30 → 60 for a 30 FPS cap.</source>
+        <translation>출력 30은 DLSS-G 준비 시 원본 상한이 15 FPS입니다. 원본 30을 원하면 30 → 60을 선택하세요.</translation>
+    </message>
+    <message>
+        <source>Auto</source>
+        <translation>자동</translation>
+    </message>
+    <message>
+        <source>Conditional original FPS cap</source>
+        <translation>조건부 원본 상한 FPS</translation>
+    </message>
+    <message>
+        <source>Fixed target</source>
+        <translation>고정 목표</translation>
+    </message>
+    <message>
+        <source>Frame generation</source>
+        <translation>프레임 보간</translation>
+    </message>
+    <message>
+        <source>Frame generation needs NCE, NVN and Vulkan. Your settings are kept.</source>
+        <translation>보간은 NCE · NVN · Vulkan에서 사용할 수 있습니다. 기존 설정은 유지됩니다.</translation>
+    </message>
+    <message>
+        <source>Frame generation target FPS</source>
+        <translation>보간 출력 목표 FPS</translation>
+    </message>
+    <message>
+        <source>Game rate</source>
+        <translation>게임 기준</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>끔</translation>
+    </message>
+    <message>
+        <source>Optical interpolation does not cap the original rate.</source>
+        <translation>광학 보간은 원본 FPS를 제한하지 않습니다.</translation>
+    </message>
+    <message>
+        <source>Original</source>
+        <translation>원본</translation>
+    </message>
+    <message>
+        <source>Original rate</source>
+        <translation>원본 프레임</translation>
+    </message>
+    <message>
+        <source>Refresh rate</source>
+        <translation>주사율</translation>
+    </message>
+    <message>
+        <source>Switch 1 optical mode needs a fixed target of 120 FPS and at least 50 original FPS. Change the source or target.</source>
+        <translation>Switch 1 광학 전용은 고정 목표 120 FPS와 원본 50 FPS 이상이 필요합니다. 보간 방식 또는 목표를 변경하세요.</translation>
+    </message>
+    <message>
+        <source>Target the display refresh rate without capping original frames.</source>
+        <translation>원본을 제한하지 않고 디스플레이 주사율을 목표로 합니다.</translation>
+    </message>
+    <message>
+        <source>The linked cap applies only with ready DLSS-G inputs. Actual FPS depends on the game and refresh rate.</source>
+        <translation>DLSS-G 입력이 준비될 때만 원본 상한이 연동됩니다. 실제 출력은 게임과 주사율에 따라 달라집니다.</translation>
+    </message>
+    <message>
+        <source>Use global settings</source>
+        <translation>전체 설정 상속</translation>
+    </message>
+    <message>
+        <source>→  Linked 2×</source>
+        <translation>→  2배 연동</translation>
+    </message>
+    <message>
+        <source>◆  Output target</source>
+        <translation>◆  출력 목표</translation>
+    </message>
+    <message>
+        <source>●  Conditional original cap</source>
+        <translation>●  조건부 원본 상한</translation>
+    </message>
+</context>
+<context>
+    <name>SettingsView</name>
+    <message>
+        <source>100% is normal speed. Set frame generation under Display &amp; performance.</source>
+        <translation>100%가 정상 속도입니다. 보간 목표는 화면 · 성능에서 바꾸세요.</translation>
+    </message>
+    <message>
+        <source>ASTC decoding</source>
+        <translation>ASTC 디코딩</translation>
+    </message>
+    <message>
+        <source>Advanced graphics  ›</source>
+        <translation>그래픽 고급 설정  ›</translation>
+    </message>
+    <message>
+        <source>Advanced settings</source>
+        <translation>고급 설정</translation>
+    </message>
+    <message>
+        <source>Anti-aliasing</source>
+        <translation>안티앨리어싱</translation>
+    </message>
+    <message>
+        <source>Application</source>
+        <translation>앱 공통</translation>
+    </message>
+    <message>
+        <source>Apply</source>
+        <translation>적용</translation>
+    </message>
+    <message>
+        <source>Aspect ratio</source>
+        <translation>화면 비율</translation>
+    </message>
+    <message>
+        <source>Asynchronous GPU emulation</source>
+        <translation>비동기 GPU 에뮬레이션</translation>
+    </message>
+    <message>
+        <source>Audio</source>
+        <translation>소리</translation>
+    </message>
+    <message>
+        <source>Available scaling depends on the game.</source>
+        <translation>게임에 따라 적용 가능한 배율이 다릅니다.</translation>
+    </message>
+    <message>
+        <source>Basic settings</source>
+        <translation>기본 설정</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>취소</translation>
+    </message>
+    <message>
+        <source>Compatibility</source>
+        <translation>실행 · 호환성</translation>
+    </message>
+    <message>
+        <source>Confirm before stopping</source>
+        <translation>게임 종료 전 확인</translation>
+    </message>
+    <message>
+        <source>Console and resolution</source>
+        <translation>본체와 해상도</translation>
+    </message>
+    <message>
+        <source>Console mode</source>
+        <translation>본체 모드</translation>
+    </message>
+    <message>
+        <source>Direct shader translation</source>
+        <translation>직접 셰이더 변환</translation>
+    </message>
+    <message>
+        <source>Display</source>
+        <translation>화면 출력</translation>
+    </message>
+    <message>
+        <source>Display &amp; performance</source>
+        <translation>화면 · 성능</translation>
+    </message>
+    <message>
+        <source>Docked</source>
+        <translation>독 모드</translation>
+    </message>
+    <message>
+        <source>Docked graphics scale</source>
+        <translation>독 모드 그래픽 비율</translation>
+    </message>
+    <message>
+        <source>Emulation</source>
+        <translation>에뮬레이션</translation>
+    </message>
+    <message>
+        <source>Fullscreen mode</source>
+        <translation>전체 화면 방식</translation>
+    </message>
+    <message>
+        <source>GPU accuracy</source>
+        <translation>GPU 정확도</translation>
+    </message>
+    <message>
+        <source>Game language</source>
+        <translation>게임 언어</translation>
+    </message>
+    <message>
+        <source>Game properties</source>
+        <translation>이 게임만</translation>
+    </message>
+    <message>
+        <source>Game region</source>
+        <translation>게임 지역</translation>
+    </message>
+    <message>
+        <source>Game speed</source>
+        <translation>게임 진행</translation>
+    </message>
+    <message>
+        <source>Global settings</source>
+        <translation>전체 설정</translation>
+    </message>
+    <message>
+        <source>Global values are shared</source>
+        <translation>공통값은 두 기종에 적용</translation>
+    </message>
+    <message>
+        <source>Graphics &amp; generation</source>
+        <translation>그래픽 · 보간</translation>
+    </message>
+    <message>
+        <source>Graphics path</source>
+        <translation>실행 경로</translation>
+    </message>
+    <message>
+        <source>HDR  ·  Game HDR or RTX HDR</source>
+        <translation>HDR 출력  ·  게임 HDR 또는 RTX HDR</translation>
+    </message>
+    <message>
+        <source>HDR  ·  RTX HDR</source>
+        <translation>HDR 출력  ·  RTX HDR</translation>
+    </message>
+    <message>
+        <source>Handheld</source>
+        <translation>휴대 모드</translation>
+    </message>
+    <message>
+        <source>Image quality</source>
+        <translation>화질</translation>
+    </message>
+    <message>
+        <source>Inherited resolution defaults to 1×, independently of docked graphics scale.</source>
+        <translation>전체 설정 상속 시 기본 1×입니다. 독 모드 그래픽 비율과 별개입니다.</translation>
+    </message>
+    <message>
+        <source>Input &amp; shortcuts</source>
+        <translation>입력 · 단축키</translation>
+    </message>
+    <message>
+        <source>Input profiles</source>
+        <translation>입력 프로필</translation>
+    </message>
+    <message>
+        <source>Internal resolution</source>
+        <translation>내부 렌더링 배율</translation>
+    </message>
+    <message>
+        <source>Internal resolution defaults to 1×. Override it in the game's properties.</source>
+        <translation>내부 렌더링 기본값은 1×입니다. 게임 속성에서 개별 배율을 선택할 수 있습니다.</translation>
+    </message>
+    <message>
+        <source>Keys &amp; controllers</source>
+        <translation>키 · 컨트롤러</translation>
+    </message>
+    <message>
+        <source>Limit game speed</source>
+        <translation>게임 속도 제한</translation>
+    </message>
+    <message>
+        <source>Manage  ···</source>
+        <translation>관리 도구  ···</translation>
+    </message>
+    <message>
+        <source>Maxwell emulation</source>
+        <translation>Maxwell 에뮬레이션</translation>
+    </message>
+    <message>
+        <source>Mouse</source>
+        <translation>마우스</translation>
+    </message>
+    <message>
+        <source>Mute</source>
+        <translation>음소거</translation>
+    </message>
+    <message>
+        <source>Mute in background</source>
+        <translation>다른 창 사용 시 음소거</translation>
+    </message>
+    <message>
+        <source>NCE graphics path</source>
+        <translation>NCE 그래픽 경로</translation>
+    </message>
+    <message>
+        <source>NVN1 scales supported rendering passes only.</source>
+        <translation>NVN1에서 2×는 지원하는 렌더링 단계에만 적용됩니다.</translation>
+    </message>
+    <message>
+        <source>OK</source>
+        <translation>확인</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>끔</translation>
+    </message>
+    <message>
+        <source>Only games that query the scale at launch use it. The game chooses its resolution.</source>
+        <translation>시작 시 이 값을 조회하는 게임에만 적용됩니다. 실제 해상도는 게임이 결정합니다.</translation>
+    </message>
+    <message>
+        <source>Only overridden values apply</source>
+        <translation>변경한 항목만 개별 적용</translation>
+    </message>
+    <message>
+        <source>Output device</source>
+        <translation>출력 장치</translation>
+    </message>
+    <message>
+        <source>Pause in background</source>
+        <translation>다른 창 사용 시 일시정지</translation>
+    </message>
+    <message>
+        <source>Pipeline cache file</source>
+        <translation>파이프라인 캐시 파일</translation>
+    </message>
+    <message>
+        <source>Restore global value</source>
+        <translation>전체 설정 상속 복원</translation>
+    </message>
+    <message>
+        <source>Select save data user  ›</source>
+        <translation>저장 데이터 사용자 선택  ›</translation>
+    </message>
+    <message>
+        <source>Sharpness</source>
+        <translation>선명도</translation>
+    </message>
+    <message>
+        <source>Switch 2 memory  ·  12 GiB at launch</source>
+        <translation>Switch 2 본체 메모리  ·  시작 시 12 GiB 자동 적용</translation>
+    </message>
+    <message>
+        <source>System</source>
+        <translation>시스템</translation>
+    </message>
+    <message>
+        <source>System &amp; audio</source>
+        <translation>시스템 · 소리</translation>
+    </message>
+    <message>
+        <source>The game sets its resolution in handheld mode.</source>
+        <translation>휴대 모드에서는 게임이 해상도를 결정합니다.</translation>
+    </message>
+    <message>
+        <source>VSync</source>
+        <translation>수직 동기화</translation>
+    </message>
+    <message>
+        <source>Video decoding</source>
+        <translation>영상 디코딩</translation>
+    </message>
+    <message>
+        <source>Volume</source>
+        <translation>음량</translation>
+    </message>
+    <message>
+        <source>Vulkan driver cache</source>
+        <translation>Vulkan 드라이버 캐시</translation>
+    </message>
+    <message>
+        <source>Window scaling filter</source>
+        <translation>화면 확대 필터</translation>
+    </message>
+    <message>
+        <source>~67%</source>
+        <translation>약 67%</translation>
     </message>
 </context>
 </TS>

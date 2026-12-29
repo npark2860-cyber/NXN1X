@@ -11,7 +11,6 @@
 #include <vector>
 
 #include <QDialog>
-#include <QList>
 
 #include "configuration/shared_widget.h"
 #include "core/file_sys/vfs/vfs_types.h"
@@ -25,10 +24,6 @@ namespace Core {
 class System;
 }
 
-namespace InputCommon {
-class InputSubsystem;
-}
-
 class ConfigurePerGameAddons;
 class ConfigureAudio;
 class ConfigureCpu;
@@ -39,12 +34,6 @@ class ConfigureInputPerGame;
 class ConfigureSystem;
 class ConfigureNetwork;
 class ConfigureApplets;
-
-class QGraphicsScene;
-class QStandardItem;
-class QStandardItemModel;
-class QTreeView;
-class QVBoxLayout;
 
 namespace Ui {
 class ConfigurePerGame;
@@ -60,10 +49,9 @@ public:
                               Core::System& system_);
     ~ConfigurePerGame() override;
 
-    /// Save all button configurations to settings file
     void ApplyConfiguration();
 
-    void LoadFromFile(FileSys::VirtualFile file_);
+    void LoadFromFile(FileSys::VirtualFile file);
 
 private:
     void changeEvent(QEvent* event) override;
@@ -71,13 +59,8 @@ private:
 
     void HandleApplyButtonClicked();
 
-    void LoadConfiguration();
-
     std::unique_ptr<Ui::ConfigurePerGame> ui;
-    FileSys::VirtualFile file;
     u64 title_id;
-
-    QGraphicsScene* scene;
 
     std::unique_ptr<QtConfig> game_config;
 

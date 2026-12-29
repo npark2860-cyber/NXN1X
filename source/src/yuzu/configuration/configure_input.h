@@ -10,7 +10,6 @@
 #include <memory>
 
 #include <QKeyEvent>
-#include <QList>
 #include <QWidget>
 
 namespace Core {
@@ -56,12 +55,10 @@ public:
     void SetHotkeys(ConfigureHotkeys* hotkeys);
     QString KeyUsage(int key) const;
 
-    QList<QWidget*> GetSubTabs() const;
-
 private:
     void changeEvent(QEvent* event) override;
     void RetranslateUI();
-    void ClearAll();
+    ConfigureInputPlayer* ActivePlayer() const;
 
     void UpdateDockedState(bool is_handheld);
     void UpdateAllInputDevices();
@@ -74,15 +71,11 @@ private:
     void LoadConfiguration();
     void LoadPlayerControllerIndices();
 
-    /// Restore all buttons to their default values.
-    void RestoreDefaults();
-
     std::unique_ptr<Ui::ConfigureInput> ui;
 
     std::unique_ptr<InputProfiles> profiles;
 
     std::array<ConfigureInputPlayer*, 8> player_controllers{};
-    std::array<QWidget*, 8> player_tabs{};
     // Checkboxes representing the "Connected Controllers".
     std::array<QCheckBox*, 8> connected_controller_checkboxes{};
     ConfigureInputAdvanced* advanced = nullptr;

@@ -1578,18 +1578,10 @@ static grant_t g_grants[GRANTS]; static uint64_t g_ngrants;
 static struct { int state; pthread_mutex_t wmu; } g_hrec_rw = {0, PTHREAD_MUTEX_INITIALIZER};
 static uint64_t g_hrec_ovw_gen;
 enum { HREC_RW_W = 1 << 30 };
-static inline void hrec_rw_pause(int *n) {
-#if defined(__aarch64__)
-    if (++*n < 64) { __asm__ volatile("yield"); return; }
-#else
-    if (++*n < 64) return;
-#endif
-    sched_yield();
-}
 static inline void hrec_rdlock(void) {
     for (int n = 0;;) {
         int s = __atomic_load_n(&g_hrec_rw.state, __ATOMIC_RELAXED);
-        if (s & HREC_RW_W) { hrec_rw_pause(&n); continue; }
+        if (s & HREC_RW_W) { dm_rw_pause(&n); continue; }
         if (__atomic_compare_exchange_n(&g_hrec_rw.state, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
 }
@@ -1597,7 +1589,7 @@ static inline void hrec_rdunlock(void) { __atomic_fetch_sub(&g_hrec_rw.state, 1,
 static inline void hrec_wrlock(void) {
     pthread_mutex_lock(&g_hrec_rw.wmu);
     __atomic_fetch_or(&g_hrec_rw.state, HREC_RW_W, __ATOMIC_SEQ_CST);
-    for (int n = 0; __atomic_load_n(&g_hrec_rw.state, __ATOMIC_ACQUIRE) != HREC_RW_W;) hrec_rw_pause(&n);
+    for (int n = 0; __atomic_load_n(&g_hrec_rw.state, __ATOMIC_ACQUIRE) != HREC_RW_W;) dm_rw_pause(&n);
 }
 static inline void hrec_wrunlock(void) {
     __atomic_fetch_and(&g_hrec_rw.state, ~HREC_RW_W, __ATOMIC_RELEASE);
@@ -4882,7 +4874,6 @@ NVN_NOPROTO(nvnProgramSetSampleShading, NVNboolean, NVNprogram *p, int mode) { (
 
 // ---------- Commands used by newer-SDK games (SMBW): most map onto existing record formats, the replay layer is unchanged ----------
 // Singular / combined forms → plural / separate forms; state the replay layer does not have yet (conditional render, depth bounds, ...) is logged once and drawing continues (better to over-draw than to drop).
-#include "../tex/nvn_deswizzle.h"
 
 NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) { h_nvnCommandBufferCopyCommands(c, n, h); }   // the replay layer treats CALL and COPY alike
 // Combined texture handle (texture id | sampler id << 20) is recorded into the texture slot as is: the replay layer takes the texture from the low 20 bits and the sampler from the high bits (nvn_mtl.m NVN_RB_SAMPT)

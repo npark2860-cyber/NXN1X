@@ -725,11 +725,7 @@ Id EmitIdentity(EmitContext& ctx, const IR::Value& value) {
 }
 
 Id EmitConditionRef(EmitContext& ctx, const IR::Value& value) {
-    const Id id{ctx.Def(value)};
-    if (!Sirit::ValidId(id)) {
-        throw NotImplementedException("Forward identity declaration");
-    }
-    return id;
+    return EmitIdentity(ctx, value);
 }
 
 void EmitReference(EmitContext&) {}

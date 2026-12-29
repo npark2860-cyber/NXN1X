@@ -305,7 +305,7 @@ static void dd_nvn_state(dd_record *record, const nvn_eden_pipeline_info *pi,
             {"stencil_back_func", "stencil_back_fail", "stencil_back_pass", "stencil_back_depth_fail",
              "stencil_back_ref", "stencil_back_mask", "stencil_back_write_mask"},
         };
-        dd_state(record, names[face][0], cmpop(state->stencil_func[face]));
+        dd_state(record, names[face][0], vk_compare_op(state->stencil_func[face]));
         dd_state(record, names[face][1], sop(state->stencil_fail[face]));
         dd_state(record, names[face][2], sop(state->stencil_zpass[face]));
         dd_state(record, names[face][3], sop(state->stencil_zfail[face]));

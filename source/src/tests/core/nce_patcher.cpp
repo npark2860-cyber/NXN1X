@@ -107,3 +107,50 @@ TEST_CASE("NCE keeps the branch-range boundary and retries oversized patch group
     REQUIRE_FALSE(retry.PatchText(bytes.first(page), text));
     CHECK(retry.GetPatchMode() == PatchMode::Split);
 }
+
+TEST_CASE("NCE checks actual branch reach before extending a patch group", "[core][nce]") {
+    using namespace Core::NCE;
+    constexpr size_t branch_range = 128 * 1024 * 1024;
+    constexpr size_t page = 0x1000;
+    constexpr u32 svc_offset = 0x24;
+    constexpr u32 svc = 0xd40000c1;
+    std::vector<u8> image(branch_range - page);
+    std::memcpy(image.data() + svc_offset, &svc, sizeof(svc));
+    const Kernel::CodeSet::Segment text{.size = svc_offset + sizeof(svc)};
+    const auto first_page = std::span<const u8>{image}.first(page);
+
+    SECTION("an unreachable SVC leaves the previous group usable") {
+        Patcher group;
+        REQUIRE(group.PatchText(first_page, text));
+        const auto patch_size = group.GetSectionSize();
+        // The images fit exactly, but the first SVC jumps past the patch section's header.
+        REQUIRE_FALSE(group.PatchText(image, text));
+        CHECK(group.GetPatchMode() == PatchMode::PostData);
+        CHECK(group.GetSectionSize() == patch_size);
+        CHECK(group.PatchedSiteCount() == 1);
+        REQUIRE(group.PatchText(first_page, text));
+        CHECK(group.PatchedSiteCount() == 2);
+
+        // Only the last accepted module gets the shared patch section.
+        constexpr u64 base = 0x8000000;
+        std::vector<u8> first(first_page.begin(), first_page.end());
+        auto second = first;
+        EntryTrampolines handlers;
+        REQUIRE_FALSE(group.RelocateAndCopy(Common::ProcessAddress{base}, text, first, &handlers));
+        REQUIRE(group.RelocateAndCopy(Common::ProcessAddress{base + page}, text, second, &handlers));
+        CHECK(handlers.contains(base + text.size));
+        CHECK(handlers.contains(base + page + text.size));
+    }
+
+    SECTION("a split caused by patch growth remains a standalone module") {
+        // The image leaves a page of reach, but its SVC stubs need more than that.
+        for (size_t offset = svc_offset; offset < page; offset += sizeof(svc)) {
+            std::memcpy(image.data() + offset, &svc, sizeof(svc));
+        }
+        Patcher split;
+        REQUIRE(split.PatchText(image, Kernel::CodeSet::Segment{.size = page}));
+        REQUIRE(split.GetPatchMode() == PatchMode::Split);
+        REQUIRE_FALSE(split.PatchText(first_page, text));
+        CHECK(split.GetPatchMode() == PatchMode::Split);
+    }
+}

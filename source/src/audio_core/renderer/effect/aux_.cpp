@@ -74,11 +74,7 @@ void AuxInfo::Update(BehaviorInfo::ErrorInfo& error_info, const InParameterVersi
 }
 
 void AuxInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
+    UpdateUsageAfterCommand();
 }
 
 void AuxInfo::InitializeResultState(EffectResultState& result_state) {}

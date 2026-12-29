@@ -55,10 +55,6 @@ void ConfigureGraphicsExtensions::Setup(const ConfigurationShared::Builder& buil
         if (widget == nullptr) {
             continue;
         }
-        if (!widget->Valid()) {
-            widget->deleteLater();
-            continue;
-        }
 
         hold.emplace(setting->Id(), widget);
 
@@ -82,11 +78,6 @@ void ConfigureGraphicsExtensions::Setup(const ConfigurationShared::Builder& buil
         auto* widget = builder.BuildWidget(setting, apply_funcs);
 
         if (widget == nullptr) {
-            continue;
-        }
-
-        if (!widget->Valid()) {
-            widget->deleteLater();
             continue;
         }
 

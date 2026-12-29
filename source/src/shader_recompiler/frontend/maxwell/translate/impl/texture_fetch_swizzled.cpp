@@ -3,7 +3,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ir/modifiers.h"
-#include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/common_funcs.h"
 
 namespace Shader::Maxwell {
 namespace {
@@ -48,12 +48,6 @@ constexpr std::array RGBA_LUT{
     G | B | A,     //
     R | G | B | A, //
 };
-
-void CheckAlignment(IR::Reg reg, size_t alignment) {
-    if (!IR::IsAligned(reg, alignment)) {
-        throw NotImplementedException("Unaligned source register {}", reg);
-    }
-}
 
 template <typename... Args>
 IR::Value Composite(TranslatorVisitor& v, Args... regs) {

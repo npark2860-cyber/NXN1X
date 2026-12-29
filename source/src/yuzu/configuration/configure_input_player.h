@@ -158,8 +158,8 @@ private:
     /// Alters the button names based on the current controller type.
     void UpdateControllerButtonNames();
 
-    /// Gets the default controller mapping for this device and auto configures the input to match.
-    void UpdateMappingWithDefaults();
+    /// Clear controller bindings without refreshing the editor or changing the selected device.
+    void ClearMappings();
 
     /// Creates a controller profile.
     void CreateProfile();

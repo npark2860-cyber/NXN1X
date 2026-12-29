@@ -14,6 +14,17 @@ public:
     explicit DummyInput() = default;
 };
 
+static void NotifyButton(Common::Input::InputDevice& device,
+                         const Common::Input::ButtonStatus& button, bool& last_value, bool force) {
+    if (force || button.value != last_value) {
+        last_value = button.value;
+        device.TriggerOnChange({
+            .type = Common::Input::InputType::Button,
+            .button_status = button,
+        });
+    }
+}
+
 class InputFromButton final : public Common::Input::InputDevice {
 public:
     explicit InputFromButton(PadIdentifier identifier_, int button_, bool turbo_, bool toggle_,
@@ -45,25 +56,11 @@ public:
     }
 
     void ForceUpdate() override {
-        const Common::Input::CallbackStatus status{
-            .type = Common::Input::InputType::Button,
-            .button_status = GetStatus(),
-        };
-
-        last_button_value = status.button_status.value;
-        TriggerOnChange(status);
+        NotifyButton(*this, GetStatus(), last_button_value, true);
     }
 
     void OnChange() {
-        const Common::Input::CallbackStatus status{
-            .type = Common::Input::InputType::Button,
-            .button_status = GetStatus(),
-        };
-
-        if (status.button_status.value != last_button_value) {
-            last_button_value = status.button_status.value;
-            TriggerOnChange(status);
-        }
+        NotifyButton(*this, GetStatus(), last_button_value, false);
     }
 
 private:
@@ -108,25 +105,11 @@ public:
     }
 
     void ForceUpdate() override {
-        const Common::Input::CallbackStatus status{
-            .type = Common::Input::InputType::Button,
-            .button_status = GetStatus(),
-        };
-
-        last_button_value = status.button_status.value;
-        TriggerOnChange(status);
+        NotifyButton(*this, GetStatus(), last_button_value, true);
     }
 
     void OnChange() {
-        const Common::Input::CallbackStatus status{
-            .type = Common::Input::InputType::Button,
-            .button_status = GetStatus(),
-        };
-
-        if (status.button_status.value != last_button_value) {
-            last_button_value = status.button_status.value;
-            TriggerOnChange(status);
-        }
+        NotifyButton(*this, GetStatus(), last_button_value, false);
     }
 
 private:

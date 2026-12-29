@@ -15,14 +15,7 @@ void I3dl2ReverbInfo::Update(BehaviorInfo::ErrorInfo& error_info,
 }
 
 void I3dl2ReverbInfo::UpdateForCommandGeneration() {
-    if (enabled) {
-        usage_state = UsageState::Enabled;
-    } else {
-        usage_state = UsageState::Disabled;
-    }
-
-    auto params{reinterpret_cast<ParameterVersion1*>(parameter.data())};
-    params->state = ParameterState::Updated;
+    UpdateParametersAfterCommand<ParameterVersion1>();
 }
 
 void I3dl2ReverbInfo::InitializeResultState(EffectResultState& result_state) {}

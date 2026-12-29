@@ -209,6 +209,8 @@ void ConfigureUi::changeEvent(QEvent* event) {
 
 void ConfigureUi::RetranslateUI() {
     ui->retranslateUi(this);
+    ui->language_combobox->setItemText(0, tr("<System>"));
+    ui->language_combobox->setItemText(1, tr("English"));
 
     for (int i = 0; i < ui->folder_icon_size_combobox->count(); i++) {
         ui->folder_icon_size_combobox->setItemText(
@@ -226,14 +228,20 @@ void ConfigureUi::RetranslateUI() {
 void ConfigureUi::InitializeLanguageComboBox() {
     ui->language_combobox->addItem(tr("<System>"), QString{});
     ui->language_combobox->addItem(tr("English"), QStringLiteral("en"));
-    QDirIterator it(QStringLiteral(":/languages"), QDirIterator::NoIteratorFlags);
+    QDirIterator it(QStringLiteral(":/languages"), {QStringLiteral("*.qm")}, QDir::Files);
     while (it.hasNext()) {
         QString locale = it.next();
         locale.truncate(locale.lastIndexOf(QLatin1Char{'.'}));
         locale.remove(0, locale.lastIndexOf(QLatin1Char{'/'}) + 1);
-        const QString lang = QLocale::languageToString(QLocale(locale).language());
-        const QString country = QLocale::territoryToString(QLocale(locale).territory());
-        ui->language_combobox->addItem(QStringLiteral("%1 (%2)").arg(lang, country), locale);
+        if (locale == QStringLiteral("en")) {
+            continue;
+        }
+        const QLocale entry(locale);
+        const QString lang = entry.nativeLanguageName();
+        const QString country = entry.nativeTerritoryName();
+        ui->language_combobox->addItem(country.isEmpty() ? lang
+                                                        : QStringLiteral("%1 (%2)").arg(lang, country),
+                                       locale);
     }
 
     // Unlike other configuration changes, interface language changes need to be reflected on the

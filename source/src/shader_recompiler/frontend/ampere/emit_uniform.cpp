@@ -83,11 +83,6 @@ void RequirePair(Context& c, u32 first, u32 zero) {
     }
 }
 
-s32 SignExtend(u32 field, u32 bits) {
-    const u32 sign{1U << (bits - 1)};
-    return static_cast<s32>((field ^ sign) - sign);
-}
-
 /// The offset at 38-53 added to an index: signed beside it (load_constant.cpp; nvdisasm prints it
 /// so).
 IR::U32 IndexedOffset(Context& c, const IR::U32& index) {

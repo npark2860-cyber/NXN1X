@@ -35,7 +35,8 @@ Kernel::KScopedAutoObject<Kernel::KProcess> SearchProcessList(Kernel::KernelCore
     return {kernel, it->GetPointerUnsafe()};
 }
 
-void GetApplicationPidGeneric(Kernel::KernelCore& kernel, HLERequestContext& ctx, ProcessList& process_list) {
+void GetApplicationPidGeneric(Kernel::KernelCore& kernel, HLERequestContext& ctx) {
+    auto process_list = kernel.GetProcessList();
     auto process = SearchProcessList(kernel, process_list, [](auto& p) { return p->IsApplication(); });
 
     IPC::ResponseBuilder rb{ctx, 4};
@@ -120,8 +121,7 @@ private:
 
     void GetApplicationProcessId(HLERequestContext& ctx) {
         LOG_DEBUG(Service_PM, "called");
-        auto list = kernel.GetProcessList();
-        GetApplicationPidGeneric(system.Kernel(), ctx, list);
+        GetApplicationPidGeneric(kernel, ctx);
     }
 
     void AtmosphereGetProcessInfo(HLERequestContext& ctx) {
@@ -247,8 +247,7 @@ public:
 private:
     void GetApplicationProcessIdForShell(HLERequestContext& ctx) {
         LOG_DEBUG(Service_PM, "called");
-        auto list = kernel.GetProcessList();
-        GetApplicationPidGeneric(system.Kernel(), ctx, list);
+        GetApplicationPidGeneric(kernel, ctx);
     }
 };
 

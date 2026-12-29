@@ -174,8 +174,6 @@ extern "C" __attribute__((weak)) void nvnh_tex_mark(void);   // stripediag (host
 #include <boost/container/flat_set.hpp>
 
 // Platform stuff //
-#include <boost/container/flat_set.hpp>
-
 #ifdef __APPLE__
 #include <unistd.h> // for chdir
 #endif
@@ -287,8 +285,6 @@ static void RemoveTitlebarFilter() {
 
 using namespace Common::Literals;
 
-#include "qt_common/discord/discord.h"
-
 #ifdef USE_DISCORD_PRESENCE
 #include "qt_common/discord/discord_impl.h"
 #endif
@@ -305,7 +301,6 @@ Q_IMPORT_PLUGIN(QCocoaIntegrationPlugin)
 #endif
 
 #ifdef _WIN32
-#include <windows.h>
 extern "C" {
 // tells Nvidia and AMD drivers to use the dedicated GPU by default on laptops with switchable
 // graphics
@@ -2090,6 +2085,15 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
             return;
         }
     }
+    // Recheck before any game service can choose a save owner.
+    auto& profiles = QtCommon::system->GetProfileManager();
+    profiles.ResetUserSaveFile();
+    if (!profiles.IsProfileDataAvailable()) {
+        QMessageBox::warning(this, tr("Profiles unavailable"),
+                             tr("NXN1X could not read profiles.dat. To protect your saves, "
+                                "the game was not started. Check the file and try again."));
+        return;
+    }
     if(!Settings::NpuSession::BeginLoading()) {
         LOG_WARNING(Frontend,"NPU session still loading or stopping; boot deferred");return;
     }
@@ -2130,9 +2134,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         // Load per game settings
         const auto file_path =
             std::filesystem::path{Common::U16StringFromBuffer(filename.utf16(), filename.size())};
-        const auto config_file_name = title_id == 0
-                                          ? Common::FS::PathToUTF8String(file_path.filename())
-                                          : fmt::format("{:016X}", title_id);
+        const auto config_file_name = Config::GetPerGameConfigName(title_id, file_path);
         {
             Settings::NpuSession::StartupRead npu_startup_read;
             QtConfig per_game_config(config_file_name, Config::ConfigType::PerGameConfig);
@@ -3670,11 +3672,15 @@ void MainWindow::OnConfigure() {
 #endif
 
     Settings::SetConfiguringGlobal(true);
+    bool reopen_for_language = false;
     ConfigureDialog configure_dialog(this, hotkey_registry, input_subsystem.get(),
                                      vk_device_records, *QtCommon::system,
                                      !multiplayer_state->IsHostingPublicRoom());
     connect(&configure_dialog, &ConfigureDialog::LanguageChanged, this,
-            &MainWindow::OnLanguageChanged);
+            [this, &reopen_for_language](const QString& locale) {
+                OnLanguageChanged(locale);
+                reopen_for_language = true;
+            });
     connect(&configure_dialog, &ConfigureDialog::ExternalContentDirsChanged, this,
             &MainWindow::OnGameListRefresh);
 
@@ -3773,6 +3779,9 @@ void MainWindow::OnConfigure() {
     UpdateStatusButtons();
     controller_dialog->refreshConfiguration();
     QtCommon::system->ApplySettings();
+    if (reopen_for_language) {
+        QTimer::singleShot(0, this, &MainWindow::OnConfigure);
+    }
 }
 
 void MainWindow::OnConfigureTas() {
@@ -4966,30 +4975,31 @@ void MainWindow::LoadTranslation() {
 
     if (UISettings::values.language.GetValue().empty()) {
         // If the selected language is empty, use system locale
-        loaded = translator.load(QLocale(), {}, {}, QStringLiteral(":/languages/"));
+        loaded = translator.load(QLocale::system(), {}, {}, QStringLiteral(":/languages/"));
     } else {
         // Otherwise load from the specified file
         loaded = translator.load(QString::fromStdString(UISettings::values.language.GetValue()),
                                  QStringLiteral(":/languages/"));
     }
 
-    if (loaded)
+    if (!loaded) {
+        loaded = translator.load(QStringLiteral("en"), QStringLiteral(":/languages/"));
+    }
+    if (loaded) {
         qApp->installTranslator(&translator);
-    else
-        UISettings::values.language = std::string("en");
+    }
 }
 
 void MainWindow::OnLanguageChanged(const QString& locale) {
-    if (UISettings::values.language.GetValue() != std::string("en"))
-        qApp->removeTranslator(&translator);
+    qApp->removeTranslator(&translator);
+    UISettings::values.language = locale.toStdString();
+    LoadTranslation();
 
     QList<QAction*> actions = game_size_actions->actions();
     for (size_t i = 0; i < default_game_icon_sizes.size(); i++) {
         actions.at(i)->setText(GetTranslatedGameIconSize(i));
     }
 
-    UISettings::values.language = locale.toStdString();
-    LoadTranslation();
     ui->retranslateUi(this);
     multiplayer_state->retranslateUi();
     UpdateWindowTitle();

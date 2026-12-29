@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/service.h"
 
@@ -24,6 +26,7 @@ public:
 
 private:
     bool TryOpen(std::string_view key, std::string_view user);
+    Result OpenRecord(std::span<const char> news_id, std::span<const char> user_id);
 
     Result Open(InBuffer<BufferAttr_HipcMapAlias> name);
     Result OpenWithNewsRecordV1(NewsRecordV1 record_buffer);
