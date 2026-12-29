@@ -678,7 +678,9 @@ void Widget::SetupComponent(const QString& label, std::function<void()>& load_fu
                                 });
 
         load_func = [this, serializer, require_checkbox, checkbox_serializer, other_setting]() {
-            bool using_global = !restore_button->isEnabled();
+            // A temporary lock on the row (e.g. DLSS owning scaling) does not mean
+            // the user restored the global value. Only the button's own state does.
+            const bool using_global = restore_button->testAttribute(Qt::WA_ForceDisabled);
             setting.SetGlobal(using_global);
             if (!using_global) {
                 setting.LoadString(serializer());
@@ -724,6 +726,7 @@ Widget::Widget(Settings::BasicSetting* setting_, const TranslationMap& translati
     }
 
     const int id = setting.Id();
+    setObjectName(QStringLiteral("option_") + QString::fromStdString(setting.GetLabel()));
 
     const auto [label, tooltip] = [&]() {
         const auto& setting_label = setting.GetLabel();

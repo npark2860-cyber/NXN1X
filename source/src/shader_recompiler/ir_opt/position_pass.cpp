@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+#include <unordered_set>
 #include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/frontend/ir/basic_block.h"
+#include "shader_recompiler/frontend/ir/breadth_first_search.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/ir/value.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -35,6 +38,41 @@ bool IsFloatBits(const IR::Value& value, int depth) {
         }
     }
     return true;
+}
+
+// The blit rectangle can affect which texel is sampled, but it is not a colour
+// parameter. Stop at image reads so their coordinates do not count as colour math.
+bool UsesRootTableForColor(const IR::Program& program) {
+    using Op = IR::Opcode;
+    const auto root_word = [](const IR::Inst* inst) -> std::optional<bool> {
+        const Op op = inst->GetOpcode();
+        if (op >= Op::GetCbufU8 && op <= Op::GetCbufU32x2 && inst->Arg(0).IsImmediate() &&
+            inst->Arg(0).U32() == 17) {
+            return true;
+        }
+        return std::nullopt;
+    };
+    const auto stop_at_image = [](const IR::Value& value) {
+        if (const auto* inst = value.TryInstRecursive()) {
+            const Op op = inst->GetOpcode();
+            // BlitConstantsPass runs before texture handles are resolved.
+            if ((op >= Op::BoundImageSampleImplicitLod && op <= Op::BoundImageRead) ||
+                (op >= Op::BindlessImageSampleImplicitLod && op <= Op::BindlessImageRead)) {
+                return IR::Value{u32{0}};
+            }
+        }
+        return value;
+    };
+    std::unordered_set<const IR::Inst*> exhausted;
+    for (const IR::Block* block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == Op::SetFragColor &&
+                IR::BreadthFirstSearchPruned(inst.Arg(2), root_word, exhausted, stop_at_image)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 } // Anonymous namespace
 
@@ -93,8 +131,8 @@ void PositionPass(Environment& env, IR::Program& program) {
         }
     }
 }
-// Switch 2 fullscreen blit vertex shaders read a parameter block from constant bank 24 (lowered to
-// bank 17, which games never bind) that the console provides itself. For a blit covering the whole
+// Switch 2 fullscreen blit shaders share constant bank 24 (lowered to bank 17)
+// with application push constants. For a blit covering the whole
 // render target it holds: texel size (0x0/0x4, again at 0x10/0x14), size (0x8/0xc), a UV scale of
 // 1 (0x18/0x1c), the UV clamp rectangle 0,0..1,1 (0x30-0x3c, read by the fragment shader), a zero
 // dither bias (0x40-0x48) and the integer source rectangle 0,0..W-1,H-1 (0x50-0x5c).
@@ -165,6 +203,12 @@ void BlitConstantsPass(Environment& env, IR::Program& program) {
                     }
                 }
             }
+        }
+        // After removing the known integer dither bias, any remaining direct
+        // colour dependency identifies application data. Preserve the whole
+        // table, including mode flags controlling which colour path runs.
+        if (UsesRootTableForColor(program)) {
+            return;
         }
     }
     bool used{};

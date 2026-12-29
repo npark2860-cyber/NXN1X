@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
@@ -2029,11 +2030,17 @@ std::optional<ConstBufferAddr> NativeSeparateTexture(IR::Value handle, const IR:
 struct NativePoolSamplers {
     std::optional<u32> cbuf;
     std::optional<u32> literal;
+    std::optional<u32> second_literal;
+    std::optional<u32> volume_literal;
+    std::optional<u32> line_literal;
+    std::optional<u32> array_literal;
+    bool cube{};
+    bool vertex_pool{};
 };
 
 std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTranslateInfo& host,
                                                  NativePoolSamplers& samplers, IR::Block& block,
-                                                 IR::Inst& inst) {
+                                                 IR::Inst& inst, bool compute, bool checked_graphics = false) {
     if (!host.support_handle_table_arrays) {
         return std::nullopt;
     }
@@ -2051,9 +2058,13 @@ std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTra
         }
         const auto source = combine->Arg(1 - i).Resolve();
         const bool literal = source.IsImmediate();
-        // Set 1 holds the cbuf sampler. Set 2 is independent: its literal
-        // sampler need not match the one supplied at draw time.
-        const u32 sets = literal ? 3 : 2;
+        if ((compute || checked_graphics) && !literal) {
+            continue;
+        }
+        // Allow for set zero and both graphics stages (up to five fragment
+        // pools and two vertex pools). Keep the original limits for simple
+        // handles and compute.
+        const u32 sets = checked_graphics ? 8 : compute ? 4 : literal ? 3 : 2;
         if (std::min({host.max_per_stage_descriptor_sampled_images, host.max_per_stage_resources,
                       host.max_per_stage_descriptor_samplers, host.max_descriptor_set_samplers,
                       host.max_descriptor_set_sampled_images}) < sets * TextureDescriptor::NVN2_POOL_SIZE) {
@@ -2076,17 +2087,59 @@ std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTra
                 continue;
             }
         }
-        auto& sampler = literal ? samplers.literal : samplers.cbuf;
+        const auto type = inst.Flags<IR::TextureInstInfo>().type.Value();
+        if (compute && samplers.cube) continue;
+        const bool second = (compute || checked_graphics) && samplers.literal &&
+                            *samplers.literal != offset;
+        auto& sampler = type == TextureType::ColorArray2D ? samplers.array_literal
+                      : type == TextureType::Color3D ? samplers.volume_literal
+                      : type == TextureType::Color1D ? samplers.line_literal
+                      : second ? samplers.second_literal
+                      : literal ? samplers.literal : samplers.cbuf;
         if (sampler && *sampler != offset) {
             continue;
+        }
+        // Each literal view type occupies its own set, even with identical
+        // sampler bits. Preserve the fragment and vertex layout capacities.
+        if (!sampler && literal && (samplers.array_literal || type == TextureType::ColorArray2D ||
+                                    (!compute && samplers.volume_literal))) {
+            const unsigned used = unsigned(samplers.literal.has_value()) +
+                                  unsigned(samplers.second_literal.has_value()) +
+                                  unsigned(samplers.volume_literal.has_value()) +
+                                  unsigned(samplers.line_literal.has_value()) +
+                                  unsigned(samplers.array_literal.has_value());
+            if (used >= (samplers.vertex_pool ? 2U : 4U)) continue;
+        }
+        const auto fallback = select->Arg(1).Resolve();
+        if (!fallback.IsImmediate()) {
+            continue;
+        }
+        const u32 alt = fallback.U32() ^ (outer ? offset : 0U);
+        if (checked_graphics) {
+            // A predicate may be restored from packed flags or check another
+            // load of the same address. Preserve the guest select, including
+            // its predicate. Check the actual selected word before indexing:
+            // subtracting the literal also rejects mismatched sampler bits.
+            if (!alt || alt >= TextureDescriptor::NVN2_POOL_SIZE) {
+                continue;
+            }
+            IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::U32 selected{outer ? IR::U32{ir.ISub(IR::U32{handle}, ir.Imm32(offset))}
+                                         : IR::U32{idx}};
+            const auto valid = ir.ILessThan(selected, ir.Imm32(TextureDescriptor::NVN2_POOL_SIZE), false);
+            const IR::U32 index{ir.Select(valid, selected, ir.Imm32(alt))};
+            sampler = offset;
+            return ConstBufferAddr{.index = 0U, .offset = offset,
+                                   .secondary_index = TextureDescriptor::NVN2_POOL_SAMPLER,
+                                   .secondary_offset = 0, .dynamic_offset = index,
+                                   .count = 1, .has_secondary = true};
         }
         const auto [condition, inverted] = UnpackNativePredicate(select->Arg(0), true);
         if (inverted) {
             continue;
         }
         const auto* check = AsInstruction(condition, IR::Opcode::UGreaterThan);
-        const auto fallback = select->Arg(1).Resolve();
-        if (!check || !check->Arg(1).Resolve().IsImmediate() || !fallback.IsImmediate()) {
+        if (!check || !check->Arg(1).Resolve().IsImmediate()) {
             continue;
         }
         const auto* add = AsInstruction(check->Arg(0).Resolve(), IR::Opcode::IAdd32);
@@ -2102,7 +2155,6 @@ std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTra
         const u32 span = check->Arg(1).Resolve().U32();
         // If the OR precedes the select, both arms must carry the same
         // sampler. XOR leaves any differing high bit outside the pool.
-        const u32 alt = fallback.U32() ^ (outer ? offset : 0U);
         if (!lo || lo >= TextureDescriptor::NVN2_POOL_SIZE || span >= TextureDescriptor::NVN2_POOL_SIZE - lo ||
             alt < lo || alt > lo + span) {
             continue;
@@ -2121,6 +2173,35 @@ std::optional<ConstBufferAddr> NativePoolTexture(IR::Value handle, const HostTra
     return std::nullopt;
 }
 
+// Keep the per-invocation cube index when the source is masked to the
+// entire pool and clamped to its populated suffix. The sampler is constant,
+// and no other compute pool may share this descriptor set.
+std::optional<ConstBufferAddr> NativeCubePool(IR::Value handle, const HostTranslateInfo& host,
+                                             NativePoolSamplers& samplers) {
+    if (!host.support_handle_table_arrays || samplers.literal || samplers.second_literal ||
+        samplers.volume_literal || samplers.cube ||
+        std::min({host.max_per_stage_descriptor_sampled_images, host.max_per_stage_resources,
+                  host.max_per_stage_descriptor_samplers, host.max_descriptor_set_samplers,
+                  host.max_descriptor_set_sampled_images}) < 4 * TextureDescriptor::NVN2_POOL_SIZE) {
+        return std::nullopt;
+    }
+    const auto* pack = AsInstruction(handle, IR::Opcode::BitwiseOr32);
+    if (!pack || !pack->Arg(1).Resolve().IsImmediate()) return std::nullopt;
+    const u32 bits = pack->Arg(1).Resolve().U32();
+    const auto* clamp = AsInstruction(pack->Arg(0), IR::Opcode::UMax32);
+    if (!bits || (bits & 0xfffffU) || !clamp || !clamp->Arg(1).Resolve().IsImmediate())
+        return std::nullopt;
+    const auto* mask = AsInstruction(clamp->Arg(0), IR::Opcode::BitwiseAnd32);
+    const u32 lo = clamp->Arg(1).Resolve().U32();
+    if (!mask || mask->Arg(1).Resolve() != IR::Value{TextureDescriptor::NVN2_POOL_SIZE - 1U} ||
+        !lo || lo >= TextureDescriptor::NVN2_POOL_SIZE) return std::nullopt;
+    samplers.cube = true;
+    return ConstBufferAddr{.index = 0U, .offset = bits,
+                           .secondary_index = TextureDescriptor::NVN2_POOL_SAMPLER,
+                           .secondary_offset = lo, .dynamic_offset = IR::U32{pack->Arg(0)},
+                           .count = 1, .has_secondary = true};
+}
+
 TextureInst MakeInst(HandleSearch& search, IR::Inst& inst, NativePoolSamplers& samplers) {
     Environment& env = search.env;
     const HostTranslateInfo& host_info = search.host_info;
@@ -2132,14 +2213,18 @@ TextureInst MakeInst(HandleSearch& search, IR::Inst& inst, NativePoolSamplers& s
         if (env.IsNativeProgram() && !IsStorageImageOpcode(IndexedInstruction(inst)) &&
             inst.Flags<IR::TextureInstInfo>().type != TextureType::Buffer) {
             const auto flags = inst.Flags<IR::TextureInstInfo>();
-            if (env.ShaderStage() == Stage::Fragment && flags.type == TextureType::Color2D &&
+            const bool compute = env.ShaderStage() == Stage::Compute;
+            const bool compute_sample = compute && UseReEngineNvnPath() &&
+                inst.GetOpcode() == IR::Opcode::BindlessImageSampleExplicitLod;
+            const bool pool_type = flags.type == TextureType::Color2D ||
+                                   (compute_sample && flags.type == TextureType::Color3D);
+            if ((env.ShaderStage() == Stage::Fragment || compute_sample) && pool_type &&
                 !flags.is_depth &&
                 (IndexedInstruction(inst) != IR::Opcode::ImageFetch || inst.Arg(4).IsEmpty())) {
-                if (auto pool = NativePoolTexture(handle, host_info, samplers, *block, inst)) {
+                if (auto pool = NativePoolTexture(handle, host_info, samplers, *block, inst, compute)) {
                     return TextureInst{.cbuf = *pool, .inst = &inst, .block = block};
                 }
             }
-            const bool compute = env.ShaderStage() == Stage::Compute;
             if (auto separate = NativeSeparateTexture(handle, block, compute)) {
                 return TextureInst{.cbuf = *separate, .inst = &inst, .block = block};
             }
@@ -2175,6 +2260,39 @@ TextureInst MakeInst(HandleSearch& search, IR::Inst& inst, NativePoolSamplers& s
                 g_handle_index = IR::Value{};
             }
             if (!built) {
+                // A varying NVN2 material handle cannot be replaced by a
+                // constant-buffer word common to the entire draw. Only use
+                // this path after the normal handle and table programs fail.
+                if (env.IsNativeProgram() && sampled && UseReEngineNvnPath()) {
+                    const auto flags = inst.Flags<IR::TextureInstInfo>();
+                    const auto stage = env.ShaderStage();
+                    const bool typed = Settings::GetCurrentProgramID() == 0x0400569027BF4000ULL &&
+                                       !flags.is_depth;
+                    samplers.vertex_pool = stage == Stage::VertexB;
+                    if (typed && stage == Stage::Compute && flags.type == TextureType::ColorCube &&
+                        inst.GetOpcode() == IR::Opcode::BindlessImageSampleExplicitLod) {
+                        if (auto pool = NativeCubePool(handle, host_info, samplers)) {
+                            return TextureInst{.cbuf = *pool, .inst = &inst, .block = block};
+                        }
+                    }
+                    const bool extended = typed &&
+                        ((stage == Stage::VertexB && flags.type == TextureType::Color3D &&
+                          inst.GetOpcode() == IR::Opcode::BindlessImageSampleExplicitLod &&
+                          !samplers.second_literal) ||
+                         (stage == Stage::Fragment && flags.type == TextureType::ColorArray2D &&
+                          inst.GetOpcode() == IR::Opcode::BindlessImageSampleImplicitLod));
+                    const bool supported = stage == Stage::Fragment
+                        ? flags.type == TextureType::Color1D || flags.type == TextureType::Color2D ||
+                          flags.type == TextureType::Color3D
+                        : stage == Stage::VertexB && flags.type == TextureType::Color2D;
+                    if ((supported || extended) && !flags.is_depth &&
+                        (IndexedInstruction(inst) != IR::Opcode::ImageFetch || inst.Arg(4).IsEmpty())) {
+                        if (auto pool = NativePoolTexture(handle, host_info, samplers, *block, inst,
+                                                          false, true)) {
+                            return TextureInst{.cbuf = *pool, .inst = &inst, .block = block};
+                        }
+                    }
+                }
                 // Not computable for a whole draw (a handle that changes in a loop): keep the
                 // earlier search through loads, which at least gives the shader a texture.
                 const IR::Inst* legacy_inst{};
@@ -2354,13 +2472,20 @@ public:
                    desc.cbuf_offset == existing.cbuf_offset &&
                    desc.shift_left == existing.shift_left &&
                    desc.secondary_cbuf_index == existing.secondary_cbuf_index &&
-                   desc.secondary_cbuf_offset == existing.secondary_cbuf_offset &&
+                   (desc.secondary_cbuf_offset == existing.secondary_cbuf_offset ||
+                    (desc.UsesNvn2Pool() && UseReEngineNvnPath())) &&
                    desc.secondary_shift_left == existing.secondary_shift_left &&
                    desc.count == existing.count && desc.size_shift == existing.size_shift &&
                    desc.handle_program == existing.handle_program &&
                    desc.handle_is_pointer_word == existing.handle_is_pointer_word;
         })};
         // TODO: Read this from TIC
+        // A pooled descriptor's secondary offset is the lowest slot to
+        // populate, not part of the sampler identity. Share its widest range.
+        if (desc.UsesNvn2Pool() && UseReEngineNvnPath()) {
+            auto& first = texture_descriptors[index].secondary_cbuf_offset;
+            first = std::min(first, desc.secondary_cbuf_offset);
+        }
         texture_descriptors[index].is_multisample |= desc.is_multisample;
         texture_descriptors[index].is_integer |= desc.is_integer;
         texture_descriptors[index].is_descriptor_array |= desc.is_descriptor_array;

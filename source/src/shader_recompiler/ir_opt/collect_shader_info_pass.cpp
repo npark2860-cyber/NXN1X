@@ -139,6 +139,8 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::LoadStorage32:
     case IR::Opcode::LoadStorage64:
     case IR::Opcode::LoadStorage128:
+    case IR::Opcode::WriteGlobal32:
+    case IR::Opcode::WriteStorage32:
         info.requires_coherent_global_memory |= inst.Flags<bool>();
         break;
     default:

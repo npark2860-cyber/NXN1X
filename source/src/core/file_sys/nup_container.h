@@ -26,8 +26,9 @@ struct NupDecompressCache;
  * its updates and add-on content in one file. Layout:
  *
  *   Superblock (0x80 bytes, magic "NUP\x01")
- *   Table of Contents (packages, dir/file nodes, children array, string pool)
- *   Blob region (per-file extents, raw or zstd codec, 16-byte aligned)
+ *   Table of Contents (packages, dir/file nodes, children array, string pool),
+ *     either before the blob region or appended after it
+ *   Blob region (16-byte aligned raw, zstd or LZ4B extents)
  *
  * Per-package meta TLVs carry NPDM bytes, title names (default + localized),
  * icons and a display version. All integers little-endian.
@@ -95,7 +96,8 @@ public:
 
     /// Opens a member file by node index; raw extents are zero-copy views into
     /// the container, zstd extents are decompressed only as far as reads reach,
-    /// cached in memory or, when large, in a temporary file.
+    /// cached in memory or, when large, in a temporary file. LZ4B reads only
+    /// the independent blocks intersecting the requested range.
     VirtualFile OpenFile(std::size_t file_index);
 
     VirtualDir GetExeFSDir(std::size_t package_index);
@@ -112,10 +114,12 @@ public:
 
     bool IsZstdMember(std::size_t file_index) const {
         return file_index < files.size() && files[file_index].size != 0 &&
-               files[file_index].codec != 0;
+               files[file_index].codec == CodecZstd;
     }
 
 private:
+    static constexpr u8 CodecZstd = 1;
+
     struct DirNode {
         std::string name;
         u32 first_child{};
@@ -129,6 +133,7 @@ private:
         u64 extent_offset{};
         u64 extent_size{};
         u8 codec{};
+        u32 lz4_block_size{};
     };
 
     bool Parse();
@@ -136,14 +141,13 @@ private:
     bool ValidateDirTree() const;
     /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
     void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
-    VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);
+    VirtualFile OpenFileAs(std::size_t file_index, const std::string& name) const;
     /// Whether a member starts with the zstd frame magic; nothing when it cannot be read.
     std::optional<bool> HasZstdMagic(std::size_t file_index) const;
     /// A sound sibling to serve in place of a damaged .zs member, if any.
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
                                            std::span<const std::size_t> siblings) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
-    std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 
     VirtualFile file;
     Loader::ResultStatus status{Loader::ResultStatus::ErrorNullFile};

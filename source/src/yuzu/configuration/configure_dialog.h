@@ -30,6 +30,7 @@ class ConfigureGraphicsExtensions;
 class ConfigureHotkeys;
 class ConfigureInput;
 class ConfigureProfileManager;
+class ConfigurePointer;
 class ConfigureSystem;
 class ConfigureNetwork;
 class ConfigureUi;
@@ -71,15 +72,13 @@ private:
     void HandleApplyButtonClicked();
 
     void SetConfiguration();
-    void UpdateVisibleTabs();
-    void PopulateSelectionList();
 
     std::unique_ptr<Ui::ConfigureDialog> ui;
     HotkeyRegistry& registry;
 
     Core::System& system;
     std::unique_ptr<ConfigurationShared::Builder> builder;
-    std::vector<ConfigurationShared::Tab*> tab_group;
+    std::unique_ptr<ConfigurePointer> pointer_tab;
 
     std::unique_ptr<ConfigureApplets> applets_tab;
     std::unique_ptr<ConfigureAudio> audio_tab;

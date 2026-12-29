@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
+#include <QLocale>
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -17,6 +18,8 @@
 #include "yuzu/configuration/configure_cpu.h"
 #include "yuzu/configuration/configure_debug_tab.h"
 #include "yuzu/configuration/configure_dialog.h"
+#include "yuzu/configuration/configure_pointer.h"
+#include "yuzu/configuration/settings_view.h"
 #include "yuzu/configuration/configure_filesystem.h"
 #include "yuzu/configuration/configure_general.h"
 #include "yuzu/configuration/configure_graphics.h"
@@ -66,44 +69,21 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
 
     ui->setupUi(this);
 
-    ui->tabWidget->addTab(applets_tab.get(), tr("Applets"));
-    ui->tabWidget->addTab(audio_tab.get(), tr("Audio"));
-    ui->tabWidget->addTab(cpu_tab.get(), tr("CPU"));
-    ui->tabWidget->addTab(debug_tab_tab.get(), tr("Debug"));
-    ui->tabWidget->addTab(filesystem_tab.get(), tr("Filesystem"));
-    ui->tabWidget->addTab(general_tab.get(), tr("General"));
-    ui->tabWidget->addTab(graphics_tab.get(), tr("Graphics"));
-    ui->tabWidget->addTab(graphics_advanced_tab.get(), tr("GraphicsAdvanced"));
-    ui->tabWidget->addTab(graphics_extensions_tab.get(), tr("GraphicsExtra"));
-    ui->tabWidget->addTab(hotkeys_tab.get(), tr("Hotkeys"));
-    ui->tabWidget->addTab(input_tab.get(), tr("Controls"));
-    ui->tabWidget->addTab(profile_tab.get(), tr("Profiles"));
-    ui->tabWidget->addTab(network_tab.get(), tr("Network"));
-    ui->tabWidget->addTab(system_tab.get(), tr("System"));
-    ui->tabWidget->addTab(ui_tab.get(), tr("Game List"));
-    ui->tabWidget->addTab(web_tab.get(), tr("Web"));
-
     web_tab->SetWebServiceConfigEnabled(enable_web_config);
     hotkeys_tab->Populate(registry);
 
     input_tab->Initialize(input_subsystem);
+    input_tab->SetHotkeys(hotkeys_tab.get());
+    connect(this, &QDialog::rejected, input_tab.get(), &ConfigureInput::RestoreConfiguration);
+    pointer_tab = std::make_unique<ConfigurePointer>(system, this);
 
     general_tab->SetResetCallback([&] { this->close(); });
 
     SetConfiguration();
     graphics_tab->BindGraphicsPath(*cpu_tab, *graphics_advanced_tab, *graphics_extensions_tab);
-    PopulateSelectionList();
-
-    connect(ui->tabWidget, &QTabWidget::currentChanged, this, [this](int index) {
-        if (index != -1) {
-            debug_tab_tab->SetCurrentIndex(0);
-        }
-    });
     connect(ui_tab.get(), &ConfigureUi::LanguageChanged, this, &ConfigureDialog::OnLanguageChanged);
     connect(general_tab.get(), &ConfigureGeneral::ExternalContentDirsChanged, this,
             &ConfigureDialog::ExternalContentDirsChanged);
-    connect(ui->selectorList, &QListWidget::itemSelectionChanged, this,
-            &ConfigureDialog::UpdateVisibleTabs);
 
     if (system.IsPoweredOn()) {
         QPushButton* apply_button = ui->buttonBox->addButton(QDialogButtonBox::Apply);
@@ -111,10 +91,35 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
                 &ConfigureDialog::HandleApplyButtonClicked);
     }
 
-    adjustSize();
-    ui->selectorList->setCurrentRow(0);
-
-    // Selects the leftmost button on the bottom bar (Cancel as of writing)
+    const bool running = system.IsPoweredOn();
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    setWindowTitle(ko ? QStringLiteral("NXN1X 환경 설정") : tr("NXN1X Configuration"));
+    ui->label->setText(running
+        ? (ko ? QStringLiteral("게임 실행 중에는 일부 설정이 잠깁니다.")
+              : tr("Some settings are locked while running."))
+        : (ko ? QStringLiteral("게임별 변경은 해당 게임의 속성에서 설정하세요.")
+              : tr("Use game properties to override shared values.")));
+    SettingsPages pages{*cpu_tab, *graphics_tab, *graphics_advanced_tab, *system_tab, *audio_tab,
+                        *input_tab, *ui->buttonBox, !running || Settings::CurrentProgramIsSwitch2(),
+                        running, input_tab.get(), hotkeys_tab.get(), pointer_tab.get(),
+                        general_tab.get(), profile_tab.get(), {}};
+    pages.tools = {
+        {ko ? QStringLiteral("사용자 관리") : tr("Profiles"), profile_tab.get()},
+        {ko ? QStringLiteral("콘텐츠 폴더 · 일반") : tr("General"), general_tab.get()},
+        {ko ? QStringLiteral("게임 목록 · 테마") : tr("Game List"), ui_tab.get()},
+        {tr("Filesystem"), filesystem_tab.get()},
+        {tr("Network"), network_tab.get()},
+        {tr("Web"), web_tab.get()},
+        {tr("Applets"), applets_tab.get()},
+        {tr("System"), system_tab.get()},
+        {tr("CPU"), cpu_tab.get()},
+        {tr("Graphics device"), graphics_tab.get()},
+        {tr("Advanced graphics"), graphics_advanced_tab.get()},
+        {tr("Graphics extensions"), graphics_extensions_tab.get()},
+        {tr("Audio devices"), audio_tab.get()},
+        {tr("Debug"), debug_tab_tab.get()},
+    };
+    ui->settingsLayout->addWidget(BuildSettingsView(*this, pages));
     ui->buttonBox->setFocus();
 }
 
@@ -129,6 +134,7 @@ void ConfigureDialog::ApplyConfiguration() {
     profile_tab->ApplyConfiguration();
     filesystem_tab->ApplyConfiguration();
     input_tab->ApplyConfiguration();
+    pointer_tab->ApplyConfiguration();
     hotkeys_tab->ApplyConfiguration(registry);
     cpu_tab->ApplyConfiguration();
     graphics_tab->ApplyConfiguration();
@@ -152,48 +158,12 @@ void ConfigureDialog::changeEvent(QEvent* event) {
 }
 
 void ConfigureDialog::RetranslateUI() {
-    const int old_row = ui->selectorList->currentRow();
-    const int old_index = ui->tabWidget->currentIndex();
-
     ui->retranslateUi(this);
-
-    PopulateSelectionList();
-    ui->selectorList->setCurrentRow(old_row);
-
-    UpdateVisibleTabs();
-    ui->tabWidget->setCurrentIndex(old_index);
 }
 
 void ConfigureDialog::HandleApplyButtonClicked() {
     UISettings::values.configuration_applied = true;
     ApplyConfiguration();
-}
-
-Q_DECLARE_METATYPE(QList<QWidget*>);
-
-void ConfigureDialog::PopulateSelectionList() {
-    const std::array<std::pair<QString, QList<QWidget*>>, 6> items{
-        {{tr("General"),
-          {general_tab.get(), hotkeys_tab.get(), ui_tab.get(), web_tab.get(), debug_tab_tab.get()}},
-         {tr("System"),
-          {system_tab.get(), profile_tab.get(), network_tab.get(), filesystem_tab.get(),
-           applets_tab.get()}},
-         {tr("CPU"), {cpu_tab.get()}},
-         {tr("Graphics"),
-          {graphics_tab.get(), graphics_advanced_tab.get(), graphics_extensions_tab.get()}},
-         {tr("Audio"), {audio_tab.get()}},
-         {tr("Controls"), input_tab->GetSubTabs()}},
-    };
-
-    [[maybe_unused]] const QSignalBlocker blocker(ui->selectorList);
-
-    ui->selectorList->clear();
-    for (const auto& entry : items) {
-        auto* const item = new QListWidgetItem(entry.first);
-        item->setData(Qt::UserRole, QVariant::fromValue(entry.second));
-
-        ui->selectorList->addItem(item);
-    }
 }
 
 void ConfigureDialog::OnLanguageChanged(const QString& locale) {
@@ -204,22 +174,4 @@ void ConfigureDialog::OnLanguageChanged(const QString& locale) {
     ApplyConfiguration();
     RetranslateUI();
     SetConfiguration();
-}
-
-void ConfigureDialog::UpdateVisibleTabs() {
-    const auto items = ui->selectorList->selectedItems();
-    if (items.isEmpty()) {
-        return;
-    }
-
-    [[maybe_unused]] const QSignalBlocker blocker(ui->tabWidget);
-
-    ui->tabWidget->clear();
-
-    const auto tabs = qvariant_cast<QList<QWidget*>>(items[0]->data(Qt::UserRole));
-
-    for (auto* const tab : tabs) {
-        LOG_DEBUG(Frontend, "{}", tab->accessibleName().toStdString());
-        ui->tabWidget->addTab(tab, tab->accessibleName());
-    }
 }

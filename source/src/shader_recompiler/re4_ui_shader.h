@@ -7,6 +7,23 @@
 
 namespace Shader {
 
+// Same allowlist as the Switch 2 backend's nvnh_re_engine_replay().
+// Read the running program on each call, including disk-cache translation.
+[[nodiscard]] inline bool UseReEngineNvnPath() {
+    if (!Settings::CurrentProgramIsSwitch2()) {
+        return false;
+    }
+    switch (Settings::GetCurrentProgramID()) {
+    case 0x0400C76024710000ULL: // PRAGMATA
+    case 0x0400569027BF4000ULL: // Resident Evil 4 Gold
+    case 0x04000470212CE000ULL: // Kunitsu-Gami
+        return true;
+    default:
+        return false;
+    }
+}
+
+
 // RE4 Gold (Switch 2): its menu UI vertex shader (e43ef1dafc3ce09f) reads a bindless constant buffer
 // in ALU instructions (op 0xb08), and the pipeline only builds in time when the global-memory
 // helpers of the graphics stages are not inlined (inlined, the driver's compile stalled). Both are

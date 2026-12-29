@@ -58,6 +58,7 @@ enum class NativeFrontend : u8 {
 };
 
 [[nodiscard]] NativeFrontend NativeFrontendMode();
+[[nodiscard]] bool TraceNativeRejections();
 
 /// Counts actual NVN2 choices. A retry is counted separately from a shader refusal.
 void NoteNativeChoice(u64 key, bool direct, std::string_view reason);
@@ -79,7 +80,7 @@ struct NativeLoweringInputs {
 // surf1d: bindless surface accesses on 1D/buffer/1D array surfaces are lowered (per title;
 // NXN1X_SURF_1D=0/1 overrides).
 [[nodiscard]] bool NativeSurface1D();
-// Geometry exit FMUL/FADD/MUFU/IADD3, TLD .LL and TXQ/SUST with a uniform handle, USHF.S32 and IMAD
+// TLD .LL and TXQ/SUST with a uniform handle, USHF.S32 and IMAD
 // with -Rc (per title; NXN1X_EXT_FORMS=0/1 overrides).
 [[nodiscard]] bool NativeExtendedForms();
 

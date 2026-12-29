@@ -182,6 +182,55 @@ typedef struct { const prog_t *prog; int32_t stages; } p_bind_program;
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } p_bind_state;
 typedef struct { int32_t first, n; uint32_t st[32]; } p_bind_vattr;
 typedef struct { int32_t first, n; vs_st st[16]; } p_bind_vstream;
+#if DM_WINDOWS
+// Model heaps are budgeted using GetCommandMemoryUsed. Store only nonzero words
+// when that saves a full record alignment unit. Keep the real cursor (including
+// padding) as the reported length, so in-place patches and CopyCommands agree.
+// A negative first slot distinguishes the bitmap from a dense binding. The
+// word count includes zeroes, since even a zero stride/divisor replaces state.
+typedef struct { int32_t tag; uint32_t mask, words[32]; } p_vertex_words;
+static inline size_t pack_vertex_words(p_vertex_words *out, const void *src, unsigned count) {
+    if (count < 2 || count > 32) return 0;
+    uint32_t mask = 0;
+    unsigned used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t word;
+        memcpy(&word, (const uint8_t *)src + i * 4, 4);
+        if (!word) continue;
+        mask |= UINT32_C(1) << i;
+        out->words[used++] = word;
+    }
+    if ((used + 1) / 2 == (count + 1) / 2) return 0;
+    out->tag = -(int32_t)count;
+    out->mask = mask;
+    return 8 + used * 4;
+}
+static inline int unpack_vertex_words(void *dst, const void *src, uint32_t bytes, int stream) {
+    if (bytes < 8) return 0;
+    int32_t first;
+    uint32_t n;
+    memcpy(&first, src, 4);
+    memcpy(&n, (const uint8_t *)src + 4, 4);
+    const uint8_t *p = (const uint8_t *)src + 8;
+    if (first >= 0) {
+        const unsigned limit = stream ? 16 : 32, step = stream ? 8 : 4;
+        if ((unsigned)first > limit || n > limit - (unsigned)first || n * step > bytes - 8) return 0;
+        if (!stream) memset(dst, 0, 32 * 4);
+        memcpy((uint8_t *)dst + first * step, p, n * step);
+        return 1;
+    }
+    const unsigned count = 0u - (uint32_t)first;
+    if (count > 32 || (stream && (count & 1)) || (count < 32 && (n >> count))) return 0;
+    if ((unsigned)__builtin_popcount(n) * 4 > bytes - 8) return 0;
+    memset(dst, 0, (stream ? count : 32) * 4);
+    while (n) {
+        memcpy((uint8_t *)dst + __builtin_ctz(n) * 4, p, 4);
+        n &= n - 1;
+        p += 4;
+    }
+    return 1;
+}
+#endif
 typedef struct { int32_t first, n; NVNbufferRange r[16]; } p_bind_vbuf;
 // Games measure scratch recordings to size resource heaps. Keep a single bounded binding at 24 bytes including its header (the native vertex-buffer command is 24 bytes).
 // Larger ranges retain the full record; replay expands compact records to the same state, with the full 64-bit GPU address.

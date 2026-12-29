@@ -64,6 +64,12 @@ add_executable(yuzu
     configuration/configure_debug_tab.ui
     configuration/configure_dialog.cpp
     configuration/configure_dialog.h
+    configuration/settings_view.cpp
+    configuration/settings_view.h
+    configuration/configure_pointer.cpp
+    configuration/configure_pointer.h
+    configuration/frame_target_widget.cpp
+    configuration/frame_target_widget.h
     configuration/configure_filesystem.cpp
     configuration/configure_filesystem.h
     configuration/configure_filesystem.ui

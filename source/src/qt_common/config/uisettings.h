@@ -125,8 +125,10 @@ struct Values {
                                           true,
                                           true};
     Setting<bool> hide_mouse{
-        linkage, true, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
+        linkage, false, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
         true,    true};
+    // Permission to capture on the user's shortcut. Capture itself is never persisted.
+    Setting<bool> joycon_mouse{linkage, false, "joyCon2Mouse", Category::Ui};
     Setting<bool> controller_applet_disabled{linkage, false, "disableControllerApplet",
                                              Category::UiGeneral};
     // Set when Vulkan is known to crash the application
@@ -252,7 +254,7 @@ void SaveWindowState();
 void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
 
 // sync with uisettings.cpp
-extern const std::array<Shortcut, 37> default_hotkeys;
+extern const std::array<Shortcut, 38> default_hotkeys;
 
 } // namespace UISettings
 

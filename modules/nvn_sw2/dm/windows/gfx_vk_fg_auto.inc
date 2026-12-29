@@ -5,8 +5,13 @@ typedef struct {
     unsigned w, h, found, draws, conflict;
     fg_native_pair pair;
     fg_native_history history;
+    fg_native_shared_clip clip;
+    unsigned clip_draws, clip_w, clip_h;
     fg_native_camera scene;
     unsigned translated, attempts;
+    fg_native_camera affine;
+    uint64_t affine_depth;
+    unsigned layouts[32], layout_count, affine_found, affine_conflict;
     fg_native_camera packed[8];
     unsigned packed_count, overflow;
 } fg_native_inputs;
@@ -49,36 +54,80 @@ static int fg_native_attachment(unsigned slot, const view_t *v) {
 static void fg_native_draw(void) {
     fg_native_inputs *n = &fg_auto.native;
     if (!n->net || n->frame + 1 != g_tex_frame || !S.sh[0] ||
-        !S.rt_has_dep || S.rt_dep.serial != n->depth || !P_da.imageView ||
+        !S.rt_has_dep || !S.rt_dep.serial || !P_da.imageView ||
         !S.ds.dt || P_ri.layerCount != 1 ||
         !fg_native_attachment(8, S.rt_has_dview ? &S.rt_dview : NULL)) return;
     // Some renderers reconstruct velocity later, outside the depth pass.
     // Match that pass to the current SR request at replay, including jitter.
-    const int scene = !n->translated && n->attempts < 8 && nvn_fg_collecting();
-    int paired = 0;
-    if (n->draws < 4 && !n->conflict && S.pass_w == n->w && S.pass_h == n->h) {
+    const int same_depth = S.rt_dep.serial == n->depth;
+    const int scene = same_depth && !n->translated && n->attempts < 8 && nvn_fg_collecting();
+    // A dynamic viewport may be smaller than its fixed-size depth and motion
+    // attachments. Check its extent against this frame's request at replay.
+    const float vw = S.vp[0][2], vh = fabsf(S.vp[0][3]);
+    const int origin = S.vp[0][0] == 0 && (S.vp[0][3] < 0 ? S.vp[0][1] == vh : S.vp[0][1] == 0);
+    const int viewport = same_depth && n->clip_draws < 4 && !n->clip.conflict && origin &&
+        vw > 0 && vh > 0 && vw <= S.pass_w && vh <= S.pass_h &&
+        vw == floorf(vw) && vh == floorf(vh);
+    const int full = same_depth && n->draws < 4 && S.pass_w == n->w && S.pass_h == n->h;
+    // A renderer may rotate depth while reusing velocity. Follow the depth
+    // actually bound with that velocity, then require its serial at OP_DLSS.
+    const int grid = origin && vw == n->w && vh == n->h && vw <= S.pass_w && vh <= S.pass_h;
+    const int seek = !n->affine_depth && grid && !n->translated && !n->found;
+    int paired = 0, clip = 0;
+    if (!n->conflict && (full || viewport || seek)) {
         for (int slot = 0; slot < S.ncol; ++slot) {
             if (S.rt_has_col[slot] && S.rt_col[slot].serial == n->motion && P_ca[slot].imageView &&
                 fg_native_attachment(slot, S.rt_has_cview[slot] ? &S.rt_cview[slot] : NULL)) {
-                paired = 1;
-                ++n->draws;
+                if (seek && nvn_fg_collecting()) n->affine_depth = S.rt_dep.serial;
+                if (full) { paired = 1; ++n->draws; }
+                if (viewport && nvn_fg_collecting()) {
+                    clip = 1;
+                    ++n->clip_draws;
+                }
                 break;
             }
         }
     }
-    if (!paired && !scene) return;
+    // Hundreds of instances can precede the camera, including depth-only
+    // draws. Budget distinct UBO layouts instead of individual instances.
+    const unsigned limit = sizeof n->layouts / sizeof n->layouts[0];
+    const int affine = grid && n->affine_depth == S.rt_dep.serial && !n->affine_conflict &&
+        n->layout_count < limit && !n->translated && !n->found && !n->clip.confirmed;
+    const int prefix_only = !paired && !scene && !clip;
+    if (prefix_only && !affine) return;
     if (scene) ++n->attempts;
     extern int vk_gpu_pending(uint64_t, uint64_t);
     for (unsigned bank = 0; bank < 16; ++bank) {
         const p_bind_buf *u = &S.ubo[0][bank];
         unsigned bytes = u->size < 4096 ? (unsigned)u->size : 4096;
+        int inspect = affine && u->addr && bytes >= 56 * sizeof(float) && n->layout_count < limit;
+        const unsigned layout = (bytes << 4) | bank;
+        if (inspect)
+            for (unsigned i = 0; i < n->layout_count; ++i)
+                if (n->layouts[i] == layout) { inspect = 0; break; }
+        if (prefix_only && !inspect) continue;
+        if (prefix_only) bytes = 56 * sizeof(float);
         if (!u->addr || bytes < 128 || u->addr > UINT64_MAX - bytes || !vk_pool_of(u->addr, bytes) ||
             vk_gpu_pending(u->addr, bytes)) continue;
         float data[1024];
         ubo_read_bound(0, (int)bank, 0, bytes, (uint8_t *)data);
+        fg_native_camera candidate;
+        if (inspect) n->layouts[n->layout_count++] = layout;
+        if (inspect && fg_native_affine(data, bytes/4, n->w, n->h, &candidate)) {
+            if (n->affine_found && (!fg_native_same(&n->affine, &candidate) ||
+                n->affine.shift[0] != candidate.shift[0] || n->affine.shift[1] != candidate.shift[1]))
+                n->affine_conflict = 1;
+            n->affine = candidate;
+            n->affine_found = 1;
+        }
         if (scene && !n->translated && fg_native_translated(data, bytes/4, &n->scene)) {
             n->translated = 1;
-            if (!paired) return;
+            if (!paired && !clip) return;
+        }
+        if (clip && !n->found) {
+            if (!n->clip.address) { n->clip_w = (unsigned)vw; n->clip_h = (unsigned)vh; }
+            if (n->clip_w == vw && n->clip_h == vh)
+                fg_native_observe_clip(&n->clip, data, u->addr, n->clip_w, n->clip_h);
         }
         if (!paired) continue;
         fg_native_pair pair;
@@ -123,7 +172,7 @@ static void fg_native_compute(void) {
     }
 }
 
-static int fg_native_replay(p_dlss *p, fg_native_camera *camera) {
+static fg_native_match fg_native_replay(p_dlss *p, fg_native_camera *camera) {
     fg_native_inputs *n = &fg_auto.native;
     const tex_t *depth = p->tex[DLSS_DEPTH], *motion = p->tex[DLSS_MOTION];
     const int valid = p->net && depth && motion && depth->serial && motion->serial && p->iw > 0 && p->ih > 0 &&
@@ -131,13 +180,17 @@ static int fg_native_replay(p_dlss *p, fg_native_camera *camera) {
         !(p->view_info & ((1u << DLSS_DEPTH) | (1u << DLSS_MOTION))) &&
         !p->base[DLSS_DEPTH][0] && !p->base[DLSS_DEPTH][1] &&
         !p->base[DLSS_MOTION][0] && !p->base[DLSS_MOTION][1];
-    int ready = 0;
-    const int current = valid && !p->reset && n->net == p->net && n->frame + 1 == g_tex_frame &&
-        n->depth == depth->serial && n->motion == motion->serial &&
+    // A long 2D menu can exhaust automatic discovery before the first native
+    // request. The guest has now identified the actual depth and motion inputs.
+    if (valid && !n->net && !nvn_fg_collecting()) nvn_fg_explicit_source();
+    fg_native_match ready = FG_NATIVE_NO_MATCH;
+    const int request = valid && !p->reset && n->net == p->net && n->frame + 1 == g_tex_frame &&
+        n->motion == motion->serial &&
         !(fg_auto.camera && fg_auto.frame == g_tex_frame + 1);
+    const int current = request && n->depth == depth->serial;
     if (current && n->w == (unsigned)p->iw && n->h == (unsigned)p->ih && n->found && !n->conflict) {
-        ready = fg_native_resolve(&n->history, &n->pair,
-                                  p->iw, p->ih, p->jitter, camera);
+        if (fg_native_resolve(&n->history, &n->pair, p->iw, p->ih, p->jitter, camera))
+            ready = FG_NATIVE_REQUEST_JITTER;
     } else {
         n->history.count = 0;
     }
@@ -147,7 +200,7 @@ static int fg_native_replay(p_dlss *p, fg_native_camera *camera) {
         fg_close(-n->scene.shift[1]*p->ih*.5f, p->jitter[1])) {
         *camera = n->scene;
         nvn_fg_keep_history_on_resize();
-        ready = 1;
+        ready = FG_NATIVE_REQUEST_JITTER;
     }
     if (!ready && current && !n->overflow && !n->conflict &&
         n->w == (unsigned)p->iw && n->h == (unsigned)p->ih) {
@@ -164,9 +217,31 @@ static int fg_native_replay(p_dlss *p, fg_native_camera *camera) {
         }
         if (match) {
             *camera = *match;
-            ready = 1;
+            ready = FG_NATIVE_REQUEST_JITTER;
         }
     }
+    // SR can trim the last odd row/column of the viewport to an even grid.
+    // Keep the projection in viewport pixels and the tagged images at their
+    // exact guest extents.
+    if (!ready && current && !n->conflict && !n->found && !n->overflow &&
+        p->ow > 0 && p->oh > 0 &&
+        (n->clip_w == (unsigned)p->iw || (n->clip_w & ~1u) == (unsigned)p->iw) &&
+        (n->clip_h == (unsigned)p->ih || (n->clip_h & ~1u) == (unsigned)p->ih)) {
+        ready = fg_native_combined(&n->clip, p->jitter, n->clip_w, n->clip_h, p->ow, p->oh);
+        if (ready) *camera = n->clip.camera;
+    }
+    if (!ready && request && n->affine_depth == depth->serial &&
+        !n->conflict && !n->found && !n->overflow && n->affine_found && !n->affine_conflict &&
+        n->w == (unsigned)p->iw && n->h == (unsigned)p->ih &&
+        fg_close(n->affine.shift[0]*p->iw*.5f, p->jitter[0]) &&
+        fg_close(-n->affine.shift[1]*p->ih*.5f, p->jitter[1])) {
+        *camera = n->affine;
+        ready = FG_NATIVE_REQUEST_JITTER;
+    }
+    n->affine_depth = 0;
+    n->layout_count = n->affine_found = n->affine_conflict = 0;
+    n->clip = (fg_native_shared_clip){0};
+    n->clip_draws = n->clip_w = n->clip_h = 0;
     n->packed_count = n->overflow = 0;
     n->translated = n->attempts = 0;
     n->net = valid ? p->net : 0;

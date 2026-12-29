@@ -25,6 +25,7 @@
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/lz4_compression.h"
 #include "common/swap.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/vfs/vfs_offset.h"
@@ -42,7 +43,7 @@ constexpr std::size_t TlvHeaderSize = 0x8;
 constexpr u32 TocMagic = 0x01434F54; // "TOC\x01" little-endian
 constexpr u8 CodecRaw = 0;
 constexpr std::array<u8, 4> ZstdMagic{0x28, 0xB5, 0x2F, 0xFD};
-constexpr u8 CodecZstd = 1;
+constexpr u8 CodecLz4Blocks = 2;
 constexpr u8 PackageFlagStandaloneUpdate = 0x01;
 constexpr u32 MaxDirDepth = 128;
 
@@ -139,6 +140,14 @@ struct TlvHeader {
     u32_le size;
 };
 static_assert(sizeof(TlvHeader) == TlvHeaderSize);
+
+struct Lz4BlockHeader {
+    std::array<u8, 4> magic;
+    u32_le block_shift;
+    u32_le block_count;
+    u32_le flags;
+};
+static_assert(sizeof(Lz4BlockHeader) == 16);
 #pragma pack(pop)
 
 enum MetaType : u16 {
@@ -157,6 +166,56 @@ bool Sha256(const u8* data, std::size_t size, std::array<u8, 0x20>& out) {
     unsigned int length = 0;
     EVP_Digest(data, size, out.data(), &length, EVP_sha256(), nullptr);
     return length == out.size();
+}
+
+// LZ4B stores count + 1 offsets relative to the start of the extent. Page the
+// index so neither parsing nor a small read allocates a file-sized table.
+template <typename Visitor>
+bool VisitLz4Blocks(const VirtualFile& file, u64 extent, u64 stored, u64 size, u32 block_size,
+                    u64 first, u64 end, Visitor visit) {
+    const u64 count = 1 + (size - 1) / block_size;
+    const u64 table_end = sizeof(Lz4BlockHeader) + (count + 1) * sizeof(u64_le);
+    if (table_end > stored || end > count) {
+        return false;
+    }
+    std::array<u64_le, 1025> offsets;
+    while (first < end) {
+        const u64 blocks = std::min<u64>(end - first, offsets.size() - 1);
+        const u64 position = extent + sizeof(Lz4BlockHeader) + first * sizeof(u64_le);
+        if (file->ReadArray(offsets.data(), blocks + 1, position) != (blocks + 1) * sizeof(u64_le) ||
+            (first == 0 && offsets[0] != table_end) ||
+            (first + blocks == count && offsets[blocks] != stored)) {
+            return false;
+        }
+        for (u64 i = 0; i < blocks; ++i) {
+            const u64 start = offsets[i];
+            const u64 limit = offsets[i + 1];
+            const u64 logical = (first + i) * block_size;
+            const u64 raw = std::min<u64>(block_size, size - logical);
+            if (start < table_end || start >= limit || limit > stored || limit - start > raw ||
+                !visit(logical, raw, extent + start, limit - start)) {
+                return false;
+            }
+        }
+        first += blocks;
+    }
+    return true;
+}
+
+u32 ValidateLz4Blocks(const VirtualFile& file, u64 extent, u64 stored, u64 size) {
+    Lz4BlockHeader header{};
+    if (!size || stored < sizeof(header) || file->ReadObject(&header, extent) != sizeof(header) ||
+        header.magic != std::array<u8, 4>{'L', 'Z', '4', 'B'} || header.flags != 0 ||
+        header.block_shift < 12 || header.block_shift > 16) {
+        return 0;
+    }
+    const u32 block_size = 1U << header.block_shift;
+    if (header.block_count != 1 + (size - 1) / block_size ||
+        !VisitLz4Blocks(file, extent, stored, size, block_size, 0, header.block_count,
+                        [](u64, u64, u64, u64) { return true; })) {
+        return 0;
+    }
+    return block_size;
 }
 
 /// Bytes read from the extent per decode step; a read decodes at most one step past its end.
@@ -293,16 +352,16 @@ struct NupDecompressCache {
 
 namespace {
 
-/// A member file whose extent is zstd-compressed, decoded from its start as reads need it and
-/// shared through the container's cache.
+/// Compressed member. Only sequential zstd frames need the shared prefix cache.
 class NupVfsFile final : public VfsFile {
 public:
     NupVfsFile(VirtualFile backing_, u64 extent_offset_, u64 extent_size_, u64 uncompressed_size_,
                std::string name_, std::shared_ptr<NupDecompressCache> cache_,
-               std::size_t cache_index_)
+               std::size_t cache_index_, u32 lz4_block_size_)
         : backing(std::move(backing_)), extent_offset(extent_offset_), extent_size(extent_size_),
           uncompressed_size(uncompressed_size_), name(std::move(name_)), cache(std::move(cache_)),
-          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)) {}
+          cache_index(cache_index_), spilled(cache->Spills(uncompressed_size)),
+          lz4_block_size(lz4_block_size_) {}
 
     std::string GetName() const override {
         return name;
@@ -334,6 +393,9 @@ public:
         }
         length = std::min(length, static_cast<std::size_t>(uncompressed_size) - offset);
         const u64 end = static_cast<u64>(offset) + length;
+        if (lz4_block_size) {
+            return ReadLz4(data, offset, end) ? length : 0;
+        }
 
         const auto member = cache->Get(cache_index, uncompressed_size);
         if (const u64 decoded = member->decoded.load(std::memory_order_acquire); decoded < end) {
@@ -366,6 +428,38 @@ public:
     }
 
 private:
+    bool ReadLz4(u8* data, u64 offset, u64 end) const {
+        std::vector<u8> compressed;
+        std::vector<u8> partial;
+        const auto read_block = [&](u64 logical, u64 raw, u64 position, u64 stored) {
+            const u64 begin = std::max(logical, offset);
+            const u64 length = std::min(logical + raw, end) - begin;
+            u8* const dest = data + (begin - offset);
+            // Incompressible blocks are stored verbatim, including a possible short tail.
+            if (stored == raw) {
+                return backing->Read(dest, length, position + (begin - logical)) == length;
+            }
+            compressed.resize(stored);
+            if (backing->Read(compressed.data(), stored, position) != stored) {
+                return false;
+            }
+            if (length != raw) {
+                partial.resize(raw);
+            }
+            u8* const output = length == raw ? dest : partial.data();
+            if (Common::Compression::DecompressDataLZ4(output, raw, compressed.data(), stored) !=
+                static_cast<int>(raw)) {
+                return false;
+            }
+            if (length != raw) {
+                std::memcpy(dest, output + (begin - logical), length);
+            }
+            return true;
+        };
+        return VisitLz4Blocks(backing, extent_offset, extent_size, uncompressed_size, lz4_block_size,
+                              offset / lz4_block_size, 1 + (end - 1) / lz4_block_size, read_block);
+    }
+
     /// Decodes the member up to `target` bytes one step at a time, waiting while another thread
     /// holds the decoder. False if fewer than `end` bytes can be decoded.
     bool DecodeTo(NupMember& member, u64 end, u64 target) const {
@@ -518,6 +612,7 @@ private:
     std::shared_ptr<NupDecompressCache> cache;
     std::size_t cache_index;
     bool spilled;
+    u32 lz4_block_size;
 };
 
 } // namespace
@@ -568,9 +663,14 @@ bool NupContainer::Parse() {
     toc_size = super.toc_size;
     blob_offset = super.blob_offset;
     file_size = super.file_size;
-    if (file_size != file->GetSize() || toc_offset < SuperblockSize || blob_offset > file_size ||
-        toc_offset > blob_offset || toc_size > blob_offset - toc_offset ||
-        blob_offset % 0x10 != 0) {
+    // Repacked containers can retain an obsolete front TOC. Only the superblock's
+    // selected, hashed TOC is authoritative. Keep it disjoint from all blob data.
+    const bool trailing_toc = toc_offset > blob_offset;
+    const u64 blob_end = trailing_toc ? toc_offset : file_size;
+    if (file_size != file->GetSize() || toc_offset < super.header_size ||
+        blob_offset < super.header_size || blob_offset > file_size || blob_offset % 0x10 != 0 ||
+        toc_offset > file_size || toc_size > file_size - toc_offset ||
+        (trailing_toc ? toc_size != file_size - toc_offset : toc_size > blob_offset - toc_offset)) {
         status = Loader::ResultStatus::ErrorNUPBadFormat;
         return false;
     }
@@ -640,8 +740,15 @@ bool NupContainer::Parse() {
         package.root_dir = record.root_dir;
         package.exefs_dir = record.exefs_dir;
         package.romfs_dir = record.romfs_dir;
-        if (record.meta_size > 0 && record.meta_offset != 0 && record.meta_offset <= file_size &&
-            record.meta_size <= file_size - record.meta_offset) {
+        if (record.meta_size > 0) {
+            // Metadata may sit between the front TOC and the first file extent.
+            const u64 meta_begin = trailing_toc ? static_cast<u64>(super.header_size)
+                                                : toc_offset + toc_size;
+            if (record.meta_offset < meta_begin || record.meta_offset > blob_end ||
+                record.meta_size > blob_end - record.meta_offset) {
+                status = Loader::ResultStatus::ErrorNUPBadFormat;
+                return false;
+            }
             package.meta_offset = record.meta_offset;
             package.meta_size = record.meta_size;
         }
@@ -671,12 +778,14 @@ bool NupContainer::Parse() {
         FileRecord record{};
         std::memcpy(&record, base + pos, sizeof(record));
         pos += FileRecordSize;
-        if (record.codec > CodecZstd || record.codec_flags != 0 ||
-            (record.size == 0 && (record.extent_offset != 0 || record.extent_size != 0)) ||
+        if (record.codec > CodecLz4Blocks || record.codec_flags != 0 ||
+            (record.size == 0 && (record.extent_offset != 0 || record.extent_size != 0 ||
+                                  record.codec != CodecRaw)) ||
+            (record.codec == CodecRaw && record.size != record.extent_size) ||
             (record.size != 0 &&
              (record.extent_size == 0 || record.extent_offset < blob_offset ||
-              record.extent_offset % 0x10 != 0 || record.extent_offset > file_size ||
-              record.extent_size > file_size - record.extent_offset)) ||
+              record.extent_offset % 0x10 != 0 || record.extent_offset > blob_end ||
+              record.extent_size > blob_end - record.extent_offset)) ||
             static_cast<u64>(record.name_offset) + record.name_length > header.pool_size) {
             status = Loader::ResultStatus::ErrorNUPBadFormat;
             return false;
@@ -689,6 +798,14 @@ bool NupContainer::Parse() {
         files[i].extent_offset = record.extent_offset;
         files[i].extent_size = record.extent_size;
         files[i].codec = record.codec;
+        if (record.codec == CodecLz4Blocks) {
+            files[i].lz4_block_size = ValidateLz4Blocks(file, record.extent_offset,
+                                                       record.extent_size, record.size);
+            if (!files[i].lz4_block_size) {
+                status = Loader::ResultStatus::ErrorNUPBadFormat;
+                return false;
+            }
+        }
     }
 
     children.resize(children_bytes / sizeof(u32));
@@ -889,7 +1006,7 @@ VirtualFile NupContainer::OpenFile(std::size_t file_index) {
     return OpenFileAs(file_index, files[file_index].name);
 }
 
-VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& name) {
+VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& name) const {
     const FileNode& node = files[file_index];
     if (node.size == 0) {
         return std::make_shared<VectorVfsFile>(std::vector<u8>{}, name);
@@ -900,7 +1017,7 @@ VirtualFile NupContainer::OpenFileAs(std::size_t file_index, const std::string& 
             static_cast<std::size_t>(node.extent_offset), name);
     }
     return std::make_shared<NupVfsFile>(file, node.extent_offset, node.extent_size, node.size,
-                                        name, cache, file_index);
+                                        name, cache, file_index, node.lz4_block_size);
 }
 
 std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
@@ -909,6 +1026,13 @@ std::optional<bool> NupContainer::HasZstdMagic(std::size_t file_index) const {
         return false;
     }
     std::array<u8, 4> head{};
+    if (node.codec == CodecLz4Blocks) {
+        const auto view = OpenFileAs(file_index, node.name);
+        if (view->Read(head.data(), head.size(), 0) != head.size()) {
+            return std::nullopt;
+        }
+        return head == ZstdMagic;
+    }
     if (node.codec == CodecRaw) {
         if (file->Read(head.data(), head.size(), static_cast<std::size_t>(node.extent_offset)) !=
             head.size()) {
@@ -1109,32 +1233,33 @@ VirtualDir NupContainer::MergeShadowDirs(const VirtualDir& base, const VirtualDi
                                                 base->GetName());
 }
 
-std::vector<u8> NupContainer::ReadExtentRaw(const FileNode& node) const {
-    return file->ReadBytes(static_cast<std::size_t>(node.extent_size),
-                           static_cast<std::size_t>(node.extent_offset));
-}
-
 Loader::ResultStatus NupContainer::VerifyIntegrity(
     std::function<bool(std::size_t, std::size_t)> progress_callback) const {
+    // Hash logical bytes through the same decoder as normal reads. A single
+    // LZ4B member may span many GiB, even when the stored extent is small.
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest{EVP_MD_CTX_new(),
+                                                                 &EVP_MD_CTX_free};
+    std::vector<u8> buffer(NearDecode);
     const std::size_t total = files.size();
     for (std::size_t i = 0; i < total; ++i) {
         const FileNode& node = files[i];
-        std::vector<u8> content;
-        if (node.size == 0) {
-            content = ReadExtentRaw(node);
-        } else if (node.codec == CodecRaw) {
-            content = ReadExtentRaw(node);
-        } else {
-            NupVfsFile view(file, node.extent_offset, node.extent_size, node.size, node.name,
-                            cache, i);
-            content = view.ReadAllBytes();
-        }
-        if (content.size() != node.size) {
-            LOG_ERROR(Loader, "NUP integrity check failed for {}: short read", node.name);
+        const auto view = OpenFileAs(i, node.name);
+        if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
             return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
         }
+        for (u64 offset = 0; offset < node.size;) {
+            const auto length = std::min<u64>(buffer.size(), node.size - offset);
+            if (view->Read(buffer.data(), length, offset) != length ||
+                EVP_DigestUpdate(digest.get(), buffer.data(), length) != 1) {
+                LOG_ERROR(Loader, "NUP integrity check failed for {} at {}", node.name, offset);
+                return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
+            }
+            offset += length;
+        }
         std::array<u8, 0x20> hash{};
-        if (!Sha256(content.data(), content.size(), hash) || hash != node.sha256) {
+        unsigned int length{};
+        if (EVP_DigestFinal_ex(digest.get(), hash.data(), &length) != 1 ||
+            length != hash.size() || hash != node.sha256) {
             LOG_ERROR(Loader, "NUP integrity check failed for {}: SHA-256 mismatch", node.name);
             return Loader::ResultStatus::ErrorIntegrityVerificationFailed;
         }

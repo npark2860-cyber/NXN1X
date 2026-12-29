@@ -16,15 +16,17 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QStyle>
 #include <QTimer>
 #include <QVBoxLayout>
-#include "common/dlss_fg_setting.h"
 #include <qnamespace.h>
+#include "common/dlss_fg_setting.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "qt_common/config/shared_translation.h"
@@ -34,6 +36,7 @@
 #include "ui_configure_graphics_advanced.h"
 #include "yuzu/configuration/configuration_shared.h"
 #include "yuzu/configuration/configure_graphics_advanced.h"
+#include "yuzu/configuration/frame_target_widget.h"
 #include "yuzu/configuration/shared_widget.h"
 
 ConfigureGraphicsAdvanced::ConfigureGraphicsAdvanced(
@@ -56,10 +59,22 @@ ConfigureGraphicsAdvanced::~ConfigureGraphicsAdvanced() = default;
 
 void ConfigureGraphicsAdvanced::SetConfiguration() {
     const bool global = Settings::IsConfiguringGlobal();
-    const int target = Settings::dlss_frame_generation.GetValue(global) ? int(Settings::dlss_target_fps.GetValue(global)) : -1;
-    const int index = dlss_mode->findData(target);
-    dlss_mode->setCurrentIndex(index >= 0 ? index : 1);
-    dlss_inherit->setChecked(!global && Settings::dlss_frame_generation.UsingGlobal() && Settings::dlss_target_fps.UsingGlobal());
+    const auto read_target = [](bool read_global) {
+        return Settings::dlss_frame_generation.GetValue(read_global)
+                   ? static_cast<int>(Settings::dlss_target_fps.GetValue(read_global))
+                   : -1;
+    };
+    initial_target = read_target(global);
+    initial_inherit = !global && Settings::dlss_frame_generation.UsingGlobal() &&
+                      Settings::dlss_target_fps.UsingGlobal();
+    frame_target->Load(initial_target, read_target(true), initial_inherit);
+    {
+        const QSignalBlocker block_source(dlss_fg_source_box);
+        dlss_fg_source_box->setCurrentIndex(dlss_fg_source_box->findData(
+            static_cast<int>(Settings::dlss_fg_source.GetValue(global))));
+    }
+    dlss_upscale_box->setChecked(Settings::dlss_upscale.GetValue(global));
+    UpdateFrameControls();
 
     if (dlss_nr_inherit) {
         const bool nr_using_global =
@@ -76,6 +91,7 @@ void ConfigureGraphicsAdvanced::SetConfiguration() {
         dlss_nr_inherit->setChecked(nr_using_global);
         dlss_nr_inherit->blockSignals(false);
         LoadDlssNrWidgets(global || nr_using_global);
+        dlss_nr_changed = false;
         UpdateDlssNrControlsState();
     }
 }
@@ -93,7 +109,11 @@ void ConfigureGraphicsAdvanced::LoadDlssNrWidgets(bool use_global) {
     select_data(dlss_nr_input_mode_box, static_cast<int>(Settings::dlss_nr_input_mode.GetValue(use_global)));
     select_data(dlss_nr_model_box, static_cast<int>(Settings::dlss_nr_model.GetValue(use_global)));
     select_data(dlss_nr_preset_box, static_cast<int>(Settings::dlss_nr_preset.GetValue(use_global)));
-    select_data(dlss_nr_scale_box, static_cast<int>(Settings::dlss_nr_working_scale.GetValue(use_global)));
+    const int scale = static_cast<int>(Settings::dlss_nr_working_scale.GetValue(use_global));
+    if (dlss_nr_scale_box->findData(scale) < 0) {
+        dlss_nr_scale_box->addItem(QStringLiteral("%1%").arg(scale), scale);
+    }
+    select_data(dlss_nr_scale_box, scale);
 
     dlss_nr_intensity_slider->setValue(
         std::clamp(static_cast<int>(Settings::dlss_nr_intensity.GetValue(use_global)), 0, 100));
@@ -153,9 +173,9 @@ void ConfigureGraphicsAdvanced::UpdateDlssNrControlsState() {
     }
     dlss_nr_options->setVisible(dlss_nr_box->isChecked());
     dlss_nr_options->setEnabled(opts_on);
-    dlss_nr_skin_slider->setEnabled(opts_on && dlss_nr_auto_mask_box->isChecked());
-    dlss_nr_skin_val->setEnabled(opts_on && dlss_nr_auto_mask_box->isChecked());
-    updateGeometry();
+    dlss_nr_skin_slider->setVisible(dlss_nr_auto_mask_box->isChecked());
+    dlss_nr_skin_val->setVisible(dlss_nr_auto_mask_box->isChecked());
+    dlss_panel->updateGeometry();
 }
 
 QSize ConfigureGraphicsAdvanced::sizeHint() const {
@@ -163,7 +183,7 @@ QSize ConfigureGraphicsAdvanced::sizeHint() const {
         return QWidget::sizeHint();
     }
     QSize content = ui->scrollAreaWidgetContents->sizeHint();
-    if (dlss_nr_options && !dlss_nr_options->isVisible()) {
+    if (dlss_nr_options && isAncestorOf(dlss_nr_options) && !dlss_nr_options->isVisible()) {
         const QSize opt_hint = dlss_nr_options->sizeHint();
         content.rheight() += opt_hint.height() + 8;
         content.rwidth() = std::max(content.width(), opt_hint.width() + 36);
@@ -178,7 +198,7 @@ QSize ConfigureGraphicsAdvanced::sizeHint() const {
 }
 
 void ConfigureGraphicsAdvanced::EnsureDialogFitsContent() {
-    if (!ui || !ui->scrollArea || !ui->scrollAreaWidgetContents) {
+    if (!ui || !ui->scrollArea || !ui->scrollAreaWidgetContents || !isAncestorOf(dlss_panel)) {
         return;
     }
     if (QLayout* lay = ui->scrollAreaWidgetContents->layout()) {
@@ -232,100 +252,137 @@ void ConfigureGraphicsAdvanced::EnsureDialogFitsContent() {
 void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builder) {
     auto& normal_layout = *ui->normal_target->layout();
 
-    auto* fg = new QGroupBox(QStringLiteral("NVIDIA DLSS Frame Generation"), this);
-#ifndef NXN1X_DLSS_UI
-    fg->hide();
-#endif
-    auto* layout = new QVBoxLayout(fg);
-    dlss_inherit = new QCheckBox(tr("Use global settings"), fg);
-    dlss_inherit->setObjectName("dlssInherit");
-    dlss_inherit->setVisible(!Settings::IsConfiguringGlobal());
-    layout->addWidget(dlss_inherit);
-    dlss_mode = new QComboBox(fg);
-    dlss_mode->setObjectName("dlssOutputTarget");
-    dlss_mode->addItem(QStringLiteral("OFF"), -1);
-    dlss_mode->addItem(QStringLiteral("Auto"), 0);
-    for (int fps : {30, 60, 90, 120}) dlss_mode->addItem(QStringLiteral("%1 FPS").arg(fps), fps);
-    layout->addWidget(dlss_mode);
-    fg->setEnabled(!system.IsPoweredOn());
-    connect(dlss_inherit, &QCheckBox::toggled, this, [this](bool inherit) {
-        if (inherit) {
-            const int target = Settings::dlss_frame_generation.GetValue(true) ? int(Settings::dlss_target_fps.GetValue(true)) : -1;
-            const int index = dlss_mode->findData(target);
-            dlss_mode->setCurrentIndex(index >= 0 ? index : 1);
+    const bool global = Settings::IsConfiguringGlobal();
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    frame_target = new FrameTargetWidget(global, system.IsPoweredOn(), this);
+    normal_layout.addWidget(frame_target);
+    dlss_panel = new QWidget(this);
+    dlss_panel->setObjectName(QStringLiteral("dlssPanel"));
+    auto* dlss_layout = new QVBoxLayout(dlss_panel);
+    dlss_layout->setContentsMargins(0, 0, 0, 0);
+    normal_layout.addWidget(dlss_panel);
+    auto* fg_row = new QHBoxLayout;
+    source_row = new QWidget(dlss_panel);
+    auto* source_layout = new QVBoxLayout(source_row);
+    source_layout->setContentsMargins(0, 0, 0, 0);
+    source_layout->addLayout(fg_row);
+    fg_row->addWidget(
+        new QLabel(ko ? QStringLiteral("보간 방식 · 공통") : tr("Frame generation source · Global"),
+                   source_row));
+    fg_row->addStretch();
+    dlss_fg_source_box = new QComboBox(source_row);
+    dlss_fg_source_box->setObjectName(QStringLiteral("dlssFgSource"));
+    dlss_fg_source_box->addItem(ko ? QStringLiteral("자동 선택") : tr("Auto"), 0);
+    dlss_fg_source_box->addItem(ko ? QStringLiteral("DLSS-G 전용") : tr("DLSS-G only"), 1);
+    dlss_fg_source_box->addItem(ko ? QStringLiteral("광학 전용") : tr("Optical only"), 2);
+    dlss_fg_source_box->setEnabled(global);
+    dlss_fg_source_box->setToolTip(
+        ko ? QStringLiteral("자동은 DLSS-G를 우선하고, 조건이 맞으면 광학 보간을 사용합니다.")
+           : tr("Auto prefers DLSS-G and uses optical interpolation where available."));
+    fg_row->addWidget(dlss_fg_source_box);
+    source_warning = new QLabel(source_row);
+    source_warning->setWordWrap(true);
+    source_layout->addWidget(source_warning);
+    dlss_layout->addWidget(source_row);
+    connect(frame_target, &FrameTargetWidget::SourceClicked, this,
+            &ConfigureGraphicsAdvanced::OpenGraphicsRequested);
+    connect(frame_target, &FrameTargetWidget::TargetChanged, this,
+            &ConfigureGraphicsAdvanced::UpdateFrameControls);
+    connect(dlss_fg_source_box, &QComboBox::currentIndexChanged, this,
+            &ConfigureGraphicsAdvanced::UpdateFrameControls);
+
+    dlss_upscale_box =
+        new QCheckBox(ko ? QStringLiteral("DLSS SR · 지원 게임에서 업스케일링 · 공통")
+                         : tr("DLSS SR · Upscale supported games · Global"),
+                      dlss_panel);
+    dlss_upscale_box->setObjectName(QStringLiteral("dlssUpscale"));
+    dlss_upscale_box->setEnabled(global);
+    dlss_layout->addWidget(dlss_upscale_box);
+
+    apply_funcs.push_back([this, global](bool powered_on) {
+        if (!CanApply()) {
+            return;
         }
-        SetNvnPath(nvn_path);
-    });
-    apply_funcs.push_back([this](bool powered_on) {
-        if (powered_on) return;
-        const bool global = Settings::IsConfiguringGlobal();
-        Settings::dlss_frame_generation.SetGlobal(global || dlss_inherit->isChecked());
-        Settings::dlss_target_fps.SetGlobal(global || dlss_inherit->isChecked());
-        if (global || !dlss_inherit->isChecked()) {
-            const int target = dlss_mode->currentData().toInt();
-            Settings::dlss_frame_generation.SetValue(target >= 0);
-            if (target >= 0) Settings::dlss_target_fps.SetValue(static_cast<u32>(target));
+        // Keep the active game's override intact while editing a global value.
+        const auto apply_global = [](auto& setting, const auto value) {
+            if (setting.GetValue(true) == value) {
+                return;
+            }
+            const bool was_global = setting.UsingGlobal();
+            setting.SetGlobal(true);
+            setting.SetValue(value);
+            setting.SetGlobal(was_global);
+        };
+        if (global) {
+            apply_global(Settings::dlss_fg_source,
+                         static_cast<u32>(dlss_fg_source_box->currentData().toInt()));
+            apply_global(Settings::dlss_upscale, dlss_upscale_box->isChecked());
         }
+        // Only the source and SR controls can be changed while a game is running.
+        const int target = frame_target->Target();
+        const bool inherit = frame_target->Inherited();
+        if (powered_on || (initial_target == target && initial_inherit == inherit)) {
+            return;
+        }
+        if (global) {
+            apply_global(Settings::dlss_frame_generation, target >= 0);
+            if (target >= 0) {
+                apply_global(Settings::dlss_target_fps, static_cast<u32>(target));
+            }
+        } else {
+            const u32 previous_rate = Settings::dlss_target_fps.GetValue();
+            Settings::dlss_frame_generation.SetGlobal(inherit);
+            Settings::dlss_target_fps.SetGlobal(inherit);
+            if (!inherit) {
+                Settings::dlss_frame_generation.SetValue(target >= 0);
+                Settings::dlss_target_fps.SetValue(target >= 0 ? static_cast<u32>(target)
+                                                               : previous_rate);
+            }
+        }
+        initial_target = target;
+        initial_inherit = inherit;
     });
-    normal_layout.addWidget(fg);
 
-    // fgsource (NPARK 11-21: "shouldn't optical and DLSS FG be selectable?"): which generator makes the frames, applied live (nvn_streamline.cpp reads it at
-    // each present): Auto = DLSS-G where its inputs are ready, optical interpolation where it does not generate; DLSS-G only; optical only
-    auto* src = new QGroupBox(QStringLiteral("Frame Generation source"), this);
-#ifndef NXN1X_DLSS_UI
-    src->hide();
-#endif
-    auto* src_layout = new QVBoxLayout(src);
-    dlss_fg_source_box = new QComboBox(src);
-    dlss_fg_source_box->setObjectName("dlssFgSource");
-    dlss_fg_source_box->addItem(tr("Auto (DLSS-G, optical where DLSS-G does not generate)"), 0);
-    dlss_fg_source_box->addItem(tr("DLSS-G only"), 1);
-    dlss_fg_source_box->addItem(tr("Optical interpolation only"), 2);
-    { const int i = dlss_fg_source_box->findData(int(Settings::dlss_fg_source.GetValue(true))); dlss_fg_source_box->setCurrentIndex(i >= 0 ? i : 0); }
-    src_layout->addWidget(dlss_fg_source_box);
-    apply_funcs.push_back([this](bool) { Settings::dlss_fg_source.SetGlobal(true); Settings::dlss_fg_source.SetValue(static_cast<u32>(dlss_fg_source_box->currentData().toInt())); });
-    normal_layout.addWidget(src);
-
-    // dlsstoggle (NPARK 11-21): NVIDIA DLSS Super Resolution (Ocarina of Time's upscale), saved; the hotkey "Toggle DLSS" turns it on and off while a game runs
-    auto* sr = new QGroupBox(QStringLiteral("NVIDIA DLSS Super Resolution"), this);
-    auto* sr_layout = new QVBoxLayout(sr);
-    dlss_upscale_box = new QCheckBox(tr("Upscale with DLSS where supported (Ocarina of Time)"), sr);
-    dlss_upscale_box->setObjectName("dlssUpscale");
-    dlss_upscale_box->setChecked(Settings::dlss_upscale.GetValue(Settings::IsConfiguringGlobal()));
-    sr_layout->addWidget(dlss_upscale_box);
-    apply_funcs.push_back([this](bool) { Settings::dlss_upscale.SetGlobal(true); Settings::dlss_upscale.SetValue(dlss_upscale_box->isChecked()); });
-    normal_layout.addWidget(sr);
-
-    // DLSS 5 Neural Rendering (NVSDK_NGX_Feature_DLSSNR / Feature 18): checkbox + live tuning options
-    auto* nr_group = new QGroupBox(QStringLiteral("NVIDIA DLSS 5 Neural Rendering"), this);
+    // DLSS 5 Neural Rendering (NVSDK_NGX_Feature_DLSSNR / Feature 18): checkbox + live tuning
+    // options
+    auto* nr_group = new QGroupBox(
+        ko ? QStringLiteral("DLSS 5 뉴럴 렌더링") : tr("DLSS 5 Neural Rendering"), dlss_panel);
+    nr_group->setProperty("settingsSection", true);
     dlss_nr_group = nr_group;
 #ifndef NXN1X_DLSS_UI
     nr_group->hide();
 #endif
     auto* nr_layout = new QVBoxLayout(nr_group);
 
-    dlss_nr_inherit = new QCheckBox(tr("Use global settings"), nr_group);
+    dlss_nr_inherit = new QCheckBox(ko ? QStringLiteral("세부값과 함께 전체 설정 상속")
+                                       : tr("Inherit global settings and tuning"),
+                                    nr_group);
     dlss_nr_inherit->setObjectName(QStringLiteral("dlssNrInherit"));
     dlss_nr_inherit->setVisible(!Settings::IsConfiguringGlobal());
     nr_layout->addWidget(dlss_nr_inherit);
 
-    dlss_nr_runtime_label = new QLabel(
-        tr("ARM64 nvngx_dlssnr.dll not found in streamline/ — place the DLL in streamline/ to activate."),
-        nr_group);
+    dlss_nr_runtime_label =
+        new QLabel(ko ? QStringLiteral("streamline/ 폴더에 ARM64 nvngx_dlssnr.dll이 필요합니다.")
+                      : tr("Requires ARM64 nvngx_dlssnr.dll in the streamline/ folder."),
+                   nr_group);
     dlss_nr_runtime_label->setObjectName(QStringLiteral("dlssNrRuntimeNotice"));
     dlss_nr_runtime_label->setWordWrap(true);
     nr_layout->addWidget(dlss_nr_runtime_label);
 
     auto* nr_header_row = new QHBoxLayout();
     nr_header_row->setContentsMargins(0, 0, 0, 0);
-    dlss_nr_box = new QCheckBox(tr("Enable DLSS 5 Neural Rendering (Shift+F7)"), nr_group);
+    dlss_nr_box = new QCheckBox(
+        ko ? QStringLiteral("뉴럴 렌더링 사용") : tr("Enable neural rendering"), nr_group);
     dlss_nr_box->setObjectName(QStringLiteral("dlssNrEnable"));
     nr_header_row->addWidget(dlss_nr_box, 1);
 
-    dlss_nr_reset_btn = new QPushButton(tr("Restore Defaults"), nr_group);
+    dlss_nr_reset_btn =
+        new QPushButton(ko ? QStringLiteral("세부값 초기화") : tr("Reset tuning"), nr_group);
+    dlss_nr_reset_btn->setAutoDefault(false);
     dlss_nr_reset_btn->setObjectName(QStringLiteral("dlssNrResetDefaults"));
     dlss_nr_reset_btn->setToolTip(
-        tr("Reset all DLSS 5 options to defaults (Input: Auto, Scale: 100%, Model: 0/A, Preset: 2/B, Intensity: 100%, Structure: 70%, Tone: 30%, Skin: On 50%)."));
+        tr("Reset all DLSS 5 options to defaults (Input: Auto, Scale: 100%, Model: 0/A, Preset: "
+           "2/B, Intensity: 100%, Structure: 70%, Tone: 30%, Skin: On 50%)."));
     connect(dlss_nr_reset_btn, &QPushButton::clicked, this,
             &ConfigureGraphicsAdvanced::ResetDlssNrDefaults);
     nr_header_row->addWidget(dlss_nr_reset_btn);
@@ -342,57 +399,62 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     nr_grid->setColumnStretch(5, 1);
 
     // Row 0: Input Source (left) | Working Scale (right)
-    nr_grid->addWidget(new QLabel(tr("Input:"), dlss_nr_options), 0, 0);
+    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("입력") : tr("Input"), dlss_nr_options), 0,
+                       0);
     dlss_nr_input_mode_box = new QComboBox(dlss_nr_options);
     dlss_nr_input_mode_box->setObjectName(QStringLiteral("dlssNrInputMode"));
-    dlss_nr_input_mode_box->addItem(tr("0: Auto (3D + Feeder) [Default]"), 0);
-    dlss_nr_input_mode_box->addItem(tr("1: 3D Depth/MV only"), 1);
-    dlss_nr_input_mode_box->addItem(tr("2: Synthetic Feeder"), 2);
+    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("자동") : tr("Auto"), 0);
+    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("3D 깊이·모션") : tr("3D depth/MV"), 1);
+    dlss_nr_input_mode_box->addItem(ko ? QStringLiteral("합성 입력") : tr("Synthetic"), 2);
     dlss_nr_input_mode_box->setToolTip(
-        tr("Input source (Range: 0–2, Default: 0 Auto). Auto uses guest 3D Depth & Motion Vectors when available and falls back to a synthetic feeder in menus or titles without motion vectors."));
+        tr("Input source (Range: 0–2, Default: 0 Auto). Auto uses guest 3D Depth & Motion Vectors "
+           "when available and falls back to a synthetic feeder in menus or titles without motion "
+           "vectors."));
     nr_grid->addWidget(dlss_nr_input_mode_box, 0, 1, 1, 2);
 
-    nr_grid->addWidget(new QLabel(tr("Scale:"), dlss_nr_options), 0, 4);
+    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("처리 배율") : tr("Scale"), dlss_nr_options),
+                       0, 4);
     dlss_nr_scale_box = new QComboBox(dlss_nr_options);
     dlss_nr_scale_box->setObjectName(QStringLiteral("dlssNrWorkingScale"));
-    dlss_nr_scale_box->addItem(tr("100% (Native) [Default]"), 100);
-    dlss_nr_scale_box->addItem(tr("85% (Ultra Quality)"), 85);
-    dlss_nr_scale_box->addItem(tr("75% (Quality)"), 75);
-    dlss_nr_scale_box->addItem(tr("67% (Balanced)"), 67);
-    dlss_nr_scale_box->addItem(tr("50% (Perf)"), 50);
+    for (const int rate : {100, 85, 75, 67, 50}) {
+        dlss_nr_scale_box->addItem(QStringLiteral("%1%").arg(rate), rate);
+    }
     dlss_nr_scale_box->setToolTip(
-        tr("Internal neural evaluation resolution scale (Range: 50%–100%, Default: 100%). Lower values reduce GPU cost at high output resolutions."));
+        tr("Internal neural evaluation resolution scale (Range: 50%–100%, Default: 100%). Lower "
+           "values reduce GPU cost at high output resolutions."));
     nr_grid->addWidget(dlss_nr_scale_box, 0, 5, 1, 2);
 
     // Row 1: Neural Model (left) | Network Preset (right)
-    nr_grid->addWidget(new QLabel(tr("Model:"), dlss_nr_options), 1, 0);
+    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("모델") : tr("Model"), dlss_nr_options), 1,
+                       0);
     dlss_nr_model_box = new QComboBox(dlss_nr_options);
     dlss_nr_model_box->setObjectName(QStringLiteral("dlssNrModel"));
-    dlss_nr_model_box->addItem(tr("0: Model A [Default]"), 0);
-    dlss_nr_model_box->addItem(tr("1: Model B"), 1);
-    dlss_nr_model_box->addItem(tr("2: Model C"), 2);
-    dlss_nr_model_box->setToolTip(
-        tr("DLSSNR.Style variant (Range: 0–2, Default: 0 Model A)."));
+    dlss_nr_model_box->addItem(QStringLiteral("A"), 0);
+    dlss_nr_model_box->addItem(QStringLiteral("B"), 1);
+    dlss_nr_model_box->addItem(QStringLiteral("C"), 2);
+    dlss_nr_model_box->setToolTip(tr("DLSSNR.Style variant (Range: 0–2, Default: 0 Model A)."));
     nr_grid->addWidget(dlss_nr_model_box, 1, 1, 1, 2);
 
-    nr_grid->addWidget(new QLabel(tr("Preset:"), dlss_nr_options), 1, 4);
+    nr_grid->addWidget(new QLabel(ko ? QStringLiteral("프리셋") : tr("Preset"), dlss_nr_options), 1,
+                       4);
     dlss_nr_preset_box = new QComboBox(dlss_nr_options);
     dlss_nr_preset_box->setObjectName(QStringLiteral("dlssNrPreset"));
-    dlss_nr_preset_box->addItem(tr("2: Preset B (Fast FP8) [Default]"), 2);
-    dlss_nr_preset_box->addItem(tr("1: Preset A (Quality)"), 1);
-    dlss_nr_preset_box->addItem(tr("0: SDK Default"), 0);
-    dlss_nr_preset_box->addItem(QStringLiteral("3: Preset C"), 3);
-    dlss_nr_preset_box->addItem(QStringLiteral("4: Preset D"), 4);
-    dlss_nr_preset_box->addItem(QStringLiteral("5: Preset E"), 5);
-    dlss_nr_preset_box->addItem(QStringLiteral("6: Preset F"), 6);
-    dlss_nr_preset_box->addItem(QStringLiteral("7: Preset G"), 7);
+    dlss_nr_preset_box->addItem(ko ? QStringLiteral("SDK 기본값") : tr("SDK default"), 0);
+    dlss_nr_preset_box->addItem(ko ? QStringLiteral("A · 품질") : tr("A · Quality"), 1);
+    dlss_nr_preset_box->addItem(QStringLiteral("B · FP8"), 2);
+    for (int preset = 3; preset <= 7; ++preset) {
+        dlss_nr_preset_box->addItem(QString(QChar::fromLatin1(static_cast<char>('A' + preset - 1))),
+                                    preset);
+    }
     dlss_nr_preset_box->setToolTip(
-        tr("DLSSNR.Hint.Render.Preset (Range: 0–7, Default: 2 Preset B). Preset A = Quality network, Preset B / SDK Default = Fast FP8 network; C–G fall back to Default unless provided by a newer DLL."));
+        tr("DLSSNR.Hint.Render.Preset (Range: 0–7, Default: 2 Preset B). Preset A = Quality "
+           "network, Preset B / SDK Default = Fast FP8 network; C–G fall back to Default unless "
+           "provided by a newer DLL."));
     nr_grid->addWidget(dlss_nr_preset_box, 1, 5, 1, 2);
 
     const auto tune_combo = [](QComboBox* box) {
         box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        box->setMinimumContentsLength(16);
+        box->setMinimumContentsLength(10);
         if (box->view()) {
             box->view()->setTextElideMode(Qt::ElideNone);
         }
@@ -436,14 +498,14 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     // Row 2: Overall Intensity (left) | Structure Strength (right)
     make_pct_cell(
         2, 0,
-        new QLabel(tr("Intensity (%1%):").arg(def_intensity), dlss_nr_options),
+        new QLabel(ko ? QStringLiteral("강도") : tr("Intensity"), dlss_nr_options),
         QStringLiteral("dlssNrIntensity"),
         tr("Blend strength of the DLSS 5 Neural Rendering output (Range: 0%–100%, Default: %1%).")
             .arg(def_intensity),
         dlss_nr_intensity_slider, dlss_nr_intensity_val, def_intensity);
     make_pct_cell(
         2, 4,
-        new QLabel(tr("Structure (%1%):").arg(def_structure), dlss_nr_options),
+        new QLabel(ko ? QStringLiteral("구조") : tr("Structure"), dlss_nr_options),
         QStringLiteral("dlssNrStructure"),
         tr("Local geometric and surface detail enhancement strength (Range: 0%–100%, Default: %1%).")
             .arg(def_structure),
@@ -451,14 +513,14 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
 
     // Row 3: Tone Strength (left) | [x] Skin Mask + Skin Strength (right)
     make_pct_cell(
-        3, 0, new QLabel(tr("Tone (%1%):").arg(def_tone), dlss_nr_options),
+        3, 0, new QLabel(ko ? QStringLiteral("색조") : tr("Tone"), dlss_nr_options),
         QStringLiteral("dlssNrTone"),
         tr("Local tone and lighting refinement strength (Range: 0%–100%, Default: %1%).")
             .arg(def_tone),
         dlss_nr_tone_slider, dlss_nr_tone_val, def_tone);
 
     dlss_nr_auto_mask_box =
-        new QCheckBox(tr("Skin (%1%):").arg(def_skin), dlss_nr_options);
+        new QCheckBox(ko ? QStringLiteral("피부 마스크") : tr("Skin mask"), dlss_nr_options);
     dlss_nr_auto_mask_box->setObjectName(QStringLiteral("dlssNrAutoMask"));
     dlss_nr_auto_mask_box->setChecked(Settings::dlss_nr_auto_mask.GetDefault());
     make_pct_cell(
@@ -484,8 +546,24 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
     connect(dlss_nr_auto_mask_box, &QCheckBox::toggled, this,
             [this](bool) { UpdateDlssNrControlsState(); });
 
-    apply_funcs.push_back([this](bool /*powered_on*/) {
-        const bool global = Settings::IsConfiguringGlobal();
+    // Older profiles can have mixed inheritance across the ten values. Only
+    // consolidate them after an explicit edit of the group.
+    const auto mark_nr_changed = [this] { dlss_nr_changed = true; };
+    for (auto* box : {dlss_nr_inherit, dlss_nr_box, dlss_nr_auto_mask_box}) {
+        connect(box, &QCheckBox::toggled, this, mark_nr_changed);
+    }
+    for (auto* box :
+         {dlss_nr_input_mode_box, dlss_nr_scale_box, dlss_nr_model_box, dlss_nr_preset_box}) {
+        connect(box, &QComboBox::currentIndexChanged, this, mark_nr_changed);
+    }
+    for (auto* slider : {dlss_nr_intensity_slider, dlss_nr_structure_slider, dlss_nr_tone_slider,
+                         dlss_nr_skin_slider}) {
+        connect(slider, &QSlider::valueChanged, this, mark_nr_changed);
+    }
+    apply_funcs.push_back([this, global](bool /*powered_on*/) {
+        if (!dlss_nr_changed) {
+            return;
+        }
         const bool use_global = global || (dlss_nr_inherit && dlss_nr_inherit->isChecked());
         const auto apply_switchable = [global, use_global](auto& setting, const auto& val) {
             if (global) {
@@ -520,8 +598,9 @@ void ConfigureGraphicsAdvanced::Setup(const ConfigurationShared::Builder& builde
         apply_switchable(Settings::dlss_nr_auto_mask, dlss_nr_auto_mask_box->isChecked());
         apply_switchable(Settings::dlss_nr_skin_strength,
                          static_cast<u32>(dlss_nr_skin_slider->value()));
+        dlss_nr_changed = false;
     });
-    normal_layout.addWidget(nr_group);
+    dlss_layout->addWidget(nr_group);
 
     // A map will sort the data for us
     std::map<u32, QWidget*> normal_hold{};
@@ -592,8 +671,54 @@ void ConfigureGraphicsAdvanced::ExposeComputeOption() {
 
 void ConfigureGraphicsAdvanced::SetNvnPath(bool nvn) {
     nvn_path = nvn;
-    dlss_mode->setEnabled(nvn && !dlss_inherit->isChecked());
-    dlss_mode->setToolTip(nvn ? tr("Auto prioritizes original frames and targets the current display refresh rate. FPS presets set the output target.")
-                                 : tr("Select NCE, NVN and Vulkan to use DLSS Frame Generation."));
+    frame_target->SetNvnPath(nvn);
+    UpdateFrameControls();
     UpdateDlssNrControlsState();
+}
+
+void ConfigureGraphicsAdvanced::SetSwitch2(bool switch2) {
+    frame_target->SetSwitch2(switch2);
+    UpdateFrameControls();
+}
+
+QWidget* ConfigureGraphicsAdvanced::FrameTargetPanel() const {
+    return frame_target;
+}
+
+QWidget* ConfigureGraphicsAdvanced::DlssPanel() const {
+    return dlss_panel;
+}
+
+bool ConfigureGraphicsAdvanced::CanApply() const {
+#ifdef NXN1X_DLSS_UI
+    // An old, incompatible combination must not block unrelated changes or
+    // prevent a per-game profile from returning to the inherited value.
+    if (frame_target->HasConflict() && !frame_target->Inherited()) {
+        return initial_target == frame_target->Target() &&
+               initial_inherit == frame_target->Inherited() &&
+               Settings::dlss_fg_source.GetValue(Settings::IsConfiguringGlobal()) ==
+                   dlss_fg_source_box->currentData().toUInt();
+    }
+#endif
+    return true;
+}
+
+void ConfigureGraphicsAdvanced::UpdateFrameControls() {
+#ifdef NXN1X_DLSS_UI
+    frame_target->SetSource(dlss_fg_source_box->currentData().toInt(),
+                            dlss_fg_source_box->currentText());
+    source_row->setVisible(frame_target->Target() >= 0);
+    source_warning->setVisible(frame_target->HasConflict());
+    source_warning->setText(
+        QLocale::system().language() == QLocale::Korean
+            ? QStringLiteral("Switch 1 광학 전용은 고정 목표 120 FPS가 필요합니다. 화면 · 성능에서 "
+                             "목표를 바꿀 수 있습니다.")
+            : tr("Switch 1 optical mode needs a 120 FPS fixed target. Change the target in Display "
+                 "and performance."));
+#else
+    frame_target->hide();
+    source_row->hide();
+#endif
+    dlss_panel->setVisible(nvn_path);
+    emit FrameTargetValidityChanged(CanApply());
 }

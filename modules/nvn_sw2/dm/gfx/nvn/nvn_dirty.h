@@ -14,6 +14,7 @@ void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, 
 uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
 uint64_t nvn_dirty_now(void);                                      // Current generation: take the content's stamp before nvn_dirty_protect and before reading it
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pages were written after the stamp -> 1
+uint64_t nvn_dirty_registration(const void *span); // Zero for a removed range. A reused slot has a new registration.
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since keeping the last range found in *span
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since through a kept handle (rechecked, scanned again only if it no longer holds the span)

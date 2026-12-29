@@ -27,6 +27,7 @@ class QTimer;
 class QWidget;
 
 class InputProfiles;
+class ConfigureHotkeys;
 
 namespace InputCommon {
 class InputSubsystem;
@@ -61,6 +62,8 @@ public:
 
     /// Set the connection state checkbox (used to sync state).
     void ConnectPlayer(bool connected);
+    void SetHotkeys(ConfigureHotkeys* hotkeys_) { hotkeys = hotkeys_; }
+    QString KeyUsage(int key, const QPushButton* ignore = nullptr) const;
 
     /// Update the input devices combobox.
     void UpdateInputDeviceCombobox();
@@ -89,7 +92,9 @@ signals:
     void RefreshInputProfiles(std::size_t player_index);
 
 protected:
+    bool event(QEvent* event) override;
     void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
 private:
     QString ButtonToText(const Common::ParamPackage& param);
@@ -98,6 +103,7 @@ private:
 
     void changeEvent(QEvent* event) override;
     void RetranslateUI();
+    void SetupMappingTabs();
 
     /// Load configuration settings.
     void LoadConfiguration();
@@ -176,6 +182,8 @@ private:
     InputCommon::InputSubsystem* input_subsystem;
 
     InputProfiles* profiles;
+    ConfigureHotkeys* hotkeys{};
+    QPushButton* mapping_button{};
 
     std::unique_ptr<QTimer> timeout_timer;
     std::unique_ptr<QTimer> poll_timer;

@@ -158,7 +158,7 @@ void TranslatorVisitor::STG(u64 insn) {
         ir.WriteGlobalS16(address, X(data_reg));
         break;
     case StoreSize::B32:
-        ir.WriteGlobal32(address, X(data_reg));
+        ir.WriteGlobal32(address, X(data_reg), env.HasNativeInstructions() && stg.cache == StoreCache::CG);
         break;
     case StoreSize::B64: {
         if (!IR::IsAligned(data_reg, 2)) {

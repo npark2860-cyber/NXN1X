@@ -40,16 +40,9 @@
       </spacer>
      </item>
      <item>
-      <widget class="QPushButton" name="button_clear_all">
+      <widget class="QCheckBox" name="show_more">
        <property name="text">
-        <string>Clear All</string>
-       </property>
-      </widget>
-     </item>
-     <item>
-      <widget class="QPushButton" name="button_restore_defaults">
-       <property name="text">
-        <string>Restore Defaults</string>
+        <string>More shortcuts</string>
        </property>
       </widget>
      </item>
@@ -59,6 +52,9 @@
     <layout class="QVBoxLayout" name="verticalLayout_2">
      <item>
       <widget class="QTreeView" name="hotkey_list">
+       <property name="minimumHeight">
+        <number>280</number>
+       </property>
        <property name="editTriggers">
         <set>QAbstractItemView::NoEditTriggers</set>
        </property>

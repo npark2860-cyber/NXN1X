@@ -120,6 +120,13 @@ public:
     /// native child window, and on Wayland the pointer takes that window's cursor, not this one's.
     void SetCursorHidden(bool hidden);
 
+    bool IsPointerInputActive() const;
+    bool IsPanningActive() const;
+    bool IsNmouseCaptured() const;
+    void ToggleNmouseCapture();
+    void ReleaseNmouseCapture();
+    void ValidateNmouseCapture();
+
     void CaptureScreenshot(const QString& screenshot_path);
 
     /**
@@ -148,6 +155,8 @@ private:
     void TouchUpdateEvent(const QTouchEvent* event);
     void TouchEndEvent();
     void ConstrainMouse();
+    void HandleMouseMove();
+    bool CanCaptureNmouse() const;
 
     void RequestCameraCapture();
     void OnCameraCapture(int requestId, const QImage& img);

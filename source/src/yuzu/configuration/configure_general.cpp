@@ -68,6 +68,10 @@ void ConfigureGeneral::Setup(const ConfigurationShared::Builder& builder) {
 
     push(UISettings::values.linkage.by_category[Settings::Category::UiGeneral]);
     for (const auto setting : settings) {
+        // The pointer page owns this setting, including its apply/cancel lifecycle.
+        if (setting == &UISettings::values.hide_mouse) {
+            continue;
+        }
         auto* widget = builder.BuildWidget(setting, apply_funcs);
 
         if (widget == nullptr) {

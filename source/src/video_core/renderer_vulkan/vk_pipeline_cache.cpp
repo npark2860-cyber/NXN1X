@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <condition_variable>
 #include <atomic>   // nanguard
 #include "common/scope_exit.h"
@@ -2336,11 +2337,13 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         spv_module.SetObjectNameEXT(name.c_str());
     }
     Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};
+    const bool live_nvn2 = &pools == &nvn_pools && Shader::UseReEngineNvnPath() &&
+                           env.IsNativeProgram();
     auto made = std::make_unique<ComputePipeline>(device, scheduler, vulkan_pipeline_cache, descriptor_pool,
                                              guest_descriptor_queue, descriptor_buffer_ring,
                                              thread_worker, statistics,
                                              &shader_notify, program.info, std::move(spv_module),
-                                             key.unique_hash);
+                                             key.unique_hash, live_nvn2);
     {   // pcache1: the host side of this compute pipeline (the driver's part is logged where it builds: inline here, or on a worker)
         const auto s67c_t5 = S67Clock::now();
         const double total = s67c_ms(s67c_t0, s67c_t5);

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Bounded content provenance ledger. No Vulkan, guest reads/writes or authority decisions.
 #include "nvn_memory_content.h"
+#if defined(DM_NXN1X)
+#include "nvnh_policy.h"
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +73,9 @@ typedef struct submission {
 typedef struct ledger {
     slot queue[NVNC_QUEUE_CAP];
     range_slot ranges[NVNC_RANGE_CAP];
+    // Only the slot owner changes its membership. Discovery is advisory;
+    // state is still the exclusive claim and the payload publication fence.
+    _Atomic uint64_t range_bits[(NVNC_RANGE_CAP+63u)/64u];
     unsigned range_scan;
     pool_record pools[NVNC_OBJECT_CAP];
     image_record images[NVNC_OBJECT_CAP];
@@ -137,6 +143,8 @@ void nvnc_start(int native_nvn2) {
     if (!state) { loss(); return; }
     for (unsigned i=0; i<NVNC_QUEUE_CAP; i++) atomic_init(&state->queue[i].sequence, i);
     for (unsigned i=0; i<NVNC_INTENT_CAP; i++) state->intents[i].next = i+1 < NVNC_INTENT_CAP ? i+1 : NONE;
+    for (unsigned i=0; i<(NVNC_RANGE_CAP+63u)/64u; ++i)
+        atomic_init(&state->range_bits[i],0);
     state->free_intent = 0;
     state->stats.metadata_bytes = sizeof *state;
     atomic_store_explicit(&admission, 0, memory_order_release);
@@ -186,12 +194,14 @@ static void range_enqueue(event e, unsigned extra) {
     }
     size_t h=hash64(base ^ hash64(length) ^ ((uint64_t)e.aux<<48))%NVNC_RANGE_CAP;
     for (unsigned k=0;k<16;k++) {
-        range_slot *r=&state->ranges[(h+k)%NVNC_RANGE_CAP];
+        const unsigned index=(unsigned)((h+k)%NVNC_RANGE_CAP);
+        range_slot *r=&state->ranges[index];
         unsigned old=atomic_load_explicit(&r->state,memory_order_acquire);
         if (old==1 || !atomic_compare_exchange_strong_explicit(&r->state,&old,1,memory_order_acquire,memory_order_relaxed)) continue;
         if (!old) {
             e.address=base; e.length=length; r->data=e; r->cursor=0; r->pass_serial=e.serial; r->extra=extra;
-            atomic_fetch_add_explicit(&range_pending,1,memory_order_relaxed);
+            atomic_fetch_or_explicit(&state->range_bits[index/64],UINT64_C(1)<<(index%64),memory_order_release);
+            atomic_fetch_add_explicit(&range_pending,1,memory_order_release);
             atomic_store_explicit(&r->state,2,memory_order_release); return;
         }
         if (r->data.address==base && r->data.length==length && r->data.aux==e.aux &&
@@ -508,9 +518,27 @@ void nvnc_drain(unsigned event_limit, unsigned region_limit) {
     state->stats.consumed+=count;
     // Fair bounded scan. A continuation is not lost simply because this frame
     // has exhausted its region budget. Lifecycle consumption is independent.
-    for (unsigned scanned=0; scanned<NVNC_RANGE_CAP && region_limit; scanned++) {
-        if (scanned && !(scanned&31) && monotonic_ns()-start>=UINT64_C(1000000)) break;
-        range_slot *r=&state->ranges[state->range_scan++%NVNC_RANGE_CAP];
+#if defined(DM_NXN1X)
+    const int indexed=nvnh_re_engine_replay();
+#else
+    const int indexed=1;
+#endif
+    unsigned left=NVNC_RANGE_CAP;
+    for (unsigned probes=0; left && region_limit && (!indexed || atomic_load_explicit(&range_pending,memory_order_acquire)); ++probes) {
+        if (probes && !(probes&31) && monotonic_ns()-start>=UINT64_C(1000000)) break;
+        const unsigned first=state->range_scan;
+        unsigned span=64u-first%64;
+        if (span>NVNC_RANGE_CAP-first) span=NVNC_RANGE_CAP-first;
+        if (span>left) span=left;
+        const uint64_t bits=indexed ?
+            atomic_load_explicit(&state->range_bits[first/64],memory_order_acquire)>>(first%64) : 1;
+        const unsigned skip=bits ? (unsigned)__builtin_ctzll(bits) : span;
+        const unsigned step=skip<span ? skip+1 : span;
+        left-=step;
+        state->range_scan=first+step==NVNC_RANGE_CAP ? 0 : first+step;
+        if (skip>=span) continue;
+        const unsigned index=first+skip;
+        range_slot *r=&state->ranges[index];
         unsigned ready=2;
         if (!atomic_compare_exchange_strong_explicit(&r->state,&ready,1,memory_order_acquire,memory_order_relaxed)) continue;
         event e=r->data; e.address+=r->cursor; e.length-=r->cursor; e.serial=r->pass_serial;
@@ -518,7 +546,13 @@ void nvnc_drain(unsigned event_limit, unsigned region_limit) {
         if (r->cursor==r->data.length) {
             state->stats.range_passes++;
             if (r->pass_serial!=r->data.serial) { r->cursor=0; r->pass_serial=r->data.serial; }
-            else { atomic_fetch_sub_explicit(&range_pending,1,memory_order_relaxed); atomic_store_explicit(&r->state,0,memory_order_release); continue; }
+            else {
+                // Retire before making the slot available to another producer.
+                atomic_fetch_and_explicit(&state->range_bits[index/64],~(UINT64_C(1)<<(index%64)),memory_order_release);
+                atomic_fetch_sub_explicit(&range_pending,1,memory_order_relaxed);
+                atomic_store_explicit(&r->state,0,memory_order_release);
+                continue;
+            }
         }
         atomic_store_explicit(&r->state,2,memory_order_release);
     }

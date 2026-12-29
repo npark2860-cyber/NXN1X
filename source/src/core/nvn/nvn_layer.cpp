@@ -230,7 +230,11 @@ int ReplayCpuClass(int* cpu) {
 // 3 + TIME_CRITICAL (the s46pc build)
 void ReplayThreadPolicy() {
     const char* e = std::getenv("DM_VK_S46_POLICY");
-    const int policy = e != nullptr && *e >= '0' && *e <= '3' ? *e - '0' : 1;
+    // Keep explicit host overrides and the original priority. Only the RE4
+    // replay thread uses the same performance CPU sets as its record workers.
+    const bool re4 = Settings::CurrentProgramIsSwitch2() &&
+                     Settings::GetCurrentProgramID() == 0x0400569027BF4000ULL;
+    const int policy = e != nullptr && *e >= '0' && *e <= '3' ? *e - '0' : (re4 ? 2 : 1);
     if (policy >= 1) {
         Common::SetCurrentThreadToPerformanceCores();   // the execution-speed QoS: no power throttling
         Common::SetCurrentThreadPriority(policy >= 3 ? Common::ThreadPriority::Critical : Common::ThreadPriority::High);

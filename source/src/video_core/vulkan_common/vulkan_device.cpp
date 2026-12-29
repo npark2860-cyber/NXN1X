@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <atomic>
 #include <bitset>
@@ -838,6 +839,35 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 
 #if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    // NVN mesh draws can change their MRT signature without changing either shader.
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT graphics_library{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+    };
+    if (nvn_host_device && Shader::UseReEngineNvnPath() && extensions.mesh_shader &&
+        supported_extensions.contains(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        supported_extensions.contains(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 support{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &graphics_library,
+        };
+        physical.GetFeatures2(support);
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT library_properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &library_properties,
+        };
+        physical.GetProperties2(properties);
+        if (graphics_library.graphicsPipelineLibrary &&
+            library_properties.graphicsPipelineLibraryFastLinking) {
+            loaded_extensions.insert(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            loaded_extensions.insert(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            graphics_library.pNext = const_cast<void*>(first_next);
+            first_next = &graphics_library;
+        }
+    }
+
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
     };

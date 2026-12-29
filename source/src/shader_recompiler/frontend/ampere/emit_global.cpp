@@ -329,7 +329,7 @@ IR::U32 DataWord(Context& c, u32 data, u32 index) {
 
 /// The store of a size code from the registers from `data`, as the Maxwell translator's STG
 /// writes it. The write waits until the instruction is emitted.
-void Store(Context& c, u32 size, const IR::U64& address, u32 data) {
+void Store(Context& c, u32 size, const IR::U64& address, u32 data, bool coherent) {
     IR::IREmitter& ir{c.ir};
     const IR::U32 first{DataWord(c, data, 0)};
     switch (size) {
@@ -346,7 +346,7 @@ void Store(Context& c, u32 size, const IR::U64& address, u32 data) {
         c.Defer([&ir, address, first] { ir.WriteGlobalS16(address, first); });
         return;
     case SIZE_32:
-        c.Defer([&ir, address, first] { ir.WriteGlobal32(address, first); });
+        c.Defer([&ir, address, first, coherent] { ir.WriteGlobal32(address, first, coherent); });
         return;
     case SIZE_64: {
         const IR::U32 second{DataWord(c, data, 1)};
@@ -368,8 +368,8 @@ void Store(Context& c, u32 size, const IR::U64& address, u32 data) {
 }
 
 /// STG: 0x386 at [Ra.64 + offset], 0x986 with a uniform register (64-69) in the address or, with
-/// bit 76, as the memory descriptor of [Ra.64 + offset]. The lowering takes STRONG.SM, and the
-/// weak order only with a descriptor.
+/// bit 76, as the memory descriptor of [Ra.64 + offset]. STRONG.GPU is supported
+/// for word stores with a uniform base. Only descriptors accept weak order.
 void Stg(Context& c) {
     const bool is_uniform_form{c.Opcode() == 0x986};
     const bool is_descriptor{is_uniform_form && c.Bit(76)};
@@ -377,10 +377,9 @@ void Stg(Context& c) {
     const u32 order{c.Bits(77, 4)};
     const u32 data{c.Bits(32, 8)};
     CheckLoadStore(c, is_uniform_form);
-    if (order == ORDER_STRONG_GPU) {
-        c.Refuse("global store with STRONG.GPU order");
-    }
-    if (order != (is_descriptor ? ORDER_WEAK : ORDER_STRONG_SM)) {
+    const bool coherent = order == ORDER_STRONG_GPU && is_uniform_form && !is_descriptor &&
+                          size == SIZE_32;
+    if (!coherent && order != (is_descriptor ? ORDER_WEAK : ORDER_STRONG_SM)) {
         c.Refuse(is_descriptor ? "descriptor-addressed global store with an order other than weak"
                                : "global store with a memory order other than STRONG.SM");
     }
@@ -405,7 +404,7 @@ void Stg(Context& c) {
     if (c.IsRefused()) {
         return;
     }
-    Store(c, size, address, data);
+    Store(c, size, address, data, coherent);
 }
 
 /// The IR atomic of an operation on a type, as ApplyIntegerAtomOp and ApplyFpAtomOp in

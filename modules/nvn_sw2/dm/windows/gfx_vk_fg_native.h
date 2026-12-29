@@ -18,13 +18,14 @@ static double fg_native_dot(const float *a, const float *b) {
     return (double)a[0]*b[0] + (double)a[4]*b[4] + (double)a[8]*b[8];
 }
 
-static int fg_native_decode(const float *m, unsigned w, unsigned h, fg_native_camera *out) {
+static int fg_native_decode_samples(const float *m, unsigned w, unsigned h, unsigned samples,
+                                    fg_native_camera *out) {
     const double ww = fg_native_dot(m+3, m+3);
     if (!(fabs(ww - 1.) < 32*FLT_EPSILON) || !w || !h) return 0;
     // Row vectors. W is the unit camera forward axis. Removing the component
     // parallel to W from X,Y must also remove it from their translation.
     const double x = fg_native_dot(m, m+3)/ww, y = fg_native_dot(m+1, m+3)/ww;
-    if (!(fabs(x)*w <= 1.001 && fabs(y)*h <= 1.001)) return 0;
+    if (!(fabs(x)*w <= samples + .001 && fabs(y)*h <= samples + .001)) return 0;
     const double a = fg_native_dot(m+2, m+3)/ww, b = m[14] - a*m[15];
     if (!isfinite(a) || !isfinite(b) || a == 0 || a == 1 || !b) return 0;
     const double z0 = -b/a, z1 = b/(1.-a);
@@ -53,6 +54,10 @@ static int fg_native_decode(const float *m, unsigned w, unsigned h, fg_native_ca
     if (!fg_projection(&p) || !p.v[10] || p.v[10] == hand) return 0;
     *out = (fg_native_camera){v, p, {(float)(x*w*.5), (float)(-y*h*.5)}};
     return 1;
+}
+
+static int fg_native_decode(const float *m, unsigned w, unsigned h, fg_native_camera *out) {
+    return fg_native_decode_samples(m, w, h, 1, out);
 }
 
 // Translated-world rendering also supplies a world-space clip transform with
@@ -142,6 +147,54 @@ static float fg_native_radical(unsigned n, unsigned base) {
     return value - .5f;
 }
 
+// The projection can use the guest sample alone or add a second Halton
+// offset in output pixels with Y inverted. Require the same clip transform
+// in independent draw buffers before testing the sample coordinates.
+typedef struct {
+    fg_native_camera camera;
+    unsigned long long address;
+    int confirmed, conflict;
+} fg_native_shared_clip;
+
+static void fg_native_observe_clip(fg_native_shared_clip *clip, const float *data,
+                                   unsigned long long address, unsigned w, unsigned h) {
+    fg_native_camera c;
+    if (clip->conflict || !address || !fg_native_decode_samples(data, w, h, 2, &c)) return;
+    if (!clip->address) {
+        clip->camera = c;
+        clip->address = address;
+    } else if (!fg_native_same(&clip->camera, &c) ||
+               !fg_close(clip->camera.shift[0], c.shift[0]) ||
+               !fg_close(clip->camera.shift[1], c.shift[1])) {
+        clip->conflict = 1;
+    } else if (address != clip->address) {
+        clip->confirmed = 1;
+    }
+}
+
+typedef enum {
+    FG_NATIVE_NO_MATCH,
+    FG_NATIVE_REQUEST_JITTER,
+    FG_NATIVE_DUAL_JITTER,
+} fg_native_match;
+
+static fg_native_match fg_native_combined(const fg_native_shared_clip *clip, const float jitter[2],
+                                          unsigned w, unsigned h, unsigned ow, unsigned oh) {
+    if (!clip->confirmed || clip->conflict || !w || !h || !ow || !oh) return FG_NATIVE_NO_MATCH;
+    const float eps = 2*FLT_EPSILON*((float)w+h);
+    const float dx = clip->camera.shift[0] - jitter[0];
+    const float dy = jitter[1] - clip->camera.shift[1];
+    const int single = fabsf(dx) <= eps && fabsf(dy) <= eps;
+    int guest = 0, extra = single;
+    for (unsigned n = 1; n <= 256; ++n) {
+        const float x = fg_native_radical(n, 2), y = fg_native_radical(n, 3);
+        if (fabsf(x-jitter[0]) <= eps && fabsf(y-jitter[1]) <= eps) guest = 1;
+        if (fabsf(x*w/ow-dx) <= eps && fabsf(y*h/oh-dy) <= eps) extra = 1;
+        if (guest && extra) return single ? FG_NATIVE_REQUEST_JITTER : FG_NATIVE_DUAL_JITTER;
+    }
+    return FG_NATIVE_NO_MATCH;
+}
+
 static int fg_native_product(const float raw[2], const float shift[2], float eps) {
     if (!isfinite(raw[0]) || !isfinite(raw[1]) || (!raw[0] && !raw[1])) return 0;
     int sample = 0, product = 0;
@@ -183,6 +236,27 @@ static int fg_native_resolve(fg_native_history *history, const fg_native_pair *p
     history->last.c[0] = *out = *now;
     history->count = 1;
     if (!match) memcpy(jitter, now->shift, sizeof now->shift);
+    return 1;
+}
+
+// Three float4 columns of view, the jittered lens, their product, and
+// three columns of inverse view. Check the product before removing jitter.
+static int fg_native_affine(const float *d, unsigned count, unsigned w, unsigned h,
+                            fg_native_camera *out) {
+    if (count < 56 || !w || !h || fabsf(d[26]) != 1 || d[27] != 0) return 0;
+    const fg_matrix view = fg_decode(d, 0, 1, 1), world = fg_decode(d, 44, 1, 1);
+    fg_matrix p = fg_decode(d, 12, 1, 0);
+    const float x = p.v[8]/p.v[11], y = p.v[9]/p.v[11];
+    if (!(p.v[0] > 0 && p.v[5] > 0 && fabsf(x)*w <= 1.001f && fabsf(y)*h <= 1.001f) ||
+        !fg_close(p.v[5]/p.v[0], (float)w/h) ||
+        !fg_rigid(&view) || !fg_rigid(&world) ||
+        !fg_matrix_match(fg_inverse_rigid(view), world) ||
+        !fg_matrix_match(fg_product(view, p), fg_decode(d, 28, 1, 0))) return 0;
+    p.v[8] = p.v[9] = 0;
+    if (!fg_projection(&p) || !p.v[10] || p.v[10] == p.v[11]) return 0;
+    const float z0 = -p.v[14]/p.v[10], z1 = p.v[14]/(p.v[11]-p.v[10]);
+    if (!(z0*p.v[11] > 0 && z1*p.v[11] > 0 && isfinite(z0) && isfinite(z1))) return 0;
+    *out = (fg_native_camera){view,p,{x,y}};
     return 1;
 }
 

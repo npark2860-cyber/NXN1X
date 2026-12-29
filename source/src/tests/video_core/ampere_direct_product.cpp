@@ -141,7 +141,110 @@ VideoCommon::FileEnvironment ReadRecord(const std::filesystem::path& path) {
     return env;
 }
 
+// The base is a uniform pair, R1 supplies a byte displacement and R34 the data.
+// Keep the observed STG word intact, including its STRONG.GPU memory order.
+constexpr std::array UNIFORM_STORE{
+    Instruction{{0x00047ab9, STORAGE_TABLE << 6, 0x00000a00, 0x000fe400}},
+    Instruction{{0x00017802, 4, 0x00000f00, 0x000fe400}},
+    Instruction{{0x00227802, IMMEDIATE, 0x00000f00, 0x000fe400}},
+    Instruction{{0x01007986, 0x00000022, 0x0810e904, 0x000fe200}},
+    PROGRAM[7], PROGRAM[8],
+};
+
 } // namespace
+
+TEST_CASE("Ampere IMAD low word agrees across native and lowered compute", "[video_core][ampere]") {
+    const Switch2Title title;
+    std::string why;
+    auto device = ComputeDevice::Open(why);
+    if (!device) SKIP("no Vulkan device: " << why);
+    const auto settings = ChooseSettings(device.get()).value();
+    for (const bool immediate : {false, true}) {
+        constexpr u32 multiplier = 0x8003fac1;
+        // The captured register instruction aliases the multiplier and result.
+        const Instruction imad = immediate
+            ? Instruction{{0x02037824, multiplier, 0x078e0a05, 0x000fca00}}
+            : Instruction{{0x02037224, 3, 0x078e0a05, 0x000fca00}};
+        const std::array code{
+            PROGRAM[0], PROGRAM[1], PROGRAM[2],
+            Instruction{{0xff027624, 0x00c00500, 0x078e00ff, 0x000fe400}},
+            Instruction{{0xff057624, 0x00c00600, 0x078e00ff, 0x000fe400}},
+            imad, Instruction{{0x00007386, 0x00000403, 0x0010a900, 0x000fe200}},
+            PROGRAM[7], PROGRAM[8]};
+        auto banks = MakeBanks(multiplier);
+        constexpr u32 a = 0x9135ffff, sub = 0x80000001;
+        banks.Set(ADDEND_BANK, ADDEND_OFFSET + 4, a);
+        banks.Set(ADDEND_BANK, ADDEND_OFFSET + 8, sub);
+        const auto query = banks.Query();
+        const auto source = MakeComputeSource(code, {1, 1, 1});
+        const auto check = [&](const auto& run) {
+            REQUIRE(run.info.storage_buffers_descriptors.size() == 1);
+            std::vector<u8> storage(STORAGE_BYTES, 0xa5);
+            auto buffers = BuffersFor(run.info, banks, storage);
+            REQUIRE_FALSE(buffers.empty());
+            REQUIRE(device->Run(run.spirv, buffers, {1, 1, 1}) == "");
+            constexpr u32 result = a * multiplier - sub;
+            std::memcpy(storage.data() + 4, &result, sizeof(result));
+            CHECK(buffers.back().data == storage);
+        };
+        const auto lowered = TranslateLegacy(source, &query, settings);
+        REQUIRE(lowered.error.empty());
+        check(lowered);
+        VideoCommon::Nvn::NvnEnvironment env{source, &query, KeepDirect(source, code)};
+        check(TranslateKept(env, settings));
+    }
+}
+
+TEST_CASE("Ampere uniform STG preserves GPU scope through storage conversion", "[video_core][ampere]") {
+    const Switch2Title title;
+    auto banks = MakeBanks(0);
+    auto query = banks.Query();
+    for (const bool gpu : {true, false}) {
+        auto code = UNIFORM_STORE;
+        if (!gpu) code[3].words[2] = 0x0810a904; // STRONG.SM
+        const auto source = MakeComputeSource(code, {1, 1, 1});
+        const auto check = [&](const auto& run) {
+            REQUIRE(run.info.storage_buffers_descriptors.size() == 1);
+            CHECK(run.info.requires_coherent_global_memory == gpu);
+            CHECK(Summarize(run.spirv).valid);
+        };
+        {
+            const auto run = TranslateLegacy(source, &query, HostSettings{});
+            INFO(run.error);
+            REQUIRE(static_cast<bool>(run));
+            check(run);
+        }
+        {
+            VideoCommon::Nvn::NvnEnvironment env{source, &query, KeepDirect(source, code)};
+            check(TranslateKept(env, HostSettings{}));
+        }
+    }
+}
+
+TEST_CASE("Ampere uniform STG writes the addressed word on the GPU", "[video_core][ampere]") {
+    const Switch2Title title;
+    std::string why;
+    auto device = ComputeDevice::Open(why);
+    if (!device) SKIP("no Vulkan device: " << why);
+    const auto settings = ChooseSettings(device.get()).value();
+    auto banks = MakeBanks(0);
+    const auto query = banks.Query();
+    const auto source = MakeComputeSource(UNIFORM_STORE, {1, 1, 1});
+    const auto check = [&](const auto& run) {
+        REQUIRE(run.info.storage_buffers_descriptors.size() == 1);
+        std::vector<u8> storage(STORAGE_BYTES, 0xa5);
+        auto buffers = BuffersFor(run.info, banks, storage);
+        REQUIRE_FALSE(buffers.empty());
+        REQUIRE(device->Run(run.spirv, buffers, {1, 1, 1}) == "");
+        std::memcpy(storage.data() + 4, &IMMEDIATE, sizeof(IMMEDIATE));
+        CHECK(buffers.back().data == storage);
+    };
+    const auto lowered = TranslateLegacy(source, &query, settings);
+    REQUIRE(lowered.error.empty());
+    check(lowered);
+    VideoCommon::Nvn::NvnEnvironment env{source, &query, KeepDirect(source, UNIFORM_STORE)};
+    check(TranslateKept(env, settings));
+}
 
 TEST_CASE("Ampere direct: a kept program is adopted, hashed apart and run on the GPU", "[video_core][ampere][amp_direct]") {
     std::string why;

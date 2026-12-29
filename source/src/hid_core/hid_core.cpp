@@ -151,15 +151,35 @@ NpadIdType HIDCore::GetLastActiveController() const {
 }
 
 void HIDCore::SetNmouseInUse(bool in_use) {
-    nmouse_in_use = in_use;
+    std::scoped_lock lock{nmouse_motion_mutex};
+    nmouse_state = in_use ? NmouseState::Ready : NmouseState::Inactive;
+    nmouse_motion_x = nmouse_motion_y = 0.0f;
 }
 
 bool HIDCore::IsNmouseInUse() const {
-    return nmouse_in_use;
+    return nmouse_state != NmouseState::Inactive;
+}
+
+bool HIDCore::SetNmouseCaptured(bool captured) {
+    // Serialize permission changes with initialization, finalization and motion delivery.
+    std::scoped_lock lock{nmouse_motion_mutex};
+    if (nmouse_state == NmouseState::Inactive) {
+        return false;
+    }
+    nmouse_state = captured ? NmouseState::Captured : NmouseState::Ready;
+    nmouse_motion_x = nmouse_motion_y = 0.0f;
+    return true;
+}
+
+bool HIDCore::IsNmouseCaptured() const {
+    return nmouse_state == NmouseState::Captured;
 }
 
 void HIDCore::AddNmouseMotion(float dx, float dy) {
     std::scoped_lock lock{nmouse_motion_mutex};
+    if (!IsNmouseCaptured()) {
+        return;
+    }
     nmouse_motion_x += dx;
     nmouse_motion_y += dy;
 }

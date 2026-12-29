@@ -40,7 +40,7 @@ struct LoweringOptions {
     // surf1d: bindless surface loads, stores and atomics on 1D, 1D buffer and 1D array surfaces
     // (dimension codes 0-2, Mesa NAK sm70.rs set_image_dim). Per title while it widens.
     bool surface_1d{};
-    // Geometry exit FMUL/FADD/MUFU/IADD3, TLD .LL and TXQ/SUST with a uniform handle, USHF.S32,
+    // TLD .LL and TXQ/SUST with a uniform handle, USHF.S32,
     // IMAD with -Rc (Stellar Blade's shaders). Per title while it widens.
     bool extended_forms{};
 };
@@ -141,7 +141,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
     std::optional<GeometryExitEnvelope> geometry_exit;
     if (code.front().Bits(0, 12) == 0x34e) {
         if (!geometry_stage) return fail(0, "native program counter load outside geometry stage");
-        geometry_exit = AnalyzeGeometryExit(code, options.extended_forms);
+        geometry_exit = AnalyzeGeometryExit(code);
         if (!*geometry_exit)
             return fail(geometry_exit->error_offset / sizeof(Instruction), geometry_exit->error);
     }
@@ -653,6 +653,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                  (u64{!immediate && b_high} << 35) | (u64{c} << 39) |
                  (u64{mode} << 50) | (u64{a_high} << 53));
         };
+        // IMAD.X with two zero factors forms the high word of an add.
+        // Carry is an independent predicate. Under .X negate means complement.
+        const auto add_zero_product_carry = [&](u32 c, bool invert) {
+            mov_imm(250, 1);
+            emit(0x5ca0000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{255} << 20) |
+                 (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));
+            if (invert) {
+                emit(0x0400000000000000ULL | predicate | 251 | (u64{c} << 8) | (u64{0xffffffffU} << 20) | (u64{2} << 53));
+                c = 251;
+            }
+            emit(base(0x5c10000000000000ULL) | (u64{c} << 8) | (u64{250} << 20));
+        };
         const auto multiply_low = [&](u32 a, u32 b, u32 c, bool immediate) {
             xmad(250, a, b, c, false, false, 0, immediate);
             xmad(251, a, b, 255, true, false, 0, immediate);
@@ -944,6 +956,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         case 0xc24: case 0xe24: { // IMAD low word with a uniform multiplier or addend.
             // 0xe24 keeps the uniform addend in bits 32-37; bit 63 negates it ("RZ, RZ, -UR4").
             const bool negate_c = opcode == 0xe24 && insn.Bits(63, 1) != 0;
+            // Form 7 has Rb at bit 64 and URc at bit 32. The predicate
+            // result must be PT. Preserve the guard and the input Pn or !Pn.
+            if (opcode == 0xe24 && insn.Bits(24, 8) == 255 && UseReEngineNvnPath() &&
+                (insn.words[2] & ~0x07800200U) == 0x080e04ffU &&
+                !(insn.words[1] & ~0x8000003fU)) {
+                add_zero_product_carry(operand(2, false), negate_c);
+                break;
+            }
             if ((insn.words[2] & ~0x080002ffU) != 0x078e0000 ||
                 (insn.words[1] & ~(0xffU | (negate_c ? 0x80000000U : 0U))))
                 return fail(index, "native uniform-addend multiply mode");
@@ -971,21 +991,22 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             if (insn.Bits(24, 8) == 255 && insn.words[1] == 255 && (insn.words[2] & ~0x07800affU) == 0x000e0400 &&
                 (!rewritten_uniform || insn.Bits(87, 3) == 7)) {
-                // IMAD.X RZ, RZ, c, Pn: the high word of a 64-bit add (bit 75 inverts c).
-                u32 c = insn.Bits(64, 8);
-                mov_imm(250, 1);
-                emit(0x5ca0000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{255} << 20) |
-                     (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));
-                if (insn.Bits(75, 1)) {
-                    emit(0x0400000000000000ULL | predicate | 251 | (u64{c} << 8) | (u64{0xffffffffU} << 20) | (u64{2} << 53));
-                    c = 251;
-                }
-                emit(base(0x5c10000000000000ULL) | (u64{c} << 8) | (u64{250} << 20));
+                add_zero_product_carry(insn.Bits(64, 8), insn.Bits(75, 1) != 0);
                 break;
             }
-            if ((insn.words[2] & ~0x2ffU) != 0x078e0000 || (insn.words[1] & ~0xffU))
+            // Without .X, bit 75 negates the register addend modulo 2^32.
+            // Consume it before multiply_low so Rd may alias any input.
+            const bool negate_c = insn.Bits(75, 1) != 0;
+            if ((insn.words[2] & ~0xaffU) != 0x078e0000 || (insn.words[1] & ~0xffU) ||
+                (rewritten_uniform && negate_c))
                 return fail(index, "native integer register multiply mode");
-            multiply_low(insn.Bits(24, 8), insn.Bits(32, 8), insn.Bits(64, 8), false);
+            u32 c = insn.Bits(64, 8);
+            if (negate_c && c != 255) {
+                emit(0x5c10000000000000ULL | predicate | 252 | (u64{255} << 8) |
+                     (u64{c} << 20) | (u64{1} << 48));
+                c = 252;
+            }
+            multiply_low(insn.Bits(24, 8), insn.Bits(32, 8), c, false);
             break;
         }
         case 0x2a5: { // UIMAD.WIDE.U32 UR(d):UR(d+1) = URa * URb + URc:UR(c+1)
@@ -1585,7 +1606,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             break;
         }
-        case 0x36d: // TXD.B: Ra holds the handle followed by X and Y, Rb holds the derivatives.
+        case 0x36d: // TXD.B: Ra holds handle, X, Y and optional layer. Rb holds the derivatives.
         case 0xb6c: { // TXD 2D or ARRAY_2D, any channels; the two destination pairs anywhere.
             const u32 binding = insn.Bits(54, 5), offset = insn.Bits(40, 14);
             const bool bindless = opcode == 0x36d;
@@ -1600,11 +1621,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const u32 mask = insn.Bits(72, 4), channels = static_cast<u32>(std::popcount(mask));
             if ((insn.words[2] & ~(0xfffU | (1U << 26))) != 0x001e0000 || mask == 0 ||
                 insn.Bits(59, 2) != (bindless ? 1U : 0U) ||
-                (bindless ? (dimension != 1 || binding || offset)
+                (bindless ? ((dimension != 1 && (dimension != 5 || !UseReEngineNvnPath())) || binding || offset)
                           : ((dimension != 1 && dimension != 5) || binding >= 18 || offset > 0x1fff)) ||
                 (channels > 1 && (dest & 1)) || dest >= 248 || (channels <= 2 && high != 255) ||
                 (high != 255 && ((channels > 3 && (high & 1)) || high >= 248)) ||
-                (bindless ? coordinates > 245 || derivatives > 244
+                (bindless ? coordinates > (dimension == 5 ? 244U : 245U) || derivatives > 244
                           : coordinates >= 248 || derivatives >= 247))
                 return fail(index, "native gradient texture mode");
             if (!bindless && !bind_texture_buffer(binding))
@@ -2567,12 +2588,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             u32 address = insn.Bits(24, 8);
             bool extended = insn.Bits(72, 1) != 0;
+            bool coherent = false;
             if (opcode == 0x986) {
                 const u32 uniform_address = uniform_register(insn.Bits(64, 6));
                 // desc[URn][Ra.64]: the uniform pair is a memory (cache policy) descriptor and
                 // Ra the whole address.
                 const bool descriptor_address = (insn.words[2] & ~(0x3fU | 0xe00U)) == 0x0c101100;
-                if ((!descriptor_address && (insn.words[2] & ~(0x04000000U | 0x3fU | 0xe00U)) != 0x0810a100) ||
+                // STG.E.32.STRONG.GPU with a uniform base. Keep the scope in
+                // STG.CG, the native counterpart of the coherent LDG encoding.
+                coherent = (insn.words[2] & ~(0x04000000U | 0x3fU)) == 0x0810e900 &&
+                           dest == 0;
+                if ((!descriptor_address && !coherent &&
+                     (insn.words[2] & ~(0x04000000U | 0x3fU | 0xe00U)) != 0x0810a100) ||
                     uniform_address == ~0U || (uniform_address & 1) || !extended)
                     return fail(index, "native global store uniform addressing mode");
                 if (descriptor_address) {
@@ -2593,7 +2620,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             emit(0xeed8000000000000ULL | predicate | data |
                 (u64{address} << 8) | (u64{insn.Bits(40, 24)} << 20) |
-                (u64{extended} << 45) | (u64{size} << 48));
+                (u64{extended} << 45) | (u64{coherent} << 46) | (u64{size} << 48));
             break;
         }
         case 0x95b: // Fragment discard; execution predicate is preserved.
@@ -3142,7 +3169,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     const u32 op = definition.Bits(0, 12), target = definition.Bits(16, 8);
                     u32 written_predicates = ~0U;
                     switch (op) {
-                    case 0x802: case 0x805: case 0x819: case 0x823: case 0x91a:
+                    case 0x802: case 0xa02: case 0x805: case 0x819: case 0x823: case 0x91a:
                     case 0x945: case 0x947:
                         written_predicates = 0;
                         break;
@@ -3173,6 +3200,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     }
                     auto count = write_count(definition);
                     switch (op) {
+                    // MOV from a constant buffer writes only Rd. It may be
+                    // crossed, but cannot prove an immediate packed offset.
+                    case 0xa02:
                     case 0x827: case 0x307: case 0x211: case 0x811: case 0xa11: case 0x624: case 0x831:
                     case 0x832: case 0x224:
                         count = 1;
@@ -3204,13 +3234,16 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     for (const auto& instruction : code) {
                         if (instruction.Bits(12, 4) == 15) continue;
                         const u32 op = instruction.Bits(0, 12);
-                        if (op == 0x94d && instruction.Bits(12, 4) == 7) {
+                        if (op == 0x94d && instruction.Bits(12, 4) == 7 &&
+                            instruction.Bits(87, 4) == 7 && !instruction.Bits(84, 2)) {
                             terminal = true;
                             break;
                         }
-                        if (op != 0x326 && op != 0x802 && op != 0x307 && op != 0x421 &&
-                            op != 0xa20 && op != 0xb63 && op != 0x221 && op != 0x823 &&
-                            op != 0x423 && op != 0x223 && op != 0x308 && op != 0x220 && op != 0x820)
+                        // The backwards walk proved both offset definitions.
+                        // Only control transfers can bypass those definitions.
+                        // Normal lowering still validates every data instruction.
+                        const u32 family = op & 0x1ff;
+                        if (family >= 0x140 && family <= 0x15f)
                             return fail(index, "native per-tap gather control-flow proof");
                     }
                     if (!terminal) return fail(index, "native per-tap gather terminal proof");

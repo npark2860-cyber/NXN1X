@@ -182,7 +182,8 @@ void CollectCorpusProfile(const std::filesystem::path& folder) {
     append(&profile, sizeof(profile));
     append(&host_info, sizeof(host_info));
     static std::vector<u8> written;
-    if (blob == written) {
+    static std::filesystem::path written_folder;
+    if (blob == written && folder == written_folder) {
         return;
     }
     const auto path = folder / fmt::format("profile_{:016x}.bin", program_id);
@@ -197,35 +198,43 @@ void CollectCorpusProfile(const std::filesystem::path& folder) {
         LOG_ERROR(Render_Vulkan, "amp corpus: short write to {}", path.string());
         return;
     }
+    written_folder = folder;
     written = std::move(blob);
 }
 
 // Diagnostic, off by default (NXN1X_AMP_CORPUS=1): every Switch 2 shader the game hands over is written once to
 // <log dir>/amp_corpus/<stage>_<code hash>_<control hash>.bin in the failed shader dump's layout (control section, then
 // code area), so tools/ampere can count the programs a title uses, not only the ones the lowering refused.
-void CollectCorpusShader(const NvnShaderSource& source) {
+void CollectCorpusShader(const NvnShaderSource& source, std::optional<u64> rejected = {}) {
     static const bool enabled = [] {
         const char* const e = std::getenv("NXN1X_AMP_CORPUS");
         return e != nullptr && *e == '1';
     }();
-    if (!enabled || !source.nvn2) {
+    if (!source.nvn2 || (rejected ? !VideoCommon::TraceNativeRejections() : !enabled)) {
         return;
     }
     const u32 control_size = std::min<u32>(source.control_size, static_cast<u32>(source.control.size()));
     const u64 code_hash = Common::CityHash64(reinterpret_cast<const char*>(source.code.data()), source.code.size());
     const u64 control_hash = Common::CityHash64(reinterpret_cast<const char*>(source.control.data()), control_size);
     static std::mutex mu;
-    static std::set<std::pair<u64, u64>> done;
+    static std::set<std::pair<u64, u64>> collected[2];
     std::scoped_lock lock{mu};
+    auto& done = collected[rejected.has_value()];
     if (!done.emplace(code_hash, control_hash).second) {
         return;
     }
-    const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "amp_corpus";
+    const auto folder = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                        (rejected ? "amp_rejected/0400c76024710000" : "amp_corpus");
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     CollectCorpusProfile(folder);
     const auto path = folder / fmt::format("{}_{:016x}_{:08x}.bin", source.nvn_stage, code_hash, static_cast<u32>(control_hash));
-    if (std::filesystem::exists(path, ec)) {
+    if (rejected) {
+        LOG_INFO(Shader, "amp reject {:016x} stage={} file={}", *rejected, source.nvn_stage,
+                 path.filename().string());
+    }
+    if (std::filesystem::exists(path, ec) &&
+        (!rejected || std::filesystem::file_size(path, ec) == control_size + source.code.size())) {
         return;
     }
     std::FILE* const f = std::fopen(path.string().c_str(), "wb");
@@ -299,6 +308,15 @@ std::shared_ptr<const VideoCommon::LoweredNativeCode> PipelineCode(
     // Translation calls guest query callbacks. Do not hold the shader mutex across them.
     auto selected = VideoCommon::Nvn::SelectNvn2Frontend(
         shader.source, query, cache.NvnHostInfo(), cache.NvnProfile(), Lowered(shader));
+    if (selected && selected->direct.empty() && VideoCommon::TraceNativeRejections()) {
+        // Capture the original bytes before the disk cache retains only lowered instructions.
+        // A diagnostic write must never change frontend selection.
+        try {
+            CollectCorpusShader(shader.source, selected->native_program_key);
+        } catch (const std::exception& e) {
+            LOG_WARNING(Shader, "amp reject capture failed: {}", e.what());
+        }
+    }
     std::scoped_lock lock{shader.lower_mutex};
     if (!shader.selected) {
         shader.selected = std::move(selected);

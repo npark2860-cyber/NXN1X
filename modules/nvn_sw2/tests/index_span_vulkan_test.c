@@ -1,5 +1,6 @@
 // Windows ARM64. Compile once in place of hle_nvn.c with INDEX_TEST_MAPPING,
 // once in place of gfx_vk_exec.c without it. Use the NVN2 page table and the existing Vulkan validation fixture.
+// Run with DM_VK_PARALLEL=0 and with DM_VK_PARALLEL=6 to cover an idle worker pool.
 #ifdef INDEX_TEST_MAPPING
 #include "../dm/gfx/nvn/hle_nvn.c"
 static pool_t test_pool;
@@ -64,6 +65,79 @@ static const uint8_t *snapshot_span(uint64_t addr, unsigned size, unsigned quad_
 
 static const uint8_t *snapshot(uint64_t addr, unsigned size, unsigned quad_width) {
     return snapshot_span(addr, size, quad_width, 0);
+}
+
+static PFN_vkCmdCopyBuffer forward_copy;
+static unsigned copy_count;
+static void VKAPI_PTR count_copy(VkCommandBuffer cb, VkBuffer src, VkBuffer dst,
+                                 uint32_t count, const VkBufferCopy *regions) {
+    ++copy_count;
+    forward_copy(cb, src, dst, count, regions);
+}
+
+static const uint32_t *check_shared_input(uint64_t address, size_t bytes, unsigned pieces,
+                                          uint8_t *physical, size_t at) {
+    struct rec_ctx *ctx = rec_cur();
+    vkshader_t vs = {.vpull_known = 1, .vpull_inputs = 31};
+    S.sh[0] = &vs;
+    for (unsigned i = 0; i < 5; ++i) {
+        const va_st attr = {.fmt = 1, .stream = i};
+        memcpy(&S.vattr[i], &attr, sizeof attr);
+        S.vbuf[i] = (NVNbufferRange){.address = address, .size = bytes};
+    }
+    // No jobs are in flight. One gather must serve all five vertex slots
+    // and an aligned index range irrespective of the configured worker count.
+    ctx->vertex_span_mask = 0;
+    copy_count = 0;
+    forward_copy = vkCmdCopyBuffer;
+    vkCmdCopyBuffer = count_copy;
+    CHECK(prepare_vertex_spans(ctx) && ctx->vertex_span_mask == 31);
+    vkCmdCopyBuffer = forward_copy;
+    printf("INDEX workers %d, five slots, %u buffer copies\n", vk_par_workers(), copy_count);
+    CHECK(copy_count == pieces);
+    const typeof(ctx->vertex_span[0]) first = ctx->vertex_span[0];
+    for (unsigned i = 1; i < 5; ++i)
+        CHECK(ctx->vertex_span[i].buffer == first.buffer && ctx->vertex_span[i].offset == first.offset);
+    VkBuffer buf;
+    VkDeviceSize off;
+    CHECK(gather_input(address + 4, bytes - 8, &buf, &off));
+    CHECK(buf == first.buffer && off == first.offset + 4);
+
+    // Neither a slot hit nor a lookup by range may skip a pending store.
+    const uint32_t value = 0x79797979u;
+    uint32_t *readback = vk_scratch(16, 4, &buf, &off);
+    for (unsigned i = 0; i < 4; ++i) {
+        const size_t where = at + (i == 1 ? 4 : 0);
+        if (i < 2) {
+            vk_sub_update((uintptr_t)physical + where, &value, 4);
+        } else {
+            // Two writes to the same physical range can share a write
+            // version. A disjoint prefix must not validate the entire slot.
+            VkBuffer dst;
+            VkDeviceSize pos;
+            CHECK(vk_buf_at((uintptr_t)physical + at, 16, &dst, &pos));
+            vk_img_barrier_all(vk_cmd());
+            vkCmdFillBuffer(vk_cmd(), dst, pos, 16, i == 2 ? 0x88888888u : 0x99999999u);
+            vk_sub_wrote((uintptr_t)physical + at, 16);
+            CHECK(gather_input(address, at, &dst, &pos));
+        }
+        VkBuffer src;
+        VkDeviceSize start;
+        if (i != 1) {
+            vs.vpull_inputs = 1;
+            ctx->vertex_span_mask = 0;
+            CHECK(prepare_vertex_spans(ctx) && ctx->vertex_span_mask == 1);
+            src = ctx->vertex_span[0].buffer;
+            start = ctx->vertex_span[0].offset;
+        } else {
+            CHECK(gather_input(address, bytes, &src, &start));
+        }
+        idx_before_copy(vk_cmd());
+        const VkBufferCopy region = {start + where, off + i * 4, 4};
+        vkCmdCopyBuffer(vk_cmd(), src, buf, 1, &region);
+    }
+    S.sh[0] = NULL;
+    return readback;
 }
 
 int main(void) {
@@ -330,7 +404,10 @@ int main(void) {
         CHECK(entry.addr.address == original && entry.addr.range == 4096);
         CHECK(entry.addr.format == VK_FORMAT_R32_UINT && !g_hy3w.ns);
     }
+    const uint32_t *updated = check_shared_input(storage, length, blocks, adjacent, 3 * block);
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull));
+    CHECK(updated[0] == 0x79797979u && updated[1] == 0x79797979u);
+    CHECK(updated[2] == 0x88888888u && updated[3] == 0x99999999u);
     for (int pass = 0; pass < 3; ++pass) {
         for (unsigned i = 0; i < txsize; ++i) {
             const uint8_t expected = pass == 2 ? 0 : i + 4 < 4096 ? 0x12 :

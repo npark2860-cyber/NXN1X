@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #if defined(NXN1X_NVN_HOST)
 #include "nvnh_memory_guard.h"
@@ -19,6 +20,8 @@
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
 #include "common/bit_field.h"
+#include "common/scope_exit.h"
+#include "common/thread.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/renderer_vulkan/vk_adreno_profiler.h"
@@ -307,8 +310,21 @@ GraphicsPipeline::GraphicsPipeline(
 
     DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos)};
     uses_push_descriptor = builder.CanUsePushDescriptor();
-    const bool pool = std::ranges::any_of(stage_infos.back().texture_descriptors,
-                                          &Shader::TextureDescriptor::UsesNvn2Pool);
+    // Set 1 is the fragment cbuf pool. Literal pools follow descriptor
+    // order, starting at 2 for fragments and 6 for vertices (DefineTextures).
+    const bool re_layout = Shader::UseReEngineNvnPath();
+    u32 fragment_sets{};
+    u32 literal_sets{};
+    for (const auto& desc : stage_infos.back().texture_descriptors) {
+        if (desc.UsesNvn2Pool()) {
+            fragment_sets = 1;
+            literal_sets += desc.cbuf_index == 0;
+        }
+    }
+    fragment_sets += re_layout ? literal_sets : u32{literal_sets != 0};
+    const u32 vertex_sets = re_layout ? static_cast<u32>(std::ranges::count_if(
+        stage_infos.front().texture_descriptors, &Shader::TextureDescriptor::UsesNvn2Pool)) : 0U;
+    const bool pool = fragment_sets || vertex_sets;
     uses_descriptor_buffer = !pool && builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();
     descriptor_set_layout =
         builder.CreateDescriptorSetLayout(uses_push_descriptor, uses_descriptor_buffer);
@@ -327,19 +343,35 @@ GraphicsPipeline::GraphicsPipeline(
 
     const VkDescriptorSetLayout set_layout{*descriptor_set_layout};
     if (pool) {
-        const VkDescriptorSetLayoutBinding sampled{
-            0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, Shader::TextureDescriptor::NVN2_POOL_SIZE,
-            VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        const auto pool_layout = device.GetLogical().CreateDescriptorSetLayout({
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = 1,
-            .pBindings = &sampled,
-        });
-        const bool literal_pool = std::ranges::any_of(
-            stage_infos.back().texture_descriptors, [](const auto& desc) {
-                return desc.UsesNvn2Pool() && desc.cbuf_index == 0;
+        const u32 set_count = vertex_sets ? 6U + vertex_sets : 1U + fragment_sets;
+        if (fragment_sets > 5 || vertex_sets > 2 ||
+            set_count > device.GetPhysical().GetProperties().limits.maxBoundDescriptorSets) {
+            throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
+        }
+        const auto make_layout = [&](VkShaderStageFlags stage) {
+            const VkDescriptorSetLayoutBinding sampled{
+                0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                Shader::TextureDescriptor::NVN2_POOL_SIZE, stage, nullptr};
+            return device.GetLogical().CreateDescriptorSetLayout({
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .bindingCount = stage ? 1U : 0U,
+                .pBindings = stage ? &sampled : nullptr,
             });
-        const VkDescriptorSetLayout layouts[]{set_layout, *pool_layout, *pool_layout};
+        };
+        std::array<VkDescriptorSetLayout, 8> layouts{set_layout};
+        vk::DescriptorSetLayout fragment, empty, vertex;
+        if (fragment_sets) {
+            fragment = make_layout(VK_SHADER_STAGE_FRAGMENT_BIT);
+            std::fill_n(layouts.begin() + 1, fragment_sets, *fragment);
+        }
+        if (vertex_sets) {
+            if (fragment_sets < 5) {
+                empty = make_layout(0);
+                std::fill(layouts.begin() + 1 + fragment_sets, layouts.begin() + 6, *empty);
+            }
+            vertex = make_layout(VK_SHADER_STAGE_VERTEX_BIT);
+            std::fill_n(layouts.begin() + 6, vertex_sets, *vertex);
+        }
         // Match the NVN push mask even with the extra texture pool sets.
         const VkShaderStageFlags stages = IsMeshPipeline()
             ? VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT
@@ -348,8 +380,8 @@ GraphicsPipeline::GraphicsPipeline(
                                         Shader::Backend::SPIRV::VERTEX_PULL_PUSH_SIZE};
         pipeline_layout = device.GetLogical().CreatePipelineLayout({
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = literal_pool ? 3U : 2U,
-            .pSetLayouts = layouts,
+            .setLayoutCount = set_count,
+            .pSetLayouts = layouts.data(),
             .pushConstantRangeCount = 1,
             .pPushConstantRanges = &range,
         });
@@ -427,7 +459,15 @@ GraphicsPipeline::GraphicsPipeline(
             shader_notify->MarkShaderComplete();
         }
     }};
-    if (worker_thread) {
+    if (worker_thread && Shader::UseReEngineNvnPath()) {
+        // On a live NVN2 draw the driver can serialize the first-use build
+        // behind this one. Restore the shared worker's policy on every exit.
+        worker_thread->QueueWork([build = std::move(func)] {
+            Common::SetCurrentThreadToPerformanceCores();
+            SCOPE_EXIT { Common::SetCurrentThreadToBackgroundWork(); };
+            build();
+        });
+    } else if (worker_thread) {
         worker_thread->QueueWork(std::move(func));
     } else {
         func();
@@ -922,6 +962,75 @@ VkPipeline GraphicsPipeline::NvnQuickPipeline() {
     return *quick_pipeline;
 }
 
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+// Keep the original render pass and layout on every part. The driver can
+// reuse the shader binaries when only the number of color targets changes.
+// Mesh has no vertex input library. For a live VS+FS pair the first-use
+// request and the optimizer can be in the driver at the same time. Start
+// them on opposite shaders so they can compile independently. Either call
+// can finish on its own, including on cache load and after a failed build.
+static vk::Pipeline LinkNvnStages(const vk::Device& logical, const VkGraphicsPipelineCreateInfo& info,
+                                VkPipelineCache cache, bool quick) {
+    const bool vertex = info.pStages[0].stage == VK_SHADER_STAGE_VERTEX_BIT;
+    const auto library = [&](VkGraphicsPipelineLibraryFlagBitsEXT subset) {
+        const bool mesh = subset == VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        const bool fragment = subset == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+        const VkGraphicsPipelineLibraryCreateInfoEXT part{
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+            .flags = static_cast<VkGraphicsPipelineLibraryFlagsEXT>(subset),
+        };
+        auto ci = info;
+        ci.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        ci.pNext = &part;
+        ci.stageCount = mesh ? info.stageCount - 1 : fragment ? 1 : 0;
+        ci.pStages = mesh ? info.pStages : fragment ? info.pStages + info.stageCount - 1 : nullptr;
+        if (subset != VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) {
+            ci.pVertexInputState = nullptr;
+            ci.pInputAssemblyState = nullptr;
+        } else {
+            ci.pMultisampleState = nullptr;
+        }
+        if (!mesh) {
+            ci.pTessellationState = nullptr;
+            ci.pViewportState = nullptr;
+            ci.pRasterizationState = nullptr;
+        } else {
+            ci.pMultisampleState = nullptr;
+        }
+        if (!fragment) {
+            ci.pDepthStencilState = nullptr;
+        }
+        if (subset != VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) {
+            ci.pColorBlendState = nullptr;
+        }
+        return logical.CreateGraphicsPipeline(ci, cache);
+    };
+    const auto pre = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+    const auto fs = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+    const bool fragment_first = vertex && quick;
+    const auto first = library(fragment_first ? fs : pre);
+    const auto second = library(fragment_first ? pre : fs);
+    const auto out = library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
+    const auto input = vertex ? library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT)
+                              : vk::Pipeline{};
+    const VkPipeline parts[]{*first, *second, *out, *input};
+    const VkPipelineLibraryCreateInfoKHR link{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+        .libraryCount = vertex ? 4u : 3u,
+        .pLibraries = parts,
+    };
+    return logical.CreateGraphicsPipeline({
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &link,
+        .flags = info.flags,
+        .layout = info.layout,
+        .renderPass = info.renderPass,
+        .subpass = info.subpass,
+        .basePipelineIndex = -1,
+    }, cache);
+}
+#endif
+
 void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool quick) {
     FixedPipelineState::DynamicState dynamic{};
     if (!key.state.extended_dynamic_state) {
@@ -1343,7 +1452,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool quick) {
     }
 
     const int64_t s67_d0 = S67::Now();   // s67: the driver call alone
-    (quick ? quick_pipeline : pipeline) = device.GetLogical().CreateGraphicsPipeline({
+    const VkGraphicsPipelineCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
         .flags = flags,
@@ -1363,7 +1472,34 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, bool quick) {
         .subpass = 0,
         .basePipelineHandle = nullptr,
         .basePipelineIndex = 0,
-    }, quick ? VK_NULL_HANDLE : *pipeline_cache);
+    };
+    auto& result = quick ? quick_pipeline : pipeline;
+    const VkPipelineCache cache = quick ? VK_NULL_HANDLE : *pipeline_cache;
+#if defined(NXN1X_NVN_HOST) && defined(_WIN32) && defined(ARCHITECTURE_arm64)
+    const bool nvn_vertex_pair = !is_mesh && shader_stages.size() == 2 &&
+                                 shader_stages.front().stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                                 Settings::CurrentProgramIsSwitch2();
+    if (Shader::UseReEngineNvnPath() && ((is_mesh && shader_stages.size() >= 2) || nvn_vertex_pair) &&
+        shader_stages.back().stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+        !rasterization_ci.rasterizerDiscardEnable &&
+        !(flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) &&
+        device.GetLoadedExtensions().contains(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        try {
+            result = LinkNvnStages(device.GetLogical(), info, cache, quick);
+        } catch (const vk::Exception& e) {
+            if (e.GetResult() == VK_ERROR_DEVICE_LOST ||
+                e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                e.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            LOG_WARNING(Render_Vulkan, "NVN graphics link failed ({}), retrying full pipeline", e.what());
+            result = device.GetLogical().CreateGraphicsPipeline(info, cache);
+        }
+    } else
+#endif
+    {
+        result = device.GetLogical().CreateGraphicsPipeline(info, cache);
+    }
     if (!quick) {
         S67::g_driver_ns = S67::Now() - s67_d0;   // s67
     }

@@ -25,7 +25,7 @@ struct GeometryExitEnvelope {
 inline constexpr u32 GeometryExitSetupInstructions = 5;
 
 template <typename Code>
-GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms = false) {
+GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
     constexpr u32 ModeMask = 0xc00001ffU;
     constexpr size_t Setup = GeometryExitSetupInstructions;
     GeometryExitEnvelope result;
@@ -70,7 +70,10 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms =
         !is(4, 0x7357, 0, 0))
         return fail(0, "native exit handler installation");
     const size_t handler = target / 16;
-    if (target % 16 || handler <= Setup + 1 || handler + 3 != count)
+    // ProgramCaptureState follows a jump table through EXIT up to the
+    // compiler's unconditional self-branch. No other trailer is executable.
+    const bool trailer = handler + 4 == count && is(count - 1, 0x7947, 0xfffffff0, 0x0383ffff);
+    if (target % 16 || handler <= Setup + 1 || (handler + 3 != count && !trailer))
         return fail(1, "native exit handler location");
     if (!is(handler, 0x00ff7324, 0xff, 0) || !is(handler + 1, 0x7957, 0, 0) ||
         !is(handler + 2, 0x794d, 0, 0x03800000))
@@ -78,6 +81,7 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms =
     if (!(is_exit(handler - 1) && bits(handler - 1, 12, 4) == 7) && !is_return(handler - 1))
         return fail(handler - 1, "native exit handler reached by fallthrough");
 
+    bool indirect = false;
     for (size_t index = Setup; index < handler; ++index) {
         const u32 opcode = bits(index, 0, 12), family = opcode & 0x1ff;
         if (family == 0x14e || (family >= 0x154 && family <= 0x157))
@@ -95,6 +99,18 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms =
             opcode == 0x948)
             continue;
         const auto& words = code[index].words;
+        if (opcode == 0x949 && trailer) {
+            // Unconditional BRX with a register holding a native byte PC.
+            // The address map exposes only the body to the table reader.
+            const u64 raw = words[1] | (u64{words[2] & 0x3ffff} << 32);
+            const s64 relative = static_cast<s64>(raw << 14) >> 14;
+            if ((words[0] & 0xffffffU) != 0x7949 || bits(index, 24, 8) == 255 ||
+                (words[2] & ~0x3ffffU) != 0x03800000 || (words[3] & ModeMask) ||
+                static_cast<s64>(index + 1) * 16 + relative != 0)
+                return fail(index, "native geometry table branch");
+            indirect = true;
+            continue;
+        }
         const bool noinc_call = opcode == 0x944 && (words[2] & 0x400000) != 0;
         if (opcode != 0x945 && opcode != 0x947 && !noinc_call)
             return fail(index, "native control flow in exit envelope body");
@@ -106,6 +122,8 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms =
             destination >= static_cast<s64>(handler * 16))
             return fail(index, "native branch leaves exit envelope body");
     }
+
+    if (trailer && !indirect) return fail(count - 1, "native exit trailer without table branch");
 
     u32 live_registers = 0b1011, live_predicates = 0b1;
     for (size_t index = Setup; live_registers || live_predicates; ++index) {
@@ -157,21 +175,21 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code, bool extended_forms =
             read_sources(true);
             if (family == 0x024 && bits(index, 74, 1)) read_predicate(bits(index, 87, 3));
             write_register(bits(index, 16, 8));
-        } else if (extended_forms && family == 0x020 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+        } else if (family == 0x020 && (form == 1 || form == 4 || form == 5 || form == 6)) {
             // FMUL: Ra times Rb, an immediate, a constant or a uniform register.
             read_sources(false);
             write_register(bits(index, 16, 8));
-        } else if (extended_forms && family == 0x021 && form != 0 && form != 6) {
+        } else if (family == 0x021 && form != 0 && form != 6) {
             // FADD: Ra plus Rb (form 1); the other forms add an immediate, a constant or a uniform
             // register, so bits 64-71 are no register here.
             read_register(bits(index, 24, 8));
             if (form == 1) read_register(bits(index, 32, 8));
             write_register(bits(index, 16, 8));
-        } else if (extended_forms && (opcode == 0x308 || opcode == 0x908 || opcode == 0xb08 || opcode == 0xd08)) {
+        } else if (opcode == 0x308 || opcode == 0x908 || opcode == 0xb08 || opcode == 0xd08) {
             // MUFU: one source in operand b (Rb only in the register form), Ra unused.
             if (opcode == 0x308) read_register(bits(index, 32, 8));
             write_register(bits(index, 16, 8));
-        } else if (extended_forms && family == 0x010 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+        } else if (family == 0x010 && (form == 1 || form == 4 || form == 5 || form == 6)) {
             // IADD3: Ra + b + Rc; .X reads two carry predicates, and it may write two carries.
             read_sources(true);
             if (bits(index, 74, 1)) {

@@ -113,6 +113,19 @@ void MkwZeroDepthFallback(Shader::IR::IREmitter& ir) {
 }
 } // namespace
 
+bool TraceNativeRejections() {
+    return Settings::CurrentProgramIsSwitch2() &&
+           Settings::GetCurrentProgramID() == 0x0400C76024710000ULL;
+}
+
+static void TraceRejectedInstruction(u64 key, const Shader::Ampere::Error& error) {
+    if (!TraceNativeRejections()) return;
+    const auto& w = error.raw.words;
+    LOG_INFO(Shader, "amp reject {:016x} {} index={} words={:08x} {:08x} {:08x} {:08x} {}",
+             key, Shader::Ampere::NameOf(error.reason), error.index, w[0], w[1], w[2], w[3],
+             error.message);
+}
+
 NativeFrontend NativeFrontendMode() {
     static const std::optional<NativeFrontend> override_mode = []() -> std::optional<NativeFrontend> {
         const char* const value = std::getenv("NXN1X_AMPERE");
@@ -166,7 +179,8 @@ bool NativeExtendedForms() {
         return value[0] == '0' ? 0 : 1;
     }();
     if (forced >= 0) return forced != 0;
-    // Stellar Blade (Switch 2): its geometry shaders and 12 compute shaders use forms no other title does
+    // Remaining opt-in texture and arithmetic forms. Geometry exit analysis
+    // checks the operands of the actual instructions independently.
     return Settings::GetCurrentProgramID() == 0x0400341027E14000ULL;
 }
 
@@ -224,7 +238,16 @@ std::shared_ptr<LoweredNativeCode> MakeLoweredNativeCode(std::span<const Instruc
     // Keep the original padding ABI, then retain the native address map as
     // unreachable data. Existing disk-cache serialization carries it with code.
     lowered_code.push_back(0);
-    Shader::Ampere::AppendNativeAddressMap(lowered_code, lowered.source_instruction_offsets);
+    std::span<const u32> targets = lowered.source_instruction_offsets;
+    size_t first_target = 0;
+    if (native.size() >= 2 && native.front().words[0] == 0x734e && native.back().Bits(0, 12) == 0x947) {
+        // Geometry BRX lookup happens later, when the environment can read
+        // the table. Neither setup nor the exit handler is a legal table target.
+        first_target = Shader::Ampere::GeometryExitSetupInstructions;
+        const size_t handler = native[1].words[1] / sizeof(Instruction);
+        targets = targets.first(std::min(handler, targets.size()));
+    }
+    Shader::Ampere::AppendNativeAddressMap(lowered_code, targets, first_target);
     return result;
 }
 
@@ -260,6 +283,7 @@ std::shared_ptr<LoweredNativeCode> MakeDirectNativeCode(const Shader::Ampere::Na
                 throw Shader::RuntimeError("amp: invalid direct capture {:016x}: {}", key,
                                            Shader::Ampere::NameOf(cfg.GetError().reason));
             }
+            if (!cfg) TraceRejectedInstruction(key, cfg.GetError());
             LOG_INFO(Shader, "amp: direct capture {:016x} refused: {}", key,
                      cfg ? "TextureBankDiffers" : Shader::Ampere::NameOf(cfg.GetError().reason));
             return nullptr;
@@ -349,6 +373,7 @@ Shader::IR::Program TranslateDirectNative(Shader::ObjectPool<Shader::IR::Inst>& 
                         error.index == Shader::Ampere::Error::NoIndex ? 0 : error.index * 16,
                         error.message);
         }
+        if (first) TraceRejectedInstruction(key, error);
         throw Shader::RuntimeError("amp: direct program {:016x} refused: {} {}", key,
                                    Shader::Ampere::NameOf(error.kind),
                                    Shader::Ampere::NameOf(error.reason));

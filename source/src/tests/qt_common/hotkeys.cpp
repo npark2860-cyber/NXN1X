@@ -40,6 +40,9 @@ TEST_CASE("Docked mode hotkeys migrate and survive reordered configuration saves
         }));
         REQUIRE(shortcut("Change Docked Mode").keyseq == "Shift+F10");
         REQUIRE(shortcut("Change Docked Mode").controller_keyseq == "Home+X");
+        REQUIRE(shortcut("Toggle Joy-Con 2 Mouse Capture").keyseq == "Ctrl+Shift+M");
+        REQUIRE_FALSE(UISettings::values.hide_mouse.GetValue());
+        REQUIRE_FALSE(UISettings::values.joycon_mouse.GetValue());
         config.ReloadAllValues();
         REQUIRE(UISettings::values.shortcuts.size() == UISettings::default_hotkeys.size());
     }
@@ -73,5 +76,32 @@ TEST_CASE("Docked mode hotkeys migrate and survive reordered configuration saves
         REQUIRE(shortcut("Change Docked Mode").keyseq == "Ctrl+M");
         REQUIRE(shortcut("Capture Screenshot").keyseq == "Alt+P");
         REQUIRE(UISettings::values.shortcuts.size() == UISettings::default_hotkeys.size());
+    }
+
+    // Old default flags must not override a saved preference or take a user's existing key.
+    {
+        QFile ini(temporary.filePath(QStringLiteral("mouse.ini")));
+        REQUIRE(ini.open(QIODevice::WriteOnly));
+        REQUIRE(ini.write("[UI]\n"
+                          "hideInactiveMouse\\default=true\n"
+                          "hideInactiveMouse=true\n"
+                          "Shortcuts\\Main%20Window\\Capture%20Screenshot\\KeySeq=Ctrl+Shift+M\n"
+                          "Shortcuts\\Main%20Window\\Capture%20Screenshot\\KeySeq\\default=false\n") > 0);
+    }
+    {
+        QtConfig config("mouse");
+        REQUIRE(UISettings::values.hide_mouse.GetValue());
+        REQUIRE(shortcut("Capture Screenshot").keyseq == "Ctrl+Shift+M");
+        REQUIRE(shortcut("Toggle Joy-Con 2 Mouse Capture").keyseq.empty());
+        UISettings::values.joycon_mouse = true;
+        shortcut("Toggle Joy-Con 2 Mouse Capture").keyseq = "Alt+M";
+        config.SaveAllValues();
+    }
+    {
+        QtConfig config("mouse");
+        REQUIRE(UISettings::values.hide_mouse.GetValue());
+        REQUIRE(UISettings::values.joycon_mouse.GetValue());
+        REQUIRE(shortcut("Capture Screenshot").keyseq == "Ctrl+Shift+M");
+        REQUIRE(shortcut("Toggle Joy-Con 2 Mouse Capture").keyseq == "Alt+M");
     }
 }

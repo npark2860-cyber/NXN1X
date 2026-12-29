@@ -99,7 +99,79 @@ static void test_packed_camera(void) {
 }
 
 
+static void combined_offsets(void) {
+    const float jitter[2] = {-.4375f, 7.f/18};
+    fg_matrix clip = vp(1000, jitter[0], jitter[1]+1.f/6, -1);
+    fg_native_camera c;
+    assert(!fg_native_decode(clip.v,1280,800,&c));
+    fg_native_shared_clip shared = {0};
+    fg_native_observe_clip(&shared,clip.v,1,1280,800);
+    fg_native_observe_clip(&shared,clip.v,1,1280,800);
+    assert(!fg_native_combined(&shared,jitter,1280,800,1280,800));
+    fg_native_observe_clip(&shared,clip.v,2,1280,800);
+    assert(fg_native_combined(&shared,jitter,1280,800,1280,800) == FG_NATIVE_DUAL_JITTER);
+    assert(fabsf(shared.camera.view.v[12]-1000) < .01f);
+    const float unrelated[2] = {0,-1.f/6};
+    assert(!fg_native_combined(&shared,unrelated,1280,800,1280,800));
+    fg_native_shared_clip scaled = shared;
+    scaled.camera.shift[1] = jitter[1]+.9f/6;
+    assert(fg_native_combined(&scaled,jitter,1728,972,1920,1080) == FG_NATIVE_DUAL_JITTER);
+    assert(!fg_native_combined(&scaled,jitter,1728,972,1728,972));
+    scaled.camera.shift[0] = jitter[0]-.9f/4;
+    scaled.camera.shift[1] = jitter[1]-.9f/6;
+    assert(fg_native_combined(&scaled,jitter,1728,972,1920,1080) == FG_NATIVE_DUAL_JITTER);
+    scaled.camera.shift[0] = jitter[0];
+    scaled.camera.shift[1] = jitter[1];
+    assert(fg_native_combined(&scaled,jitter,1728,972,1920,1080) == FG_NATIVE_REQUEST_JITTER);
+    scaled.camera.shift[1] += FLT_EPSILON;
+    assert(fg_native_combined(&scaled,jitter,1728,972,1920,1080) == FG_NATIVE_REQUEST_JITTER);
+    assert(!fg_native_combined(&scaled,jitter,1728,972,0,0));
+    const fg_matrix other = vp(1050, jitter[0], jitter[1]+1.f/6, -1);
+    fg_native_observe_clip(&shared,other.v,3,1280,800);
+    assert(!fg_native_combined(&shared,jitter,1280,800,1280,800));
+}
+
+static void test_affine_camera(void) {
+    const fg_matrix view = {{.8f,0,.6f,0, 0,1,0,0, -.6f,0,.8f,0, 38,-187,-119,1}};
+    const fg_matrix world = fg_inverse_rigid(view);
+    for (unsigned w = 960; w <= 1280; w += 320) {
+        const unsigned h = w*9/16;
+        const float x = -.25f, y = -1.f/6;
+        fg_matrix p = {{.9f,0,0,0, 0,1.6f,0,0, -2*x/w,2*y/h,-1.000005f,-1, 0,0,-.2f,0}};
+        const fg_matrix clip = fg_product(view,p);
+        float data[56];
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned j = 4*(i%4)+i/4;
+            if (i < 12) {
+                data[i] = view.v[j];
+                data[44+i] = world.v[j];
+            }
+            data[12+i] = p.v[j];
+            data[28+i] = clip.v[j];
+        }
+        fg_native_camera c;
+        assert(fg_native_affine(data,56,w,h,&c));
+        assert(fg_matrix_match(view,c.view));
+        assert(fg_close(c.shift[0]*w*.5f,x) && fg_close(-c.shift[1]*h*.5f,y));
+        p.v[8] = p.v[9] = 0;
+        assert(fg_matrix_match(c.projection,p));
+        assert(!fg_native_affine(data,55,w,h,&c));
+        assert(!fg_native_affine(data,56,w,h+1,&c));
+        const unsigned bad[] = {0,3,12,14,18,26,27,28,43,44,55};
+        for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            float saved = data[bad[i]];
+            data[bad[i]] += .5f;
+            assert(!fg_native_affine(data,56,w,h,&c));
+            data[bad[i]] = NAN;
+            assert(!fg_native_affine(data,56,w,h,&c));
+            data[bad[i]] = saved;
+        }
+    }
+}
+
 int main(void) {
+    test_affine_camera();
+    combined_offsets();
     test_packed_camera();
     translated_world();
     fg_native_camera camera;

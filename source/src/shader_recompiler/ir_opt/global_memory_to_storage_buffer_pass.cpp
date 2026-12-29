@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -2403,6 +2404,150 @@ void DescribeRawStores(IR::Program& program, const TrackingConditions& condition
     desc.write_extent = extent;
 }
 
+// A native compute program can scatter through plain c0 pointers instead
+// of a record table. Prove the base and carry for *every* remaining store.
+// A non-affine unsigned offset still has a conservative 32-bit window, but
+// it is useful only if the recorder can account for all virtual aliases.
+void DescribeComputeScatter(IR::Program& program, StorageBufferDescriptor& desc) {
+    using Op = IR::Opcode;
+    if (desc.is_atomic || desc.raw_banks) return;
+    const auto node = [](IR::Value v, Op op) -> const IR::Inst* {
+        if (v.IsImmediate()) return nullptr;
+        const auto* inst = v.InstRecursive();
+        return inst->GetOpcode() == op ? inst : nullptr;
+    };
+    const auto word = [](IR::Value v) -> std::optional<StorageBufferAddr> {
+        return v.IsImmediate() ? std::nullopt : CbufWord(v.InstRecursive());
+    };
+    StorageWriteExtent extent{.bounded = true};
+    u32 first = 0, mask = 0, extra = 0;
+    for (auto* block : program.post_order_blocks) {
+        for (auto& inst : block->Instructions()) {
+            if (!IsGlobalMemory(inst) || !IsGlobalMemoryWrite(inst)) continue;
+            const auto op = inst.GetOpcode();
+            if (op != Op::WriteGlobal32 && op != Op::WriteGlobal64 && op != Op::WriteGlobal128)
+                return;
+            const auto addr = TrackLowAddress(&inst);
+            if (!addr) return;
+            if (const auto* plus = node(inst.Arg(0), Op::IAdd64)) {
+                if (!plus->Arg(1).IsImmediate() || plus->Arg(1).U64() > 0x7fffffffU) return;
+            }
+            const auto* low = node(addr->value, Op::IAdd32);
+            const auto* high = node(addr->high, Op::IAdd32);
+            const auto hi = high ? word(high->Arg(0)) : word(addr->high);
+            if (!hi || hi->index || hi->offset % 8 != 4 || hi->offset >= 0x648) return;
+            const StorageBufferAddr base{.index = 0, .offset = hi->offset - 4};
+            if (low && high) {
+                if (word(low->Arg(0)) != base && word(low->Arg(1)) != base) return;
+                const auto* sel = node(high->Arg(1), Op::SelectU32);
+                if (!sel || !sel->Arg(1).IsImmediate() || sel->Arg(1).U32() != 1 ||
+                    !sel->Arg(2).IsImmediate() || sel->Arg(2).U32() != 0) return;
+                if (const auto* flag = node(sel->Arg(0), Op::GetCarryFromOp)) {
+                    if (node(flag->Arg(0), Op::IAdd32) != low) return;
+                } else if (const auto* lt = node(sel->Arg(0), Op::ULessThan)) {
+                    if (node(lt->Arg(0), Op::IAdd32) != low || word(lt->Arg(1)) != base) return;
+                } else {
+                    return;
+                }
+            } else if (low || high || word(addr->value) != base) {
+                return;
+            }
+            const u32 slot = base.offset / 8;
+            if (!mask) first = slot;
+            if (slot < first) {
+                if (first - slot >= 16 || (mask << (first - slot)) > 0xffffU) return;
+                mask <<= first - slot;
+                first = slot;
+            }
+            if (slot - first >= 16) return;
+            mask |= 1U << (slot - first);
+            extra = std::max(extra, static_cast<u32>(addr->imm_offset) + StoreSize(op));
+            if (extent.bounded) {
+                StoreExtentAnalysis analysis{base, program.workgroup_size};
+                analysis.AddStore(inst, extent);
+                if (extent.guarded) extent.bounded = false;
+            }
+        }
+    }
+    if (!mask) return;
+    // Reuse the existing stage-specific metadata. Strides 3..10 denote
+    // pointer tables. Zero denotes a fixed c0 window with affine extent,
+    // 32 an unsigned byte offset plus the largest immediate and store.
+    desc.raw_banks = static_cast<u16>(mask);
+    desc.raw_count_offset = static_cast<u8>(first);
+    desc.raw_stride_log2 = extent.bounded ? 0 : 32;
+    desc.write_extent = extent.bounded ? extent : StorageWriteExtent{.bounded = true, .const_end = extra};
+}
+
+
+
+// A fragment program can scatter into one or more buffers whose base addresses
+// are immutable push constants. Prove each byte offset from the low-word mask
+// and require the *same addition's* carry in the high word. A mask alone
+// doesn't prove either the base or the absence of another, unbounded store.
+void DescribeFragmentStores(IR::Program& program, StorageBufferDescriptor& desc) {
+    using Op = IR::Opcode;
+    const auto node = [](IR::Value v, Op op) -> const IR::Inst* {
+        if (v.IsImmediate()) return nullptr;
+        const auto* inst = v.InstRecursive();
+        return inst->GetOpcode() == op ? inst : nullptr;
+    };
+    if (desc.is_atomic) return;
+    u32 first = ~0U, mask = 0, end = 0;
+    for (auto* block : program.post_order_blocks) {
+        for (auto& inst : block->Instructions()) {
+            if (!IsGlobalMemory(inst) || !IsGlobalMemoryWrite(inst)) continue;
+            if (inst.GetOpcode() != Op::WriteGlobal32 || node(inst.Arg(0), Op::IAdd64)) return;
+            const auto addr = TrackLowAddress(&inst);
+            if (!addr) return;
+            const auto* low = node(addr->value, Op::IAdd32);
+            const auto* high = node(addr->high, Op::IAdd32);
+            if (!low || !high || low->Arg(0).IsImmediate() || high->Arg(0).IsImmediate()) return;
+            const auto lo = CbufWord(low->Arg(0).InstRecursive());
+            const auto hi = CbufWord(high->Arg(0).InstRecursive());
+            if (!lo || !hi || lo->index != 17 || hi->index != lo->index ||
+                lo->offset % 8 || lo->offset >= 6 * 256 || hi->offset != lo->offset + 4) return;
+            const auto* select = node(high->Arg(1), Op::SelectU32);
+            if (!select || !select->Arg(1).IsImmediate() || select->Arg(1).U32() != 1 ||
+                !select->Arg(2).IsImmediate() || select->Arg(2).U32() != 0) return;
+            const auto* carry = node(select->Arg(0), Op::GetCarryFromOp);
+            if (!carry || node(carry->Arg(0), Op::IAdd32) != low) return;
+
+            auto offset = low->Arg(1);
+            u32 add = 0;
+            if (const auto* plus = node(offset, Op::IAdd32)) {
+                if (!plus->Arg(1).IsImmediate()) return;
+                add = plus->Arg(1).U32();
+                offset = plus->Arg(0);
+            }
+            const auto* limit = node(offset, Op::BitwiseAnd32);
+            if (!limit || !limit->Arg(1).IsImmediate()) return;
+            const u32 bound = limit->Arg(1).U32();
+            const u64 extent = u64{bound} + add + 4;
+            if ((bound | add) % 4 || extent > (1U << 31)) return;
+            end = std::max(end, static_cast<u32>(extent));
+
+            const u32 slot = lo->offset / 8;
+            if (!mask) first = slot;
+            if (slot < first) {
+                if (first - slot >= 16 || (mask << (first - slot)) > 0xffffU) return;
+                mask <<= first - slot;
+                first = slot;
+            }
+            if (slot - first >= 16) return;
+            mask |= 1U << (slot - first);
+        }
+    }
+    if (!mask) return;
+    // The existing raw metadata is stage specific. For fragment shaders
+    // it describes a window of 16 pointer slots in the packed push bank,
+    // the first slot in that window and a conservative length per pointer.
+    desc.raw_banks = static_cast<u16>(mask);
+    desc.raw_count_offset = static_cast<u8>(first);
+    desc.raw_stride_log2 = static_cast<u8>(std::bit_width(end - 1));
+}
+
+
 /// Returns the offset in indices (not bytes) for an equivalent storage instruction
 IR::U32 StorageOffset(IR::Block& block, IR::Inst& inst, StorageBufferAddr buffer, u32 alignment) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
@@ -2439,7 +2584,7 @@ void ReplaceWrite(IR::Block& block, IR::Inst& inst, const IR::U32& storage_index
                   const IR::U32& offset) {
     const IR::Opcode new_opcode{GlobalToStorage(inst.GetOpcode())};
     const auto it{IR::Block::InstructionList::s_iterator_to(inst)};
-    block.PrependNewInst(it, new_opcode, {storage_index, offset, inst.Arg(1)});
+    block.PrependNewInst(it, new_opcode, {storage_index, offset, inst.Arg(1)}, inst.Flags<u32>());
     inst.Invalidate();
 }
 
@@ -2706,6 +2851,12 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         });
         if (env.ShaderStage() == Stage::Compute) {
             DescribeRawStores(program, conditions, program.info.storage_buffers_descriptors.back());
+            if (env.HasNativeInstructions() && UseReEngineNvnPath()) {
+                DescribeComputeScatter(program, program.info.storage_buffers_descriptors.back());
+            }
+        } else if (env.ShaderStage() == Stage::Fragment && env.HasNativeInstructions() &&
+                   UseReEngineNvnPath()) {
+            DescribeFragmentStores(program, program.info.storage_buffers_descriptors.back());
         }
         g_nvn2_gmem_shaders.fetch_add(1, std::memory_order_relaxed);
     } else if (host_info.nvn2_gmem_map && env.HasNativeInstructions() &&

@@ -18,8 +18,6 @@ _Static_assert(sizeof(eden_entry) == 24, "Vulkan::DescriptorUpdateEntry is 24 by
 
 // ---- what a translation asks (nvn_eden_query) and where binds read their handles and addresses ----
 // The driver's c0 storage buffer table of a stage (drv_segment; tessellation control 0x210 and evaluation 0x310 in Eden mode)
-static _Thread_local uint8_t tl_cs_c0[0x1000];
-static _Thread_local int tl_cs_c0_on, tl_cs_c0_built;
 static uint32_t eden_c0_word(int st, uint32_t off) {
     if (st == 5 && tl_cs_c0_on) {
         if (off + 4 > 0x1000) return 0;
@@ -50,6 +48,7 @@ static uint32_t eden_cbuf_word(int st, uint32_t bank, uint32_t off) {
     return ubo_word(st, (int)bank - 3, (int)off);   // uniform buffer slot bank - 3
 }
 extern uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail);
+extern uint64_t nvn_vpool_write_run(uint64_t a, uint64_t remaining, uint64_t *span);
 static uint32_t eden_q_cbuf(void *u, int st, uint32_t bank, uint32_t off) { (void)u; return st >= 0 && st < 6 ? eden_cbuf_word(st, bank, off) : 0; }
 static int eden_q_texture(void *u, uint32_t h, int *target, int *vkf) {
     (void)u; const view_t *v = NULL; const tex_t *t = NULL; int tid = (int)(h & 0xfffff);
@@ -208,10 +207,12 @@ static void eden_fill_state(nvn_eden_draw_state *d, int prim) {
 
 // ---- pipelines: the replay's cache in front of the bridge (whose lookup builds environments and hashes code) ----
 typedef struct { nvn_eden_shader *sh[5]; nvn_eden_draw_state d; } eden_gkey;
-typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full; int cs_first, cs_said; uint64_t cs_left, cs_first_pf, cs_first_ns;
+typedef struct { nvn_eden_pipeline *p; nvn_eden_pipeline_info pi; int ready; eden_gkey k0; int s64w; void *full;
+    int cs_first, cs_said;
+    uint64_t cs_left, cs_first_pf, cs_first_ns;
     uint32_t table_fetches, has_storage_input;
     struct eden_buffer_variant *buffer_variants;
-} eden_pipe;   // csskip: its first dispatch waited (cs_first), its dispatches left out while it compiled (cs_left), the first at present cs_first_pf, time cs_first_ns; cs_said: its ready line logged   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
+} eden_pipe;   // full (quickpipe): the full pipeline once it replaced pi's quick one   // s64w: 0 not looked at, 1 no storage writes, 2 writes storage   // s21 k0: the replay key that made it (diagnostic)
 // S1c (parallel recording): ready and s64w are published once with release / read with acquire (eden_ready_w, eden_draw, eden_dispatch_prep); pi is written once, before
 // ready, under g_eden_mu, and read only by those that saw ready; p and k0 are set before the entry is put into the maps (eden_pipe_put, under g_eden_mu)
 static nvn_hmap g_eden_gp = {.klen = sizeof(eden_gkey)}, g_eden_cp = {.klen = sizeof(void *)}; static pthread_mutex_t g_eden_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -478,13 +479,18 @@ static VkPipeline eden_live_pipe(eden_pipe *e) {   // quickpipe: the pipeline a 
 // an old attachment may have been cleared or be sampled in this frame.
 // The bridge can supply a quick graphics pipeline while the optimized
 // build continues, or wait for that build when no quick one is available.
-enum eden_pipeline_use { EDEN_PROBE, EDEN_REQUIRED };
+enum eden_pipeline_use { EDEN_PROBE, EDEN_REQUIRED, EDEN_DISPATCH };
 static int eden_ready_w(eden_pipe *e, enum eden_pipeline_use use) {
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) return 1;
     uint64_t t0 = tnow();
     nvn_eden_pipeline_info pi; memset(&pi, 0, sizeof pi);
     const int mode = use == EDEN_PROBE ? 0 : quickpipe_on() ? 2 : 1;
-    if (!nvn_eden_pipeline_get(e->p, &pi, mode)) return 0;
+    // A pending compute build is not a failed dispatch. Re-enter the
+    // bridge after each timed condition wait (including its stop check).
+    // Never let consumers run ahead of a required storage write.
+    do {
+        if (!nvn_eden_pipeline_get(e->p, &pi, mode)) return 0;
+    } while (!pi.built && use == EDEN_DISPATCH);
     if (!pi.built) {
         if (use == EDEN_REQUIRED) { VKRED_ONCE(160, "an Eden pipeline was not built in 10 s: its draws are skipped"); }
         return 0;
@@ -561,6 +567,8 @@ static int eden_pipe_publish(eden_pipe *e, const nvn_eden_pipeline_info *pi) {
     pthread_mutex_unlock(&g_eden_mu);
     return published;
 }
+// s45 (DM_VK_S45 & 1): what the key reads that no record op carries; with it and g_s45_kgen unchanged the last key and draw state stand
+// R1 (parallel recording): s45_ctx (defined above), g_s45_lctx, g_s45_ld, g_s45_kseen, g_s45_dver in struct rec_eden
 // csskip (NPARK 11-30 "A+B+C 롱샷 통째로"; Longshot gpu/vk/vk_draw.cpp, a dispatch whose compute pipeline still compiles): only the dispatch that started
 // the build waits, 500 ms at the most (Longshot 50 ms; NPARK 21:45: a one-shot dispatch of a 62 ms build was lost at 50); it and later ones while the pipeline still compiles are left out, not waited for (AoI 11-30: 26 waits, 50 s in all,
 // one of 7.6 s, each the driver's build of a ~1 MB compute shader, the game standing still). A dispatch left out is work not done that frame (Longshot takes
@@ -585,7 +593,8 @@ static void csskip_ready_line(eden_pipe *e, uint64_t key) {
           (unsigned long long)key, (unsigned long long)g_tex_frame, (unsigned long long)__atomic_load_n(&e->cs_left, __ATOMIC_RELAXED), (unsigned long long)pf,
           (unsigned long long)(g_tex_frame - pf), (double)(tnow() - ns) * 1e-6);
 }
-static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatch's pipeline is built; 0: it is left out
+static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {
+    if (nvnh_re_engine_replay()) return eden_ready_w(e, EDEN_DISPATCH);   // 1: the dispatch's pipeline is built; 0: it is left out
     if (__atomic_load_n(&e->ready, __ATOMIC_ACQUIRE)) { csskip_ready_line(e, key); return 1; }
     if (!csskip_on()) return eden_ready_w(e, EDEN_REQUIRED);
     if (eden_ready_w(e, EDEN_PROBE)) { csskip_ready_line(e, key); return 1; }
@@ -605,8 +614,7 @@ static int eden_dispatch_ready(eden_pipe *e, uint64_t key) {   // 1: the dispatc
               (unsigned long long)key, (unsigned long long)mine, (unsigned long long)n, (unsigned long long)g_tex_frame);
     return 0;
 }
-// s45 (DM_VK_S45 & 1): what the key reads that no record op carries; with it and g_s45_kgen unchanged the last key and draw state stand
-// R1 (parallel recording): s45_ctx (defined above), g_s45_lctx, g_s45_ld, g_s45_kseen, g_s45_dver in struct rec_eden
+
 static void s45_ctx_fill(s45_ctx *c, int prim) {
     memset(c, 0, sizeof *c);
     for (int st = 0; st < 5; st++) c->sh[st] = S.sh[st] ? (const void *)S.sh[st]->eden : NULL;
@@ -667,6 +675,27 @@ static void pfail_log(int prim, const nvn_eden_draw_state *d) {
           "VkFormat %d view %d, pass %ux%u (present %llu)", (unsigned long long)vs, (unsigned long long)fs, prim, why, o ? col : " none", d->depth_format,
           di ? di->w : 0, di ? di->h : 0, di ? di->nvn_format : 0, di ? (int)di->fmt : 0, di ? (int)P_att[8].fmt : 0, S.pass_w, S.pass_h, (unsigned long long)g_tex_frame);
 }
+#if defined(DM_NXN1X)
+// Storage access is classified per shader, but the first driver build is
+// for a combination. Remember successful combinations as scheduling hints
+// only. Collisions can change speculation, never the actual pipeline lookup.
+enum { SEG_PAIR_STAGES = sizeof g_rec_e_main.ep_cache / sizeof g_rec_e_main.ep_cache[0] };
+static uint64_t g_seg_pairs[SEG_PAIR_STAGES * SEG_PAIR_STAGES];
+
+static uint64_t seg_pair_hash(nvn_eden_shader *vs, nvn_eden_shader *fs, int prim) {
+    const uintptr_t key[] = {(uintptr_t)vs, (uintptr_t)fs, (uintptr_t)prim};
+    return fnv(1469598103934665603ull, key, sizeof key);
+}
+static void seg_pair_built(nvn_eden_shader *vs, nvn_eden_shader *fs, int prim) {
+    const uint64_t h = seg_pair_hash(vs, fs, prim);
+    __atomic_store_n(&g_seg_pairs[h % (sizeof g_seg_pairs / sizeof *g_seg_pairs)], h, __ATOMIC_RELAXED);
+}
+static int seg_pair_seen(nvn_eden_shader *vs, nvn_eden_shader *fs, int prim) {
+    const uint64_t h = seg_pair_hash(vs, fs, prim);
+    return __atomic_load_n(&g_seg_pairs[h % (sizeof g_seg_pairs / sizeof *g_seg_pairs)], __ATOMIC_RELAXED) == h;
+}
+#endif
+static unsigned seg_compile_following(int prim);
 static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
     vpull_decide(prim);   // vtxpull: before the key (s45_ctx_fill, eden_fill_state read it)
     s45_ctx c45; s45_ctx_fill(&c45, prim); int khit = 0;
@@ -714,10 +743,18 @@ static eden_pipe *eden_graphics(int prim, nvn_eden_draw_state *d) {
     if (!e) {
         pthread_mutex_lock(&g_eden_mu); e = nvn_hm_get(&g_eden_gp, &k); pthread_mutex_unlock(&g_eden_mu);
         if (!e) {
+            const unsigned queued = nvnh_re_engine_replay() ? seg_compile_following(prim) : 0;
             uint64_t t80 = tnow(); nvn_eden_pipeline *p = nvn_eden_graphics_pipeline(k.sh, d, &g_eden_q);   // s21: the real draw state
+            if (queued) vk_par_drain();
             __atomic_add_fetch(&g_r80_pso, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_r80_pso_ns, tnow() - t80, __ATOMIC_RELAXED);
             int made = 0; e = eden_pipe_put(&k, p, &made);   // S1c (parallel recording): get-or-insert (the entry another thread put meanwhile, if any)
             if (made && e == (void *)1) pfail_log(prim, d);   // pfail
+#if defined(DM_NXN1X)
+            if (made && e && e != (void *)1 && k.sh[0] && k.sh[1] &&
+                !k.sh[2] && !k.sh[3] && !k.sh[4] && prim != DM_PRIM_MESH_TASKS &&
+                dm_sdk_ounce() && nvnh_re_engine_replay())
+                seg_pair_built(k.sh[0], k.sh[1], prim);
+#endif
             if (made) __atomic_add_fetch(&g_vkst.pipes_built, 1, __ATOMIC_RELAXED);
         }
         eslot->h = eh; eslot->k = k; eslot->e = e;
@@ -964,6 +1001,20 @@ static void eden_ubo(int st, uint32_t bank, eden_entry *e, int dbuf, VkDescripto
         uint64_t pavail = 0, pa = nvn_vpool_phys(ua, &pavail);
         if (pa && pavail >= 1) p = vk_pool_of(pa, 1);
     }
+    // The captured bytes and inline updates already live in the current
+    // recording slot. Use that same range for device-address descriptors.
+#if defined(DM_NXN1X)
+    if (p && bi.buffer != p->buf && V.has_bda && bank - 3 < 16 && S.ubo_snap[st][bank - 3]) {
+        const uint8_t *vk_drawdiff_scratch(VkBuffer, uint64_t, uint64_t);
+        if (vk_drawdiff_scratch(bi.buffer, bi.offset, bi.range)) {
+            eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
+            if (e->addr.address && !(e->addr.address % ual)) {
+                if (selected) *selected = bi;
+                return;
+            }
+        }
+    }
+#endif
     if (p && bi.buffer == p->buf) {
         eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
         if (selected && e->addr.address) *selected = bi;
@@ -1668,15 +1719,11 @@ static void eden_ssbo_tail(int st, uint64_t va, uint64_t size, uint64_t covered)
     if (!va || size <= covered || size > UINT64_MAX - va) return;
     for (uint64_t at = va + covered, end = va + size; at < end;) {
         uint64_t span = 0;
-        const uint64_t pa = nvn_vpool_phys(at, &span);
-        if (!pa || !span) {
-            const uint64_t skip = 0x1000 - (at & 0xfff); // vpt_get page
-            if (skip >= end - at) break;
-            at += skip;
-            continue;
-        }
+        const uint64_t pa = nvnh_re_engine_replay() ? nvn_vpool_write_run(at, end - at, &span)
+                                                   : nvn_vpool_phys(at, &span);
+        if (!span) span = 0x1000 - (at & 0xfff);
         if (span > end - at) span = end - at;
-        vk_ssbo_bound(st, pa, span, 1, 0, 0, 0);
+        if (pa) vk_ssbo_bound(st, pa, span, 1, 0, 0, 0);
         at += span;
     }
 }
@@ -1686,6 +1733,33 @@ static const mesh_span *mesh_span_find(uint64_t addr, uint64_t bytes);
 static int draw_storage_input(const nvn_eden_bind *b) {
     return b->kind == NVN_EB_SSBO && b->nvn_stage == 0 && b->cbuf >= 3 && b->cbuf < 0xFE &&
            !b->is_written && !b->is_atomic && b->indirect_offset == ~0u;
+}
+
+static void eden_raw_mark_locked(vkpool_t *p, uint64_t a, uint64_t n, uint64_t fence, int bounded) {
+    const uint64_t unit = vbm_raw_unit(p);
+    const unsigned first = bounded ? (unsigned)((a - p->lo) / unit) : 0;
+    const unsigned last = bounded ? (unsigned)((a - p->lo + n - 1) / unit) : 255;
+    if (p->vbm_raw_fence != fence) {
+        p->vbm_raw_fence = fence;
+        memset(p->vbm_raw_bits, 0, sizeof p->vbm_raw_bits);
+    }
+    int changed = 0;
+    for (unsigned w = first / 64; w <= last / 64; ++w) {
+        const uint64_t mask = vbm_raw_mask(first, last, w);
+        changed |= (p->vbm_raw_bits[w] & mask) != mask;
+        p->vbm_raw_bits[w] |= mask;
+    }
+    vbm_t *m = changed ? vbm_find_ro(p->serial) : NULL;
+    if (m) {
+        const unsigned begin = (unsigned)(first * unit / VBM_BLK);
+        uint64_t end = (last + 1) * unit / VBM_BLK;
+        if (end > m->nblk) end = m->nblk;
+        for (uint64_t j = begin; j < end; ++j) {
+            g_vbm_stale += m->valid[j] != 0;
+            m->valid[j] = 0;
+        }
+        m->vsub = 0;
+    }
 }
 
 static void eden_raw_destination(uint64_t address, uint64_t reach, uint64_t fence) {
@@ -1701,31 +1775,8 @@ static void eden_raw_destination(uint64_t address, uint64_t reach, uint64_t fenc
         }
         if (reach && n > reach) n = reach;
         if (p->zero_copy && !p->bridge) {
-            const uint64_t unit = vbm_raw_unit(p);
-            const unsigned first = reach ? (unsigned)((a - p->lo) / unit) : 0;
-            const unsigned last = reach ? (unsigned)((a - p->lo + n - 1) / unit) : 255;
             vbm_wrlock();
-            if (p->vbm_raw_fence != fence) {
-                p->vbm_raw_fence = fence;
-                memset(p->vbm_raw_bits, 0, sizeof p->vbm_raw_bits);
-            }
-            int changed = 0;
-            for (unsigned w = first / 64; w <= last / 64; ++w) {
-                const uint64_t mask = vbm_raw_mask(first, last, w);
-                changed |= (p->vbm_raw_bits[w] & mask) != mask;
-                p->vbm_raw_bits[w] |= mask;
-            }
-            vbm_t *m = changed ? vbm_find_ro(p->serial) : NULL;
-            if (m) {
-                const unsigned begin = (unsigned)(first * unit / VBM_BLK);
-                uint64_t end = (last + 1) * unit / VBM_BLK;
-                if (end > m->nblk) end = m->nblk;
-                for (uint64_t j = begin; j < end; ++j) {
-                    g_vbm_stale += m->valid[j] != 0;
-                    m->valid[j] = 0;
-                }
-                m->vsub = 0;
-            }
+            eden_raw_mark_locked(p, a, n, fence, reach != 0);
             vbm_wrunlock();
         }
         if (reach <= n || address > UINT64_MAX - n) return;
@@ -1788,6 +1839,86 @@ static void eden_raw_mirror_targets(const nvn_eden_pipeline_info *pi, const nvn_
     }
 }
 
+// DescribeFragmentStores proves all writes relative to pointers in the
+// packed graphics push constants. Read the exact bytes used by drv_segment.
+// Preserve the full invalidation for ordinary UBOs, atomics and workers.
+static int eden_fragment_scatter(const nvn_eden_bind *b) {
+    extern int vk_input_scatter(uint64_t, uint64_t);
+    if (!dm_sdk_ounce() || g_wk || rec_cur() != &g_rec_main || b->is_atomic ||
+        !b->raw_banks || b->raw_stride_log2 < 2 || b->raw_stride_log2 > 31) return 0;
+    const uint64_t n = UINT64_C(1) << b->raw_stride_log2;
+    for (unsigned mask = b->raw_banks; mask; mask &= mask - 1) {
+        const unsigned off = (b->raw_count_offset + __builtin_ctz(mask)) * 8;
+        if (off + 8 > 6 * DMSH_PUSH_SIZE) return 0;
+        const uint64_t a = (uint64_t)eden_cbuf_word(1, 17, off) |
+                           (uint64_t)eden_cbuf_word(1, 17, off + 4) << 32;
+        if (!vk_input_scatter(a, n)) return 0;
+    }
+    return 1;
+}
+
+// DescribeComputeScatter proves all stores relative to fixed c0 words.
+// The uploaded driver segment is immutable except for indirect counts.
+// Strides 3..10 still describe mutable pointer tables, never a c0 mask.
+static int eden_compute_scatter(const nvn_eden_bind *b) {
+    extern int vk_input_compute_scatter(uint64_t, uint64_t);
+    if (!dm_sdk_ounce() || g_wk || rec_cur() != &g_rec_main || b->is_atomic ||
+        !tl_cs_c0_on || !tl_cs_c0_built || !b->raw_banks ||
+        (b->raw_stride_log2 != 0 && b->raw_stride_log2 != 32)) return 0;
+    uint64_t n = 0;
+    if (!nvn_eden_ssbo_reach(b, g_dispatch_ind ? NULL : g_dispatch, &n) || !n || n > UINT32_MAX)
+        return 0;
+    if (b->raw_stride_log2 == 32) n += UINT32_MAX;
+    for (unsigned mask = b->raw_banks; mask; mask &= mask - 1) {
+        const unsigned off = (b->raw_count_offset + __builtin_ctz(mask)) * 8;
+        if (off + 8 > 0x648 || (g_dispatch_ind &&
+            ((off < 0x200 + 12 && off + 8 > 0x200) ||
+             (off < DMSH_C0_DISPATCH_NVN2 + 12 && off + 8 > DMSH_C0_DISPATCH_NVN2)))) return 0;
+        uint64_t address;
+        memcpy(&address, tl_cs_c0 + off, sizeof address);
+        if (!vk_input_compute_scatter(address, n)) return 0;
+    }
+    return 1;
+}
+
+// Fixed compute c0 pointers bypass the c3+ table scan. The upload command
+// buffer runs before dispatch, so a newly uploaded mirror is also unsafe.
+static void eden_c0_mark(vkpool_t *p, uint64_t a, uint64_t n) {
+    eden_raw_mark_locked(p, a, n, vk_fence_next(), 1);
+}
+
+static void eden_c0_mirror_targets(const nvn_eden_bind *b, VkBuffer table) {
+    extern int vk_gmem_mirror_writes(VkBuffer, const uint64_t *, unsigned, uint64_t,
+                                     void (*)(vkpool_t *, uint64_t, uint64_t));
+    uint64_t bases[16], n = 0;
+    unsigned count = 0;
+    if (!tl_cs_c0_on || !nvn_eden_ssbo_reach(b, g_dispatch_ind ? NULL : g_dispatch, &n) ||
+        !n || n > UINT32_MAX) goto unknown;
+    if (b->raw_stride_log2 == 32) n += UINT32_MAX;
+    for (unsigned mask = b->raw_banks; mask; mask &= mask - 1) {
+        const unsigned off = (b->raw_count_offset + __builtin_ctz(mask)) * 8;
+        if (off + 8 > 0x648 || (g_dispatch_ind &&
+            ((off < 0x200 + 12 && off + 8 > 0x200) ||
+             (off < DMSH_C0_DISPATCH_NVN2 + 12 && off + 8 > DMSH_C0_DISPATCH_NVN2)))) goto unknown;
+        const uint64_t a = (uint64_t)eden_c0_word(5, off) | (uint64_t)eden_c0_word(5, off + 4) << 32;
+        if (a > UINT64_MAX - n) goto unknown;
+        bases[count++] = a;
+    }
+    vbm_wrlock();
+    const int ok = vk_gmem_mirror_writes(table, bases, count, n, eden_c0_mark);
+    vbm_wrunlock();
+    if (ok) return;
+unknown:
+    // A mutable indirect address or a replaced table cannot certify a range.
+    // Invalidate once and keep the current submission on the original pool.
+    if (g_vbm_unknown_fence != vk_fence_next()) {
+        vbm_wrlock();
+        g_vbm_unknown_fence = vk_fence_next();
+        vbm_wrunlock();
+        vk_vbm_gpu_wrote(0, UINT64_MAX);
+    }
+}
+
 static void eden_ssbo(const nvn_eden_pipeline_info *pi, int st, const nvn_eden_bind *b, uint32_t k, eden_entry *e, int dbuf) {
     if (b->cbuf == 0xFE) {
         if (dbuf) eden_addr_of(e, &mesh_draw_args, VK_FORMAT_UNDEFINED);
@@ -1802,13 +1933,21 @@ static void eden_ssbo(const nvn_eden_pipeline_info *pi, int st, const nvn_eden_b
         if (b->is_written || b->is_atomic) {
             if (st == 5 && g_vbm_on) eden_raw_mirror_targets(pi, b);
             rec_e_cur()->span_sub = UINT64_MAX;
-            rec_cur()->gathered_count = 0;
+            if (rec_cur()->gathered_count &&
+                (!nvnh_re_engine_replay() || (!(st == 1 && eden_fragment_scatter(b)) &&
+                                              !(st == 5 && eden_compute_scatter(b)))))
+                rec_cur()->gathered_count = 0;
         }
         if (b->is_atomic) { void vk_hy_raw_unlocated(uint64_t); vk_hy_raw_unlocated(st == 5 ? g_eden_cs_key : S.sh[st] ? S.sh[st]->key : 0); }   // hybrid1: counted (no write log in Eden mode: rule H11)
         // A raw compute read can also see an earlier dispatch's staged
         // atomics through the pool table. Merge that window before use.
         if (st == 5 && (b->is_written || b->is_atomic || g_hy3.nstart)) hy3_other(0, ~0ull);
-        if (vk_gmem_map(&buf, &n)) bi = (VkDescriptorBufferInfo){buf, 0, n};
+        if (vk_gmem_map(&buf, &n)) {
+            bi = (VkDescriptorBufferInfo){buf, 0, n};
+            if (st == 5 && g_vbm_on && b->is_written && !b->is_atomic && b->raw_banks &&
+                (b->raw_stride_log2 == 0 || b->raw_stride_log2 == 32) && nvnh_costed_dispatch())
+                eden_c0_mirror_targets(b, buf);
+        }
         if (!dbuf) e->buffer = bi; else eden_addr_of(e, &bi, VK_FORMAT_UNDEFINED);
         return;
     }
@@ -2003,7 +2142,7 @@ static int prepare_storage_span(struct rec_eden *r, uint64_t addr, uint64_t byte
     uint64_t run = 0;
     const uint64_t pa = nvn_vpool_phys(addr, &run);
     if (!pa || run < bytes || vk_pool_of(pa, bytes) || mesh_span_find(addr, bytes)) return 1;
-    if (g_wk) { seg_wk_abort(WA_OP); return 0; }
+    if (g_wk && !span_retry_allowed()) { seg_wk_abort(WA_OP); return 0; }
     VkBuffer buffer;
     VkDeviceSize offset;
     if (input_span_copy(addr, bytes, &buffer, &offset, 1)) {
@@ -2020,6 +2159,9 @@ static int prepare_draw_spans(int prim) {
     extern uint64_t g_nsubs;
     uint64_t vk_sub_wver(void);
     struct rec_eden *r = rec_e_cur();
+    // A joined retry runs on the replay thread in the helper's context.
+    // Its previous chunk may have observed different buffer contents.
+    if (g_wk && g_wk_rerun && nvnh_re_engine_replay()) r->span_count = r->span_verified = 0;
     const uint64_t sparse = nvn_sparse_gen(), writes = vk_sub_wver();
     if (r->span_sub != g_nsubs || r->span_sparse != sparse) {
         r->span_count = 0;
@@ -2086,7 +2228,7 @@ static int prepare_draw_spans(int prim) {
             VkBuffer buf;
             VkDeviceSize off;
             if (vk_buf_at(addr, bytes, &buf, &off)) continue;
-            if (g_wk) { seg_wk_abort(WA_OP); return 0; }
+            if (g_wk && !span_retry_allowed()) { seg_wk_abort(WA_OP); return 0; }
             if (input_span_copy(addr, bytes, &buf, &off, 1))
                 r->spans[r->span_count++] = (mesh_span){addr, bytes, buf, off};
         }
@@ -2881,14 +3023,15 @@ static int eden_payload(const nvn_eden_pipeline_info *pi, eden_entry *pay, uint3
 static int s35_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_S35"); v = !e || !*e || atoi(e) != 0; } return v; }
 // R1 (parallel recording): g_s35_pok, g_s35_pgen, g_s35_play, g_s35_pn, g_s35_ppay, g_s35_lastbound in struct rec_eden
 // R1b (parallel recording): the counters g_s35_skip, g_s35_push, g_s35_ns too
-// NVN2 bounded material indices use set 1. Keep the set in the same
-// submission arena as set 0. A re-registration must not change a recorded draw.
-static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_info *pi,
+// NVN2 bounded material indices use separate sets. Keep them in the same
+// order as the SPIR-V declarations. Reuse a descriptor snapshot only after
+// validating the registrations and the image sources for this recording.
+static int eden_bind_fragment_pool(VkCommandBuffer cb, const nvn_eden_pipeline_info *pi,
                                   const nvn_eden_bind *binding, unsigned first, unsigned bank) {
     enum { pool_size = 32768 };
-    extern unsigned vk_sampled_slots(int, unsigned, unsigned, uint64_t, uint16_t *);
+    extern unsigned vk_sampled_slots(int, unsigned, unsigned, uint64_t, uint16_t *, int);
     extern uint64_t nvn_replaying_job(void);
-    extern VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t);
+    extern VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t, int);
     static _Thread_local struct pool_cache {
         VkDescriptorSet set;
         uint64_t epoch, job, textures, samplers, handle;
@@ -2915,7 +3058,7 @@ static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_in
         VkDescriptorImageInfo blank = {0};
         tex_desc_for(1, &sampled, handle, &blank, 0, NULL, NULL, 1);
         for (unsigned i = 0; i < pool_size; ++i) images[i] = blank;
-        const unsigned count = vk_sampled_slots(S.tex_base, first, pool_size, job, ids);
+        const unsigned count = vk_sampled_slots(S.tex_base, first, pool_size, job, ids, NVN_TEXTURE_TARGET_2D);
         for (unsigned i = 0; i < count; ++i) {
             const unsigned tid = S.tex_base + ids[i];
             const tex_t *t = NULL;
@@ -2932,7 +3075,7 @@ static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_in
                 image && value.imageView) images[ids[i]] = value;
         }
         free(ids);
-        cache->set = vk_alloc_sampled_pool_set(pool_size);
+        cache->set = vk_alloc_sampled_pool_set(pool_size, 0);
         if (!cache->set) { free(images); return 0; }
         const VkWriteDescriptorSet write = {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = cache->set,
@@ -2954,24 +3097,748 @@ static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_in
     return 1;
 }
 
+// Both indirect draws and dispatches resolve sampled arrays on the replay
+// thread. Split only immutable source checks and descriptor preparation.
+// A result belongs to one selection of the job's revision list.
+struct sampled_view {
+    uint64_t revision, views, serial;
+    const void *pool, *mem;
+    uint64_t bytes;
+    VkImageView view;
+    vkimg_t *image;
+    int dim;
+};
+struct image_ref { vkimg_t *image; uint64_t serial, revision; VkImageView view; };
+struct sample_scan {
+    const struct sampled_view *table;
+    const uint16_t *ids;
+    const uint64_t *revisions;
+    struct image_ref *refs;
+    uint64_t views, now, mapping;
+    unsigned count, next;
+    int dim, compute;
+};
+
+static void sample_scan_run(void *arg) {
+    struct sample_scan *p = arg;
+    extern _Thread_local int g_compute_table_walk;
+    extern int vk_tex_sample_proof(vkimg_t *, uint64_t, const void *, const void *, uint64_t, uint64_t, uint64_t);
+    const int saved = g_compute_table_walk;
+    g_compute_table_walk = p->compute;
+    enum { step = 128 };
+    for (;;) {
+        const unsigned base = __atomic_fetch_add(&p->next, step, __ATOMIC_RELAXED);
+        if (base >= p->count) break;
+        const unsigned end = base + step < p->count ? base + step : p->count;
+        for (unsigned i = base; i < end; ++i) {
+            const unsigned id = p->ids[i];
+            const struct sampled_view *v = &p->table[id];
+            struct image_ref *out = &p->refs[i];
+            out->revision = 0;
+            if (!p->revisions[i] || v->revision != p->revisions[i]) continue;
+            vkimg_t *im = v->image;
+            if (im) {
+                if (v->views != p->views || v->dim != p->dim || im->gpu_w ||
+                    __atomic_load_n(&im->pkg_tser, __ATOMIC_ACQUIRE) != v->serial ||
+                    !vk_tex_sample_proof(im, v->serial, v->pool, v->mem, v->bytes, p->now, p->mapping)) continue;
+            }
+            *out = (struct image_ref){im, v->serial, v->revision, v->view};
+        }
+    }
+    g_compute_table_walk = saved;
+}
+
+
+static int eden_bind_sampled_pool(VkCommandBuffer cb, const nvn_eden_pipeline_info *pi,
+                                  const nvn_eden_bind *binding, unsigned first, unsigned bank,
+                                  VkPipelineBindPoint bp) {
+    enum { pool_size = 32768 };
+    extern unsigned vk_sampled_slot_versions(int, unsigned, unsigned, uint64_t, uint16_t *, int, uint64_t *);
+    extern uint64_t nvn_replaying_job(void);
+    extern VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t, int);
+    extern VkDescriptorSet vk_cached_sampled_set(unsigned, uint32_t, VkDescriptorImageInfo *, const uint16_t *,
+                                                  unsigned, const VkDescriptorImageInfo *, uint64_t, int);
+    extern uint64_t g_sampled_view_epoch;
+    extern _Thread_local int g_compute_table_walk;
+    const int compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
+    const int stage = binding->nvn_stage;
+    const int layout_kind = compute ? 1 : stage == 0 ? 2 : 0;
+    // The descriptor dimension alone cannot distinguish a 2D view from
+    // a layered one. Include the target in both set and image reuse keys.
+    const unsigned view_class = binding->arrayed ? 4U : binding->dim;
+    const int target = binding->arrayed ? NVN_TEXTURE_TARGET_2D_ARRAY :
+                       binding->dim == 3 ? NVN_TEXTURE_TARGET_CUBEMAP :
+                       binding->dim == 0 ? NVN_TEXTURE_TARGET_1D :
+                       binding->dim == 2 ? NVN_TEXTURE_TARGET_3D : NVN_TEXTURE_TARGET_2D;
+    static _Thread_local struct pool_cache {
+        VkDescriptorSet set;
+        uint64_t epoch, job, textures, samplers, handle;
+        int base, target;
+        unsigned first;
+        int stage;
+        uint64_t views, dirty, mapping, writes;
+        int static_sources;
+        unsigned bank, dim;
+        uint64_t frame, revision, pin_id;
+    } caches[10]; // five fragment, two vertex, three compute
+    struct pool_cache *cache = &caches[(compute ? 7 : 0) + bank];
+    // One material can alternate several samplers or use the same
+    // sampled layout at different set indices. Keep other validated
+    // graphics sets for this recording only. All are already reserved
+    // through this submission's fence, including transient allocations.
+    static _Thread_local struct pool_cache recent[7];
+    // Sampler variants share the same validated, static images. Keep
+    // one compact list per target, separate from the descriptor handle.
+    // Recording threads publish only complete lists under the lock.
+    // Keep the registration of each slot. A mixed set cannot be used
+    // wholesale, but a single render target must not evict the immutable
+    // neighbours. A null image with a revision is an excluded format.
+    static struct pinned_views {
+        uint64_t id, used[1024], views;
+        unsigned size;
+        struct image_ref refs[pool_size];
+        uint64_t verified, dirty, mapping, writes, fence;
+        unsigned dim;
+    } pins[3];
+    static pthread_rwlock_t pin_mu = PTHREAD_RWLOCK_INITIALIZER;
+    extern uint64_t vk_graphics_reserve(unsigned, VkDescriptorSet, uint64_t);
+    extern int vk_tex_sample_live(vkimg_t *);
+    extern int vk_sampled_same_jobs(int, int, unsigned, uint64_t, uint64_t, uint64_t);
+    extern int vk_tex_array_repeat_ok(vkimg_t *, uint64_t, uint64_t, uint64_t);
+    // The union for this recorder can over-report dependencies. Each
+    // remembered set already owns its views through the current fence.
+    static _Thread_local uint64_t used_images[1024], used_epoch;
+    unsigned vk_sampled_image_bit(const vkimg_t *);
+    int vk_sampled_writes_clear(const uint64_t *, uint64_t, uint64_t);
+    static _Thread_local unsigned cursor;
+    const uint64_t job = nvn_replaying_job();
+    const uint64_t textures = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE);
+    const uint64_t samplers = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE);
+    const uint64_t handle = eden_handle(stage, binding, 0) & ~0xfffffull;
+    if (!cache->set || cache->epoch != g_set_epoch || cache->job != job ||
+        cache->textures != textures || cache->samplers != samplers ||
+        cache->handle != handle || cache->base != S.tex_base || cache->target != target || cache->first > first) {
+        extern uint64_t nvn_sparse_gen(void), g_sampled_write_epoch;
+        const uint64_t writes = __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE);
+        const int parallel = !g_wk && nvnh_parallel_samples() && vk_par_workers();
+        const uint64_t dirty = compute && !parallel ? 0 : nvn_dirty_now();
+        const uint64_t mapping = compute && !parallel ? 0 : nvn_sparse_gen();
+        const uint64_t lifetime = __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE);
+        if (!compute && dirty && !g_tracing && !g_rdiag && !g_var_now && !g_x_texfs && !g_dither64 &&
+            !vk_shd_on() && !dref_slot(stage, &(dmsv_bind){.kind = RK_TEX, .dim = binding->dim, .flags = binding->arrayed ? 1 : 0}) &&
+            !__atomic_load_n(&g_oot_desc_diag, __ATOMIC_RELAXED)) {
+            for (unsigned i = 0; i < sizeof recent / sizeof recent[0]; ++i) {
+                const struct pool_cache *v = &recent[i];
+                if (!v->set || v->textures != textures || v->samplers != samplers ||
+                    v->handle != handle || v->base != S.tex_base || v->target != target ||
+                    v->first > first || v->views != lifetime || v->dirty != dirty ||
+                    v->mapping != mapping || v->stage != stage) continue;
+                if (v->epoch == g_set_epoch && v->job == job) {
+                    if (v->writes != writes && (!v->static_sources || used_epoch != g_set_epoch ||
+                        !vk_sampled_writes_clear(used_images, v->writes, writes))) continue;
+                } else {
+                    if (!v->epoch || !v->revision || !v->pin_id || v->frame != g_tex_frame ||
+                        v->bank != bank || v->dim != view_class || view_class > 2 || !v->static_sources ||
+                        v->first != first || !vk_sampled_same_jobs(S.tex_base, target, first,
+                                                                   textures, v->job, job)) continue;
+                    struct pinned_views *list = &pins[view_class];
+                    int valid = 1;
+                    // Only immutable sources. Refresh last-use on the new
+                    // fence even if another sampler already visited them.
+                    pthread_rwlock_rdlock(&pin_mu);
+                    if (v->pin_id != list->id ||
+                        (v->writes != writes && !vk_sampled_writes_clear(list->used, v->writes, writes)))
+                        valid = 0;
+                    for (unsigned k = 0; valid && k < list->size; ++k) {
+                        const struct image_ref ref = list->refs[k];
+                        vkimg_t *im = ref.image;
+                        if (!im) continue;
+                        if (im->gpu_w || __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED) != ref.serial ||
+                            !vk_tex_array_repeat_ok(im, ref.serial, dirty, mapping)) {
+                            valid = 0;
+                            break;
+                        }
+                        __atomic_store_n(&im->last_use, mtl_last_fence() + 1, __ATOMIC_RELAXED);
+                        wb_descriptor(im, 0, 0);
+                        if (im->native_stale) persist_stale_read(im, stage, 0, 0);
+                        vk_texdump_note(im);
+                        s64_fb_note(im);
+                    }
+                    pthread_rwlock_unlock(&pin_mu);
+                    if (!valid || dirty != nvn_dirty_now() || mapping != nvn_sparse_gen() ||
+                        textures != __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) ||
+                        samplers != __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE) ||
+                        lifetime != __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE) ||
+                        writes != __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE) ||
+                        !vk_graphics_reserve(bank, v->set, v->revision)) continue;
+                }
+                *cache = *v;
+                cache->epoch = g_set_epoch;
+                cache->job = job;
+                vkCmdBindDescriptorSets(cb, bp, (VkPipelineLayout)pi->layout,
+                                        1 + bank, 1, &cache->set, 0, NULL);
+                return 1;
+            }
+        }
+        if (S.tex_base < 0 || S.tex_base > 0x100000 - pool_size || first >= pool_size) return 0;
+        // Do not reuse a view just because the texture ID is unchanged.
+        // Resolve the live registrations for this job and run normal dirty,
+        // remap, image lifetime and last-use tracking before comparing sets.
+        const uint64_t views = __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE);
+        VkDescriptorImageInfo *images = malloc(pool_size * sizeof *images);
+        uint16_t *ids = malloc(pool_size * sizeof *ids);
+        if (!images || !ids) {
+            free(images);
+            free(ids);
+            return 0;
+        }
+        dmsv_bind sampled = {.kind = RK_TEX, .dim = binding->dim, .flags = binding->arrayed ? 1 : 0, .samp = RS_TEX, .desc = 0xff};
+        VkDescriptorImageInfo blank = {0};
+        tex_desc_for(stage, &sampled, handle, &blank, 0, NULL, NULL, 1);
+        if (compute) g_compute_table_walk = 1;
+        // Share only validated static views. Copy them in short batches:
+        // no registry, source or Vulkan lookups while holding the mutex.
+        // Images dropped during parallel recording live until the join.
+        static struct sampled_view table[pool_size];
+        static pthread_mutex_t table_mu = PTHREAD_MUTEX_INITIALIZER;
+        enum { batch = 64 };
+        struct sampled_view local[batch];
+        uint64_t publish = 0;
+        extern _Thread_local int g_vk_tex_refused;
+        extern int vk_tex_array_source_ok(vkimg_t *, uint64_t, const void *, const void *, uint64_t);
+        extern int vk_tex_array_repeat_ok(vkimg_t *, uint64_t, uint64_t, uint64_t);
+        extern uint64_t nvn_sparse_gen(void);
+        const int owner = !g_wk && g_rec == &g_rec_main;
+        const int shared = owner || (g_wk && !compute);
+        const int eligible = shared && (compute || (!g_dither64 && !g_x_texfs)) && !g_tracing && !g_rdiag &&
+                          !g_var_now && !vk_shd_on() && !dref_slot(stage, &sampled) &&
+                          !__atomic_load_n(&g_oot_desc_diag, __ATOMIC_RELAXED);
+        uint64_t *revisions = eligible ? malloc(pool_size * sizeof *revisions) : NULL;
+        const int reuse = revisions != NULL;
+        int static_sources = !compute && reuse;
+        if (static_sources && used_epoch != g_set_epoch) {
+            memset(used_images, 0, sizeof used_images);
+            used_epoch = g_set_epoch;
+        }
+        const unsigned count = vk_sampled_slot_versions(S.tex_base, first, pool_size, job, ids, target,
+                                                        revisions);
+        struct image_ref *refs = static_sources && count && view_class <= 2 ?
+                                 malloc(count * sizeof *refs) : NULL;
+        unsigned nrefs = 0;
+        int worker_static = 0;
+        // Use the current job's sorted IDs and revisions, not another
+        // thread's descriptor set. No image pointers escape a view epoch.
+        int partial = 0;
+        // Only validated immutable entries are shared. Holes in a mixed
+        // list always go through the ordered resolver, even on a hit.
+        const int fanout = owner && reuse && view_class <= 2 && count >= 2048 &&
+                           parallel && dirty &&
+                           views == lifetime && textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE);
+        enum { SAMPLE_NONE, SAMPLE_PREPARED, SAMPLE_REPEAT };
+        int prepared = SAMPLE_NONE;
+        uint64_t proof_fence = 0;
+        if (fanout && compute) refs = malloc(count * sizeof *refs);
+        const unsigned pin_bank = view_class;
+        if (!compute && refs && dirty) {
+            const struct pinned_views *list = &pins[pin_bank];
+            pthread_rwlock_rdlock(&pin_mu);
+            const int match = list->id && list->views == views && list->size == count;
+            // Workers can consume an immutable proof without scheduling
+            // nested helpers. The job still checks each registration, view
+            // and image, and resolves holes with its own descriptors.
+            const int consume = fanout || (g_wk && nvnh_parallel_samples());
+            worker_static = g_wk && consume && !g_wk_rerun;
+            if (match && consume && list->verified && list->verified == g_tex_frame &&
+                list->dirty == dirty && list->mapping == mapping && list->dim == view_class &&
+                (list->writes == writes || vk_sampled_writes_clear(list->used, list->writes, writes))) {
+                prepared = SAMPLE_REPEAT;
+                proof_fence = list->fence;
+            }
+            if (match && (!fanout || prepared)) {
+                memcpy(refs, list->refs, count * sizeof *refs);
+                partial = 1;
+            }
+            pthread_rwlock_unlock(&pin_mu);
+        }
+        uint64_t proof_clock = dirty;
+        int refresh_suffix = 0;
+        if (refs && fanout && !prepared) {
+            // Private queues of idle helpers only. The replay thread holds
+            // both locks while they read the immutable registration table
+            // and physical span metadata. No submission or guest writes.
+            extern unsigned vk_par_sampled(unsigned, void (*)(void *), void *);
+            vk_par_lock();
+            pthread_mutex_lock(&table_mu);
+            // Enumerating the slots has not yet proved any source bytes.
+            // Start the compute proof at the actual first source read.
+            // Repeating the same pool at a different binding need not
+            // rescan it. This hint never authorizes reuse. The per-image
+            // proof below still fails closed on any missing interval.
+            static uint64_t scanned_mapping, scanned_textures;
+            if (compute && nvnh_parallel_samples() &&
+                (mapping != scanned_mapping || textures != scanned_textures) &&
+                mapping == nvn_sparse_gen() &&
+                textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) &&
+                views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE)) {
+                extern void vk_tex_extend_sample_interval(vkimg_t *, uint64_t, const void *,
+                                                          const void *, uint64_t, uint64_t);
+                for (unsigned i = 0; i < count; ++i) {
+                    const struct sampled_view *v = &table[ids[i]];
+                    if (v->views == views && v->revision && v->revision == revisions[i] &&
+                        v->dim == view_class && v->image && !v->image->gpu_w)
+                        vk_tex_extend_sample_interval(v->image, v->serial, v->pool, v->mem, v->bytes, mapping);
+                }
+                scanned_mapping = mapping;
+                scanned_textures = textures;
+            }
+            if (compute) proof_clock = nvn_dirty_now();
+            struct sample_scan scan = {table, ids, revisions, refs, views,
+                                       proof_clock, mapping, count, 0, view_class, compute};
+            if (views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE) &&
+                proof_clock && proof_clock == nvn_dirty_now() && mapping == nvn_sparse_gen() &&
+                vk_par_sampled(count / 2048, sample_scan_run, &scan))
+                prepared = SAMPLE_PREPARED;
+            pthread_mutex_unlock(&table_mu);
+            vk_par_unlock();
+            if (prepared) partial = 1;
+            else if (compute) { free(refs); refs = NULL; }
+        }
+
+        const uint64_t expected_fence = prepared ? mtl_last_fence() + 1 : 0;
+        uint64_t verified_clock = proof_clock, verified_writes = writes;
+        refresh_suffix = compute && prepared;
+        unsigned verified_end = count;
+        for (unsigned start = 0, end; start < count; start = end) {
+            end = count - start > batch ? start + batch : count;
+            unsigned resolved = 0;
+            if (partial && textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) &&
+                views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE)) {
+                // Resolving a dynamic entry (e.g. an uploaded video frame)
+                // publishes an image write. Only the remaining proved views
+                // can consume stale results. Require complete, disjoint
+                // history, including aliases, before advancing that guard.
+                if (compute && prepared) {
+                    const uint64_t current = __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE);
+                    if (current != verified_writes) {
+                        uint64_t pending[1024] = {0};
+                        for (unsigned i = start; i < count; ++i) {
+                            if (!refs[i].revision || !refs[i].image) continue;
+                            const unsigned bit = vk_sampled_image_bit(refs[i].image);
+                            pending[bit >> 6] |= UINT64_C(1) << (bit & 63);
+                        }
+                        if (vk_sampled_writes_clear(pending, verified_writes, current)) {
+                            verified_writes = current;
+                        }
+                    }
+                }
+                // The first host write also invalidates the unconsumed
+                // suffix. Give that range back to idle helpers once. If
+                // writes continue, bound further work to one local batch.
+                if (compute && prepared && (start >= verified_end || verified_clock != nvn_dirty_now())) {
+                    vk_par_lock();
+                    pthread_mutex_lock(&table_mu);
+                    verified_clock = nvn_dirty_now();
+                    verified_end = end;
+                    if (views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE) &&
+                        textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) &&
+                        mapping == nvn_sparse_gen() &&
+                        verified_writes == __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE)) {
+                        struct sample_scan window = {table, ids, revisions, refs, views,
+                                                     verified_clock, mapping, verified_end, start,
+                                                     view_class, compute};
+                        extern unsigned vk_par_sampled(unsigned, void (*)(void *), void *);
+                        if (refresh_suffix && count - start >= 2048) {
+                            refresh_suffix = 0;
+                            window.count = count;
+                            if (vk_par_sampled((count - start) / 2048, sample_scan_run, &window)) {
+                                verified_end = count;
+                            } else {
+                                window.count = end;
+                            }
+                        }
+                        if (verified_end == end) {
+                            sample_scan_run(&window);
+                        }
+                    } else {
+                        verified_clock = 0;
+                    }
+                    pthread_mutex_unlock(&table_mu);
+                    vk_par_unlock();
+                }
+                if (end > verified_end) end = verified_end;
+                for (unsigned i = start; i < end; ++i) {
+                    const struct image_ref *ref = &refs[i];
+                    if (!revisions[i] || ref->revision != revisions[i]) break;
+                    vkimg_t *im = ref->image;
+                    if (im && (im->gpu_w ||
+                        __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED) != ref->serial ||
+                        (prepared ? !vk_tex_sample_live(im) : !vk_tex_array_repeat_ok(im, ref->serial, dirty, mapping)))) break;
+                    ++resolved;
+                }
+                const int moved = verified_clock != nvn_dirty_now();
+                if (mapping != nvn_sparse_gen() ||
+                    (prepared && verified_writes != __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE)) ||
+                    views != __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE) ||
+                    textures != __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) ||
+                    (moved && !compute)) {
+                    resolved = 0;
+                    partial = 0;
+                    prepared = SAMPLE_NONE;
+                } else if (moved) {
+                    // A write raced this window. The ordered path handles
+                    // this batch and the next starts from a fresh proof.
+                    resolved = 0;
+                    verified_end = end;
+                }
+            }
+            // Consume the verified prefix in order. Re-resolve dynamic
+            // entries normally before considering the next static run.
+            while (resolved) {
+                const struct image_ref *ref = &refs[start];
+                vkimg_t *im = ref->image;
+                images[ids[start]] = blank;
+                if (im) {
+                    images[ids[start]].imageView = ref->view;
+                    if (prepared == SAMPLE_PREPARED) {
+                        __atomic_store_n(&im->used, g_tex_frame, __ATOMIC_RELAXED);
+                        __atomic_store_n(&im->pkg_used, g_tex_frame, __ATOMIC_RELAXED);
+                    }
+                    ++nrefs;
+                    if (!compute) {
+                        const unsigned bit = vk_sampled_image_bit(im);
+                        used_images[bit >> 6] |= UINT64_C(1) << (bit & 63);
+                    }
+                    if (!prepared || proof_fence != expected_fence)
+                        __atomic_store_n(&im->last_use, prepared ? expected_fence : mtl_last_fence() + 1, __ATOMIC_RELAXED);
+                    wb_descriptor(im, 0, 0);
+                    if (im->native_stale) persist_stale_read(im, stage, sampled.binding, 0);
+                    vk_texdump_note(im);
+                    s64_fb_note(im);
+                }
+                ++start;
+                --resolved;
+            }
+            if (start == end) continue;
+            if (partial && !refs[start].revision) {
+                // Only the holes in the previous list need full resolution.
+                // A stale immutable entry instead takes the whole normal batch.
+                unsigned next = start + 1;
+                while (next < end && !refs[next].revision) ++next;
+                end = next;
+            }
+            if (refs) memset(&refs[start], 0, (end - start) * sizeof *refs);
+            if (reuse) {
+                pthread_mutex_lock(&table_mu);
+                for (unsigned i = start; i < end; ++i) local[i - start] = table[ids[i]];
+                pthread_mutex_unlock(&table_mu);
+            }
+            // A repeated graphics bind needs a new fence reservation but not
+            // another source walk. Require the same revision and lifetime
+            // and bracket the batch with the two independent write clocks.
+            uint64_t ready = 0;
+            if (reuse && !compute && textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE)) {
+                const uint64_t now = nvn_dirty_now(), mapping = nvn_sparse_gen();
+                const struct sampled_view *proven = NULL;
+                for (unsigned i = start; i < end; ++i) {
+                    const struct sampled_view *v = &local[i - start];
+                    if (!revisions[i] || v->revision != revisions[i] || v->views != views ||
+                        v->dim != view_class || !v->mem || !v->bytes || !v->image) continue;
+                    if (!proven || v->image != proven->image || v->serial != proven->serial ||
+                        v->pool != proven->pool || v->mem != proven->mem || v->bytes != proven->bytes) {
+                        if (v->image->gpu_w ||
+                            __atomic_load_n(&v->image->pkg_tser, __ATOMIC_RELAXED) != v->serial ||
+                            !vk_tex_array_repeat_ok(v->image, v->serial, now, mapping)) continue;
+                        proven = v;
+                    }
+                    ready |= UINT64_C(1) << (i - start);
+                }
+                if (now != nvn_dirty_now() || mapping != nvn_sparse_gen() ||
+                    views != __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE)) ready = 0;
+            }
+            for (unsigned i = start; i < end; ++i) {
+                images[ids[i]] = blank;
+                const unsigned tid = S.tex_base + ids[i];
+                const uint64_t revision = reuse ? revisions[i] : 0;
+                struct sampled_view *entry = &local[i - start];
+                // An excluded format is a property of the registration,
+                // unlike a missing image or a failed view creation.
+                if (revision && revision == entry->revision && !entry->image &&
+                    textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE)) {
+                    if (refs) refs[i].revision = revision;
+                    continue;
+                }
+                // Registration revisions are unique across bases. Never inspect
+                // the image until both registration and view lifetime match.
+                if (revision && entry->revision == revision && entry->views == views &&
+                    entry->dim == view_class && textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) &&
+                    entry->image && !entry->image->gpu_w &&
+                    __atomic_load_n(&entry->image->pkg_tser, __ATOMIC_RELAXED) == entry->serial &&
+                    ((ready & (UINT64_C(1) << (i - start))) ||
+                     vk_tex_array_source_ok(entry->image, entry->serial, entry->pool, entry->mem, entry->bytes))) {
+                    vkimg_t *im = entry->image;
+                    // RS_TEX selects the high handle bits, identical for all IDs.
+                    images[ids[i]].imageView = entry->view;
+                    if (static_sources || (!compute && refs)) {
+                        if (refs) { refs[i] = (struct image_ref){im, entry->serial, revision, entry->view}; ++nrefs; }
+                        const unsigned bit = vk_sampled_image_bit(im);
+                        used_images[bit >> 6] |= UINT64_C(1) << (bit & 63);
+                    }
+                    wb_descriptor(im, 0, 0);
+                    if (im->native_stale) persist_stale_read(im, stage, sampled.binding, 0);
+                    __atomic_store_n(&im->last_use, mtl_last_fence() + 1, __ATOMIC_RELAXED);
+                    vk_texdump_note(im);
+                    s64_fb_note(im);
+                    continue;
+                }
+                const tex_t *t = NULL;
+                const view_t *view = NULL;
+                if (!vk_tex_by_id(tid, &view, &t) || !t || t->d.target != target) { static_sources = 0; continue; }
+                const vkfmt_t *fmt = vk_fmt(view && view->set_format ? view->format : t->d.format);
+                if (!fmt || fmt->depth || fmt->stencil || fmt->is_int) {
+                    if (revision && g_treg_is_cur && textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE)) {
+                        if (refs) refs[i].revision = revision;
+                        *entry = (struct sampled_view){.revision = revision};
+                        publish |= UINT64_C(1) << (i - start);
+                    }
+                    continue;
+                }
+                // vk_sampled_slots checked the NVN serial. A released image at
+                // the same storage key still needs vk_tex to validate this use.
+                if (!t->mem && !vk_tex_peek(t)) { static_sources = 0; continue; }
+                ready = 0;
+                vkimg_t *image = NULL;
+                VkDescriptorImageInfo value = {0};
+                // Pass the validated registration through. Looking it up again
+                // could bind a different texture from the one just type-checked.
+                const int resolved_view = !tex_desc_resolved(stage, &sampled, handle | tid, &value, 0, NULL, &image, 1,
+                                       compute || reuse ? t : NULL, compute || reuse ? view : NULL) && image && value.imageView;
+                // The worker cannot create or restore this image. The entire
+                // chunk will be retried in order. No descriptor from the
+                // rejected bind should be allocated, cached or submitted.
+                if (!compute && g_wk && g_vk_tex_refused && nvnh_re_engine_replay()) {
+                    cache->epoch = 0;
+                    cache->set = VK_NULL_HANDLE;
+                    free(refs);
+                    free(revisions);
+                    free(ids);
+                    free(images);
+                    return 0;
+                }
+                if (resolved_view) {
+                    images[ids[i]] = value;
+                    if (revision && g_treg_is_cur && !image->gpu_w && vk_tex_is_static_pkg(image, t) &&
+                        textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE)) {
+                        publish |= UINT64_C(1) << (i - start);
+                        if (static_sources || (!compute && refs)) {
+                            if (refs) { refs[i] = (struct image_ref){image, t->serial, revision, value.imageView}; ++nrefs; }
+                            // A fresh view did not pass the cached source checks above.
+                            if (worker_static && !vk_tex_array_repeat_ok(image, t->serial, dirty, mapping)) {
+                                // Keep this draw's descriptor. A hole in the
+                                // proof must be resolved by each later draw.
+                                refs[i] = (struct image_ref){0};
+                                --nrefs;
+                                static_sources = 0;
+                            }
+                            const unsigned bit = vk_sampled_image_bit(image);
+                            used_images[bit >> 6] |= UINT64_C(1) << (bit & 63);
+                        }
+                        *entry = (struct sampled_view){revision, views, t->serial, t->pool, t->mem, t->L.size,
+                                                       value.imageView, image, view_class};
+                    }
+                }
+                // Unresolved and dynamic registrations still require
+                // the original all-writes guard.
+                if (!(publish & (UINT64_C(1) << (i - start)))) static_sources = 0;
+            }
+            if (publish) {
+                pthread_mutex_lock(&table_mu);
+                while (publish) {
+                    const unsigned i = __builtin_ctzll(publish);
+                    table[ids[start + i]] = local[i];
+                    publish &= publish - 1;
+                }
+                pthread_mutex_unlock(&table_mu);
+            }
+        }
+        cache->pin_id = cache->revision = 0;
+        if (!compute && nrefs && !(g_wk && (g_vk_tex_refused || g_wk_abort))) {
+            // Ordered worker hits already passed the per-entry source
+            // or same-frame checks. Dynamic holes remain unresolved.
+            uint64_t pin_clock = dirty;
+            int publish_worker = worker_static && !prepared && dirty;
+            if (publish_worker && dirty != nvn_dirty_now()) {
+                // The worker cannot update another job's descriptor set.
+                // Recheck only the retained sources against one new clock,
+                // leaving holes for changed or unprovable entries. Never
+                // rebase the current descriptor cache's own clock.
+                extern int vk_tex_sample_proof(vkimg_t *, uint64_t, const void *, const void *,
+                                               uint64_t, uint64_t, uint64_t);
+                vk_par_lock();
+                pthread_mutex_lock(&table_mu);
+                pin_clock = nvn_dirty_now();
+                if (pin_clock && mapping == nvn_sparse_gen() &&
+                    views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE) &&
+                    textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE)) {
+                    for (unsigned i = 0; i < count; ++i) {
+                        const struct image_ref r = refs[i];
+                        if (!r.image) continue;
+                        const struct sampled_view *v = &table[ids[i]];
+                        if (v->image == r.image && v->revision == r.revision && v->views == views &&
+                            v->serial == r.serial && v->dim == view_class && v->view == r.view &&
+                            !r.image->gpu_w && !r.image->released_hint &&
+                            __atomic_load_n(&r.image->pkg_tser, __ATOMIC_ACQUIRE) == r.serial &&
+                            vk_tex_sample_proof(r.image, r.serial, v->pool, v->mem, v->bytes,
+                                                pin_clock, mapping)) continue;
+                        refs[i] = (struct image_ref){0};
+                        static_sources = 0;
+                        --nrefs;
+                    }
+                    publish_worker = nrefs != 0;
+                } else publish_worker = 0;
+                pthread_mutex_unlock(&table_mu);
+                vk_par_unlock();
+            }
+            struct pinned_views *list = &pins[pin_bank];
+            pthread_rwlock_wrlock(&pin_mu);
+            if (!list->id || list->views != views || list->size != count ||
+                memcmp(list->refs, refs, count * sizeof *refs)) {
+                memcpy(list->refs, refs, count * sizeof *refs);
+                list->size = count;
+                list->views = views;
+                memset(list->used, 0, sizeof list->used);
+                for (unsigned k = 0; k < count; ++k) {
+                    if (!refs[k].image) continue;
+                    const unsigned bit = vk_sampled_image_bit(refs[k].image);
+                    list->used[bit >> 6] |= UINT64_C(1) << (bit & 63);
+                }
+                ++list->id;
+                list->verified = 0;
+            }
+            const uint64_t pin_writes = publish_worker ?
+                __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE) : writes;
+            if (((fanout && prepared) || publish_worker) && pin_clock == nvn_dirty_now() &&
+                (pin_writes == writes || vk_sampled_writes_clear(list->used, writes, pin_writes)) &&
+                mapping == nvn_sparse_gen() &&
+                pin_writes == __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE) &&
+                textures == __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE) &&
+                views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE)) {
+                list->fence = mtl_last_fence() + 1;
+                list->verified = g_tex_frame;
+                list->dirty = pin_clock;
+                list->mapping = mapping;
+                list->writes = pin_writes;
+                list->dim = view_class;
+            }
+            cache->pin_id = list->id;
+            pthread_rwlock_unlock(&pin_mu);
+        }
+        free(refs);
+        if (compute) g_compute_table_walk = 0;
+        free(revisions);
+        // Do not publish placeholders from an aborted worker. A retry must
+        // resolve the missing views again, even on the same recording thread.
+        const int refused = g_wk && (g_vk_tex_refused || g_wk_abort);
+        cache->set = shared && !refused ? vk_cached_sampled_set(bank, pool_size, images, ids, count,
+                                                            &blank, views, layout_kind)
+                                        : VK_NULL_HANDLE;
+        if (!cache->set) {
+            cache->set = vk_alloc_sampled_pool_set(pool_size, layout_kind);
+            if (!cache->set) { free(ids); free(images); return 0; }
+            for (unsigned i = 0, j = 0; i < pool_size; ++i) {
+                if (j < count && ids[j] == i) ++j;
+                else images[i] = blank;
+            }
+            const VkWriteDescriptorSet write = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = cache->set,
+                .descriptorCount = pool_size, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = images,
+            };
+            vkUpdateDescriptorSets(V.dev, 1, &write, 0, NULL);
+        }
+        free(ids);
+        free(images);
+        cache->epoch = refused ? 0 : g_set_epoch;
+        cache->job = job;
+        cache->textures = textures;
+        cache->samplers = samplers;
+        cache->handle = handle;
+        cache->base = S.tex_base;
+        cache->target = target;
+        cache->first = first;
+        if (!compute && !refused && eligible && dirty && dirty == nvn_dirty_now() &&
+            mapping == nvn_sparse_gen() && lifetime == views &&
+            writes == __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE) &&
+            views == __atomic_load_n(&g_sampled_view_epoch, __ATOMIC_ACQUIRE)) {
+            cache->writes = writes;
+            cache->frame = g_tex_frame;
+            cache->bank = bank;
+            cache->dim = view_class;
+            if (cache->pin_id) cache->revision = vk_graphics_reserve(bank, cache->set, 0);
+            cache->static_sources = static_sources;
+            cache->dirty = dirty;
+            cache->mapping = mapping;
+            cache->views = views;
+            cache->stage = stage;
+            recent[cursor] = *cache;
+            cursor = (cursor + 1) % (sizeof recent / sizeof recent[0]);
+        }
+    }
+    vkCmdBindDescriptorSets(cb, bp, (VkPipelineLayout)pi->layout,
+                            1 + bank, 1, &cache->set, 0, NULL);
+    return 1;
+}
+
 
 
 // payload -> set 0 of the pipeline, recorded in cb
 static int eden_bind_set(VkCommandBuffer cb, eden_pipe *ep, const eden_entry *pay, VkPipelineBindPoint bp) {
     const nvn_eden_pipeline_info *pi = &ep->pi;
     if (!pi->set_layout) return 1;
-    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        const nvn_eden_bind *pools[2] = {NULL, NULL};
+    if (!nvnh_re_engine_replay()) {
+        if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            const nvn_eden_bind *pools[2] = {NULL, NULL};
+            for (uint32_t i = 0; i < pi->num_binds; ++i) {
+                const nvn_eden_bind *b = &pi->binds[i];
+                if (!eden_pool_sampler(b)) continue;
+                const unsigned bank = b->cbuf == 0;
+                if (!pools[bank] || b->secondary_offset < pools[bank]->secondary_offset)
+                    pools[bank] = b;
+            }
+            for (unsigned bank = 0; bank < 2; ++bank) {
+                const nvn_eden_bind *pool = pools[bank];
+                if (pool && !eden_bind_fragment_pool(cb, pi, pool, pool->secondary_offset, bank)) return 0;
+            }
+        }
+    } else {
+        const int compute = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
+        const nvn_eden_bind *pools[7] = {0};
+        unsigned fragment = 1, vertex = 5; // set 1 (bank 0) is reserved for fragment cbuf
         for (uint32_t i = 0; i < pi->num_binds; ++i) {
             const nvn_eden_bind *b = &pi->binds[i];
             if (!eden_pool_sampler(b)) continue;
-            const unsigned bank = b->cbuf == 0;
+            unsigned bank;
+            const int typed = nvnh_overlap_replay() && !b->cbuf && !b->is_ms && !b->is_depth;
+            if (b->arrayed && (!typed || compute || b->nvn_stage != 1 || b->dim != 1)) return 0;
+            if (compute) {
+                // Same descriptor order as EmitContext::DefineTextures.
+                if (b->cbuf || (b->dim != 1 && b->dim != 2 && !(typed && b->dim == 3))) return 0;
+                bank = b->dim == 2 ? 2 : (pools[0] && pools[0]->offset != b->offset);
+            } else if (b->nvn_stage == 0) {
+                if (b->cbuf || (b->dim != 1 && !(typed && b->dim == 2)) || vertex >= 7) return 0;
+                bank = vertex++;
+            } else {
+                if (b->nvn_stage != 1 || b->dim > 2 || (b->cbuf && b->dim != 1)) return 0;
+                bank = b->cbuf ? 0 : fragment++;
+                if (bank >= 5) return 0;
+            }
+            if (pools[bank] && (pools[bank]->offset != b->offset || pools[bank]->dim != b->dim ||
+                                pools[bank]->arrayed != b->arrayed)) return 0;
             if (!pools[bank] || b->secondary_offset < pools[bank]->secondary_offset)
                 pools[bank] = b;
         }
-        for (unsigned bank = 0; bank < 2; ++bank) {
+        for (unsigned bank = 0; bank < (compute ? 3U : 7U); ++bank) {
             const nvn_eden_bind *pool = pools[bank];
-            if (pool && !eden_bind_sampled_pool(cb, pi, pool, pool->secondary_offset, bank)) return 0;
+            if (pool && !eden_bind_sampled_pool(cb, pi, pool, pool->secondary_offset, bank, bp)) return 0;
         }
     }
     if (pi->push_descriptor) {
@@ -3661,13 +4528,13 @@ static int eden_dispatch_prep(vkshader_t *cs, eden_cs_t *c, unsigned meter_mode)
     csd_report();   // csdiag
     hy3_dispatch_begin(cs, g_dispatch_ind ? g_dispatch_indaddr : 0);   // stage1/2s: this dispatch's bindings (its indirect arguments in the window: it closes it)
     c->pay = pay; c->ep = cs->eden ? eden_compute(cs) : NULL;
-    if (!c->ep || !eden_dispatch_ready(c->ep, cs->key)) return 0;   // csskip: left out while its pipeline compiles (Longshot)
+    if (!c->ep || !eden_dispatch_ready(c->ep, cs->key)) return 0;
     if (c->ep->table_fetches) {
         // A live table can select a new buffer type long after the base
         // pipeline is ready. This dispatch needs that specialization now:
         // the base has incompatible descriptors and cannot stand in for it.
         c->ep = eden_table_buffers(cs, c->ep, NULL);
-        if (!c->ep || !eden_ready_w(c->ep, EDEN_REQUIRED)) return 0;
+        if (!c->ep || !eden_ready_w(c->ep, nvnh_re_engine_replay() ? EDEN_DISPATCH : EDEN_REQUIRED)) return 0;
     }
     { int first; const int w = eden_pipe_sw_once(c->ep, &first); if (first) eden_sw_set(cs, w); }   // R7 (parallel recording): a compute pipeline's (only eden_cs_sw reads it); S1c: once, atomically
     c->meter = (eden_meter_binding){0};

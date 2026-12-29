@@ -14,6 +14,7 @@ class QGroupBox;
 class QLabel;
 class QPushButton;
 class QSlider;
+class FrameTargetWidget;
 
 namespace Core {
 class System;
@@ -42,9 +43,18 @@ public:
 
     void ExposeComputeOption();
     void SetNvnPath(bool nvn);
+    void SetSwitch2(bool switch2);
+    QWidget* FrameTargetPanel() const;
+    QWidget* DlssPanel() const;
+    bool CanApply() const;
+
+signals:
+    void FrameTargetValidityChanged(bool valid);
+    void OpenGraphicsRequested();
 
 private:
     void Setup(const ConfigurationShared::Builder& builder);
+    void UpdateFrameControls();
     void LoadDlssNrWidgets(bool use_global);
     void ResetDlssNrDefaults();
     void UpdateDlssNrControlsState();
@@ -61,8 +71,12 @@ private:
 
     QCheckBox* dlss_upscale_box{};   // dlsstoggle
     QComboBox* dlss_fg_source_box{};   // fgsource
-    QComboBox* dlss_mode{};
-    QCheckBox* dlss_inherit{};
+    FrameTargetWidget* frame_target{};
+    QWidget* dlss_panel{};
+    QWidget* source_row{};
+    QLabel* source_warning{};
+    int initial_target{};
+    bool initial_inherit{};
 
     QGroupBox* dlss_nr_group{};
     QCheckBox* dlss_nr_inherit{};
@@ -84,6 +98,7 @@ private:
     QSlider* dlss_nr_skin_slider{};
     QLabel* dlss_nr_skin_val{};
     bool dlss_nr_has_dll{};
+    bool dlss_nr_changed{};
 
     bool nvn_path{};
     QWidget* checkbox_enable_compute_pipelines{};

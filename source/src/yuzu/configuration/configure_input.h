@@ -23,6 +23,7 @@ class QTimer;
 
 class ConfigureInputAdvanced;
 class ConfigureInputPlayer;
+class ConfigureHotkeys;
 
 class InputProfiles;
 
@@ -48,6 +49,12 @@ public:
 
     /// Save all button configurations to settings file.
     void ApplyConfiguration();
+    void RestoreConfiguration();
+
+    QWidget* TakeConsoleMode();
+    QWidget* TakeAdvancedControls();
+    void SetHotkeys(ConfigureHotkeys* hotkeys);
+    QString KeyUsage(int key) const;
 
     QList<QWidget*> GetSubTabs() const;
 

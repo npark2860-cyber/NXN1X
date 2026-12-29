@@ -5,8 +5,8 @@
   "baseline_note": "054bb87 + user-authorized v2.6 Wonder S2 (040015100B514001) scoped deferred nvnWindowAcquireTexture wait (nvn_obj.h, hle_nvn.c, gfx_vk_present.c; gfx_vk_exec.c 100% 054bb87) + user-authorized v2.6.1 OoT DLSS camera cut (gfx_vk_exec.c odl_camera_cut) and actor motion weights (shaders/ootdl_actor.vert, vkgen/ootdl_actor_vert.spv.h) + user-authorized v2.7 Yoshi (0400245021D2C000) NvRm sync / pkg_level_upload / vs_mirror / latesync / vk_tbuf_forget and Kirby Air Riders nvnTextureBuilderGetViewOffset + user-authorized v2.8 Switch 2 update from 9212707 (NVN events and waits, texture and vertex transfers, direct shader replay and pipelines, native DLSS input and motion, DLSSMap and tests)",
   "module_root": "modules/nvn_sw2/dm",
   "output_dll": "bin/nxn1x_nvn_sw2.dll",
-  "frozen_file_count": 1677,
+  "frozen_file_count": 1679,
   "freeze_manifest": "baselines/nvn_sw2_files.sha256",
-  "freeze_manifest_sha256": "668d376d64ae7a8439ecb20d5687226f185e7d7600d62713e8a42395263e6d41",
+  "freeze_manifest_sha256": "e94d8ab0cc8aea2ffc9cae40e0c615d7869ac09e0f10fb07a9badd7592c33d85",
   "hardware_validation": "PENDING"
 }

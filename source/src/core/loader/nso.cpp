@@ -98,6 +98,64 @@ u64& PlannedTextHash(const std::string& name) {
 u64 TextHash(const std::vector<u8>& memory, const Kernel::CodeSet::Segment& code) {
     return Common::CityHash64(reinterpret_cast<const char*>(memory.data() + code.offset), code.size);
 }
+
+#if defined(NXN1X_NVN_HOST)
+// ORIGINS 1.0.6. A worker holds queue.mutex (+180) from its last empty check
+// through condition_variable::wait (+188). Publishers update the lock-free ring
+// and notify without the mutex. A notification in that gap leaves published
+// work asleep, including the relay jobs which wake the other half of the pool.
+bool PatchOriginsQueueNotify(std::span<u8> image, const NSOHeader& header) {
+    constexpr std::array<u8, 32> Build{
+        0xd4, 0x11, 0xeb, 0x5d, 0x1f, 0x72, 0xaf, 0xc4, 0x03, 0x69,
+        0x1b, 0xce, 0x82, 0x56, 0xad, 0xe8, 0x3c, 0xec, 0x3d, 0xc3};
+    constexpr u32 Stub = 0x1b628a0;
+    constexpr u32 Limit = PageAlignSize(Stub);
+    const auto& text = header.segments[0];
+    // Include the executable padding, worker layout and import veneers in the
+    // same check on both NCE passes. Leave modified or incompatible images alone.
+    if (header.build_id != Build || text.location != 0 || text.size != Stub ||
+        header.segments[1].location < Limit || image.size() < Limit ||
+        Common::CityHash64(reinterpret_cast<const char*>(image.data()), Limit) !=
+            0xdcf6fbb60c5ec4c3ULL) {
+        return false;
+    }
+
+    constexpr u32 Lock = 0x1b61490, Unlock = 0x1b614a0, Notify = 0x1b61910;
+    constexpr auto branch = [](u32 from, u32 to, bool link) {
+        return (link ? 0x94000000U : 0x14000000U) | (((to - from) >> 2) & 0x03ffffffU);
+    };
+    // Take and release the worker's mutex after publication, before notify_one.
+    // If the worker already observed an empty queue, lock cannot complete until
+    // the wait has registered. Otherwise the worker sees the published entry.
+    // Preserve the CV address and return link across both guest calls.
+    constexpr std::array<u32, 13> code{
+        0xd503237f, 0xa9be7bfd, 0x910003fd, // pacibsp; save fp/lr; mov fp, sp
+        0xf9000be0, 0xd1002000,             // save x0 at sp+16; x0 = cv - 8
+        branch(Stub + 20, Lock, true),
+        0xf9400be0, 0xd1002000,             // reload cv; x0 = cv - 8
+        branch(Stub + 32, Unlock, true),
+        0xf9400be0, 0xa8c27bfd, 0xd50323ff, // restore cv, fp/lr, sp; autibsp
+        branch(Stub + 48, Notify, false)};
+    static_assert(Stub + sizeof(code) <= Limit);
+    // Single enqueue, batch notification loop and its relay tail call.
+    constexpr u32 Relay = 0x1b52908;
+    constexpr std::array<u32, 9> sites{0x3a20, 0x1a4d44, 0x1a4d6c, 0x1a4d94, 0x1a4dbc,
+                                       0x1a4de4, 0x1a4e2c, 0x1a4e54, Relay};
+    for (const u32 site : sites) {
+        u32 instruction{};
+        std::memcpy(&instruction, image.data() + site, sizeof(instruction));
+        if (instruction != branch(site, Notify, site != Relay)) {
+            return false;
+        }
+    }
+    std::memcpy(image.data() + Stub, code.data(), sizeof(code));
+    for (const u32 site : sites) {
+        const u32 instruction = branch(site, Stub, site != Relay);
+        std::memcpy(image.data() + site, &instruction, sizeof(instruction));
+    }
+    return true;
+}
+#endif
 } // namespace
 #endif
 
@@ -571,6 +629,16 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         }
     }
 #if defined(HAS_NCE) && defined(NXN1X_NVN_HOST)
+    if (name == "main" && program_id == 0x0400617024E42000ULL && title_patch_nvn &&
+        title_patch_plan) {
+        const bool installed = PatchOriginsQueueNotify(
+            std::span<u8>{codeset.memory}.subspan(module_start), nso_header);
+        if (load_into_process) {
+            LOG_INFO(Loader, "ORIGINS worker queue notification synchronization: {}",
+                     installed ? "installed" : "skipped (unexpected build or text)");
+        }
+    }
+
     // On by default for Donkey Kong Bananza (11-16: the state in the text padding boots and stops the slow motion, NPARK confirmed; the appended page of the
     // first version hung DK before its first SVC). DM_REALTIME_PATCH=0 leaves the game's own steps. The sites are this build's: no other title has them
     const char* const realtime_env = std::getenv("DM_REALTIME_PATCH");

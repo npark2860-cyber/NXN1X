@@ -109,7 +109,8 @@ void ConfigureCpu::UpdateGroup() {
     ui->unsafe_group->setVisible(accuracy == (u32)Settings::CpuAccuracy::Unsafe &&
                                  backend == (u32)Settings::CpuBackend::Dynarmic);
     if (gpu_path_widget != nullptr) {
-        gpu_path_widget->setEnabled(backend == (u32)Settings::CpuBackend::Nce);
+        gpu_path_widget->setEnabled(!system.IsPoweredOn() &&
+                                     backend == static_cast<u32>(Settings::CpuBackend::Nce));
     }
     emit GraphicsPathChanged();
 }

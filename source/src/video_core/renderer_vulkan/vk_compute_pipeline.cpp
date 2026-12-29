@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <chrono>   // pcache1
 #include <vector>
@@ -29,6 +30,8 @@
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/scope_exit.h"
+#include "common/thread.h"
 
 namespace Vulkan {
 
@@ -43,7 +46,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                  Common::ThreadWorker* thread_worker,
                                  PipelineStatistics* pipeline_statistics,
                                  VideoCore::ShaderNotify* shader_notify, const Shader::Info& info_,
-                                 vk::ShaderModule spv_module_, u64 shader_hash_)
+                                 vk::ShaderModule spv_module_, u64 shader_hash_, bool live_nvn2)
     : device{device_},
       pipeline_cache(pipeline_cache_), guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
@@ -58,8 +61,11 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     DescriptorLayoutBuilder builder{device};
     builder.Add(info, VK_SHADER_STAGE_COMPUTE_BIT);
 
+    const bool pool = Shader::UseReEngineNvnPath() &&
+                      std::ranges::any_of(info.texture_descriptors,
+                                          &Shader::TextureDescriptor::UsesNvn2Pool);
     uses_push_descriptor = builder.CanUsePushDescriptor();
-    uses_descriptor_buffer = builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();
+    uses_descriptor_buffer = !pool && builder.CanUseDescriptorBuffer() && descriptor_buffer_ring.IsValid();
     descriptor_set_layout =
         builder.CreateDescriptorSetLayout(uses_push_descriptor, uses_descriptor_buffer);
     if (uses_descriptor_buffer) {
@@ -74,7 +80,32 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             descriptor_set_layout = builder.CreateDescriptorSetLayout(false);
         }
     }
-    pipeline_layout = builder.CreatePipelineLayout(*descriptor_set_layout);
+    if (pool) {
+        // NVN2 bounded per-invocation texture indices. Set zero still carries
+        // the ordinary compute descriptors and uses the same push range.
+        const VkDescriptorSetLayoutBinding sampled{
+            0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, Shader::TextureDescriptor::NVN2_POOL_SIZE,
+            VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        const auto pool_layout = device.GetLogical().CreateDescriptorSetLayout({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &sampled,
+        });
+        const VkDescriptorSetLayout layouts[]{*descriptor_set_layout, *pool_layout, *pool_layout,
+                                              *pool_layout};
+        using Shader::Backend::SPIRV::RescalingLayout;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                        sizeof(RescalingLayout) - sizeof(RescalingLayout::down_factor)};
+        pipeline_layout = device.GetLogical().CreatePipelineLayout({
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 4,
+            .pSetLayouts = layouts,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &range,
+        });
+    } else {
+        pipeline_layout = builder.CreatePipelineLayout(*descriptor_set_layout);
+    }
     if (!uses_descriptor_buffer) {
         descriptor_update_template =
             builder.CreateTemplate(*descriptor_set_layout, *pipeline_layout, uses_push_descriptor);
@@ -178,10 +209,21 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
     build_body = std::move(func);
     if (thread_worker) {
         queued_at = std::chrono::steady_clock::now();
-        thread_worker->QueueWork([this] {
-            if (!build_claimed.exchange(true)) {   // buildnow: not already taken by the replay
-                build_body();
+        thread_worker->QueueWork([this, live_nvn2] {
+            if (build_claimed.exchange(true)) {
+                return; // The replay thread already took this build.
             }
+            // A live NVN2 dispatch waits for its first pipeline. Only the
+            // background builder that won the claim needs foreground QoS.
+            if (live_nvn2) {
+                Common::SetCurrentThreadToPerformanceCores();
+            }
+            SCOPE_EXIT {
+                if (live_nvn2) {
+                    Common::SetCurrentThreadToBackgroundWork();
+                }
+            };
+            build_body();
         });
     } else {
         build_claimed = true;

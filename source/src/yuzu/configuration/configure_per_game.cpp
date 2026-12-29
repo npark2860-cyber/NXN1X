@@ -16,6 +16,7 @@
 #include <QAbstractButton>
 #include <QCheckBox>
 #include <QPushButton>
+#include <QLocale>
 #include <QString>
 #include <QTimer>
 
@@ -43,6 +44,7 @@
 #include "yuzu/configuration/configure_input_per_game.h"
 #include "yuzu/configuration/configure_network.h"
 #include "yuzu/configuration/configure_per_game.h"
+#include "yuzu/configuration/settings_view.h"
 #include "yuzu/configuration/configure_per_game_addons.h"
 #include "yuzu/configuration/configure_system.h"
 #include "yuzu/util/util.h"
@@ -68,7 +70,9 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     graphics_tab = std::make_unique<ConfigureGraphics>(
         system_, vk_device_records, [&]() { graphics_advanced_tab->ExposeComputeOption(); },
         [](Settings::AspectRatio, Settings::ResolutionSetup) {}, tab_group, *builder, this);
-    if ((title_id >> 56) == 0x04 || Loader::GuessFromFilename(file_name) == Loader::FileType::NUP) {
+    const bool switch2 = (title_id >> 56) == 0x04 ||
+                         Loader::GuessFromFilename(file_name) == Loader::FileType::NUP;
+    if (switch2) {
         graphics_tab->AddSwitch2DockedScale();
     }
     input_tab = std::make_unique<ConfigureInputPerGame>(system_, game_config.get(), this);
@@ -77,17 +81,6 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     applets_tab = std::make_unique<ConfigureApplets>(system_, tab_group, *builder, this);
 
     ui->setupUi(this);
-
-    ui->tabWidget->addTab(addons_tab.get(), tr("Add-Ons"));
-    ui->tabWidget->addTab(system_tab.get(), tr("System"));
-    ui->tabWidget->addTab(cpu_tab.get(), tr("CPU"));
-    ui->tabWidget->addTab(graphics_tab.get(), tr("Graphics"));
-    ui->tabWidget->addTab(graphics_advanced_tab.get(), tr("Adv. Graphics"));
-    ui->tabWidget->addTab(graphics_extensions_tab.get(), tr("Ext. Graphics"));
-    ui->tabWidget->addTab(audio_tab.get(), tr("Audio"));
-    ui->tabWidget->addTab(input_tab.get(), tr("Input Profiles"));
-    ui->tabWidget->addTab(network_tab.get(), tr("Network"));
-    ui->tabWidget->addTab(applets_tab.get(), tr("Applets"));
 
     setFocusPolicy(Qt::ClickFocus);
     setWindowTitle(tr("Properties"));
@@ -105,6 +98,25 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
 
     LoadConfiguration();
     graphics_tab->BindGraphicsPath(*cpu_tab, *graphics_advanced_tab, *graphics_extensions_tab);
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    setWindowTitle(ko ? QStringLiteral("NXN1X 게임 속성") : tr("Properties"));
+    ui->label_8->setText(ko ? QStringLiteral("공통 설정은 전체 환경 설정에서 변경할 수 있습니다.")
+                            : tr("Application-wide options are in global settings."));
+    SettingsPages pages{*cpu_tab, *graphics_tab, *graphics_advanced_tab, *system_tab, *audio_tab,
+                        *input_tab, *ui->buttonBox, switch2, system.IsPoweredOn()};
+    pages.tools = {
+        {ko ? QStringLiteral("게임 정보") : tr("Game information"), ui->groupBox},
+        {ko ? QStringLiteral("추가 콘텐츠 · 모드") : tr("Add-Ons"), addons_tab.get()},
+        {tr("System"), system_tab.get()},
+        {tr("CPU"), cpu_tab.get()},
+        {tr("Graphics device"), graphics_tab.get()},
+        {tr("Advanced graphics"), graphics_advanced_tab.get()},
+        {tr("Graphics extensions"), graphics_extensions_tab.get()},
+        {tr("Audio devices"), audio_tab.get()},
+        {tr("Network"), network_tab.get()},
+        {tr("Applets"), applets_tab.get()},
+    };
+    ui->settingsLayout->addWidget(BuildSettingsView(*this, pages));
 }
 
 ConfigurePerGame::~ConfigurePerGame() = default;
@@ -206,6 +218,9 @@ void ConfigurePerGame::LoadConfiguration() {
     }
 
     ui->display_filename->setText(QString::fromStdString(file->GetName()));
+    const auto title = ui->display_name->text().isEmpty() ? ui->display_filename->text()
+                                                          : ui->display_name->text();
+    setWindowTitle(windowTitle() + QStringLiteral(" · ") + title);
 
     ui->display_format->setText(
         QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType())));

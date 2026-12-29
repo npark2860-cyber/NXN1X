@@ -27,6 +27,7 @@
 
 #endif
 
+#include <QApplication>
 #include <QCursor>
 #include <QEvent>
 #include <QGuiApplication>
@@ -228,7 +229,7 @@ void GRenderWindow::closeEvent(QCloseEvent* event) {
 }
 
 void GRenderWindow::leaveEvent(QEvent* event) {
-    if (Settings::values.mouse_panning) {
+    if (IsPanningActive()) {
         const QRect& rect = QWidget::geometry();
         QPoint position = QCursor::pos();
 
@@ -472,6 +473,66 @@ InputCommon::MouseButton GRenderWindow::QtButtonToMouseButton(Qt::MouseButton bu
     }
 }
 
+bool GRenderWindow::IsPointerInputActive() const {
+    return QtCommon::emu_thread && QtCommon::emu_thread->IsRunning() && isVisible() &&
+           isActiveWindow() && !QApplication::activeModalWidget() && !QApplication::activePopupWidget();
+}
+
+bool GRenderWindow::IsPanningActive() const {
+    return Settings::values.mouse_panning && !Settings::values.mouse_enabled && IsPointerInputActive();
+}
+
+bool GRenderWindow::CanCaptureNmouse() const {
+    return UISettings::values.joycon_mouse && Settings::CurrentProgramIsSwitch2() &&
+           !Settings::values.mouse_panning && !Settings::values.mouse_enabled &&
+           IsPointerInputActive() && width() > 0 && height() > 0 &&
+           QtCommon::system && QtCommon::system->HIDCore().IsNmouseInUse();
+}
+
+bool GRenderWindow::IsNmouseCaptured() const {
+    return nmouse_captured;
+}
+
+void GRenderWindow::ToggleNmouseCapture() {
+    if (nmouse_captured) {
+        ReleaseNmouseCapture();
+        return;
+    }
+    if (!CanCaptureNmouse()) {
+        return;
+    }
+    // A held button must be released and pressed again before it can cross modes.
+    input_subsystem->GetMouse()->ReleaseAllButtons();
+    input_subsystem->GetMouse()->NotifyChanged();
+    if (!QtCommon::system->HIDCore().SetNmouseCaptured(true)) {
+        return;
+    }
+    nmouse_captured = true;
+    SetCursorHidden(true);
+    QCursor::setPos(mapToGlobal(QPoint{width() / 2, height() / 2}));
+    emit MouseActivity();
+}
+
+void GRenderWindow::ReleaseNmouseCapture() {
+    if (!nmouse_captured) {
+        return;
+    }
+    nmouse_captured = false;
+    if (QtCommon::system) {
+        QtCommon::system->HIDCore().SetNmouseCaptured(false);
+    }
+    input_subsystem->GetMouse()->ReleaseAllButtons();
+    input_subsystem->GetMouse()->NotifyChanged();
+    SetCursorHidden(false);
+}
+
+void GRenderWindow::ValidateNmouseCapture() {
+    if (nmouse_captured &&
+        (!CanCaptureNmouse() || !QtCommon::system->HIDCore().IsNmouseCaptured())) {
+        ReleaseNmouseCapture();
+    }
+}
+
 void GRenderWindow::mousePressEvent(QMouseEvent* event) {
     // Touch input is handled in TouchBeginEvent
     if (event->source() == Qt::MouseEventSynthesizedBySystem) {
@@ -484,9 +545,12 @@ void GRenderWindow::mousePressEvent(QMouseEvent* event) {
     const auto [touch_x, touch_y] = MapToTouchScreen(x, y);
     const auto button = QtButtonToMouseButton(event->button());
 
+    ValidateNmouseCapture();
     input_subsystem->GetMouse()->PressMouseButton(button);
-    input_subsystem->GetMouse()->PressButton(pos.x(), pos.y(), button);
-    input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    if (!nmouse_captured) {
+        input_subsystem->GetMouse()->PressButton(pos.x(), pos.y(), button);
+        input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    }
     input_subsystem->GetMouse()->NotifyChanged();
 
     emit MouseActivity();
@@ -497,6 +561,10 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     if (event->source() == Qt::MouseEventSynthesizedBySystem) {
         return;
     }
+    HandleMouseMove();
+}
+
+void GRenderWindow::HandleMouseMove() {
     // Qt sometimes returns the parent coordinates. To avoid this we read the global mouse
     // coordinates and map them to the current render area
     const auto pos = mapFromGlobal(QCursor::pos());
@@ -505,41 +573,24 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     const int center_x = width() / 2;
     const int center_y = height() / 2;
 
-    input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
-    input_subsystem->GetMouse()->TouchMove(touch_x, touch_y);
-    input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
-    input_subsystem->GetMouse()->NotifyChanged();
-
-    // Center mouse for mouse panning
-    if (Settings::values.mouse_panning && !Settings::values.mouse_enabled) {
-        QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
-    }
-
-    // Constrain mouse for mouse emulation with mouse panning
-    if (Settings::values.mouse_panning && Settings::values.mouse_enabled) {
-        const auto [clamped_mouse_x, clamped_mouse_y] = ClipToTouchScreen(x, y);
-        QCursor::setPos(mapToGlobal(
-            QPoint{static_cast<int>(clamped_mouse_x), static_cast<int>(clamped_mouse_y)}));
-    }
-
-    // Switch 2 mouse (Nmouse): the host mouse moves relative to the window's centre, where the
-    // cursor is put back, so there is no edge to stop at. The first move after the window gains
-    // focus only takes the cursor to the centre.
-    if (QtCommon::system && QtCommon::system->HIDCore().IsNmouseInUse() && isActiveWindow() &&
-        width() > 0 && height() > 0) {
-        if (nmouse_captured) {
+    ValidateNmouseCapture();
+    if (nmouse_captured) {
+        if (pos.x() != center_x || pos.y() != center_y) {
             const float dx = static_cast<float>(pos.x() - center_x) / static_cast<float>(width());
             const float dy = static_cast<float>(pos.y() - center_y) / static_cast<float>(height());
-            if (dx != 0.0f || dy != 0.0f) {
-                QtCommon::system->HIDCore().AddNmouseMotion(dx, dy);
-            }
-        }
-        nmouse_captured = true;
-        if (pos.x() != center_x || pos.y() != center_y) {
+            QtCommon::system->HIDCore().AddNmouseMotion(dx, dy);
             QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
         }
     } else {
-        nmouse_captured = false;
+        input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
+        input_subsystem->GetMouse()->TouchMove(touch_x, touch_y);
+        if (!Settings::values.mouse_panning || IsPanningActive()) {
+            input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
+        }
+        input_subsystem->GetMouse()->NotifyChanged();
+        if (IsPanningActive() && (pos.x() != center_x || pos.y() != center_y)) {
+            QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
+        }
     }
 
     mouse_constrain_timer.stop();
@@ -558,22 +609,8 @@ void GRenderWindow::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void GRenderWindow::ConstrainMouse() {
-    if (QtCommon::emu_thread == nullptr || !Settings::values.mouse_panning) {
+    if (!IsPanningActive()) {
         mouse_constrain_timer.stop();
-        return;
-    }
-
-    if (!this->isActiveWindow()) {
-        mouse_constrain_timer.stop();
-        return;
-    }
-
-    if (Settings::values.mouse_enabled) {
-        const auto pos = mapFromGlobal(QCursor::pos());
-        const int new_pos_x = std::clamp(pos.x(), 0, width());
-        const int new_pos_y = std::clamp(pos.y(), 0, height());
-
-        QCursor::setPos(mapToGlobal(QPoint{new_pos_x, new_pos_y}));
         return;
     }
 
@@ -717,6 +754,10 @@ void GRenderWindow::OnCameraCapture(int requestId, const QImage& img) {
 }
 
 bool GRenderWindow::event(QEvent* event) {
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide) {
+        ReleaseNmouseCapture();
+        mouse_constrain_timer.stop();
+    }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
         return true;
@@ -733,10 +774,15 @@ bool GRenderWindow::event(QEvent* event) {
 
 void GRenderWindow::focusOutEvent(QFocusEvent* event) {
     QWidget::focusOutEvent(event);
+    mouse_constrain_timer.stop();
     input_subsystem->GetKeyboard()->ReleaseAllKeys();
     input_subsystem->GetTouchScreen()->ReleaseAllTouch();
-    input_subsystem->GetMouse()->ReleaseAllButtons();
-    input_subsystem->GetMouse()->NotifyChanged();
+    if (nmouse_captured) {
+        ReleaseNmouseCapture();
+    } else {
+        input_subsystem->GetMouse()->ReleaseAllButtons();
+        input_subsystem->GetMouse()->NotifyChanged();
+    }
 }
 
 void GRenderWindow::resizeEvent(QResizeEvent* event) {
@@ -984,10 +1030,8 @@ void GRenderWindow::showEvent(QShowEvent* event) {
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {
     if (event->type() == QEvent::HoverMove) {
-        if (Settings::values.mouse_panning || Settings::values.mouse_enabled ||
-            (QtCommon::system && QtCommon::system->HIDCore().IsNmouseInUse())) {   // Switch 2 mouse (Nmouse): the pointer is read from the host mouse over the window
-            auto* hover_event = static_cast<QMouseEvent*>(event);
-            mouseMoveEvent(hover_event);
+        if (IsPanningActive() || Settings::values.mouse_enabled || nmouse_captured) {
+            HandleMouseMove();
             return false;
         }
         emit MouseActivity();

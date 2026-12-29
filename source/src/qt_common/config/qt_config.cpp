@@ -278,6 +278,17 @@ void QtConfig::ReadShortcutValues() {
         EndGroup(); // group
     }
 
+    // Do not steal a pre-existing binding when adding a shortcut to an older profile.
+    auto& bindings = UISettings::values.shortcuts;
+    for (auto& item : bindings) {
+        if (item.name == "Toggle Joy-Con 2 Mouse Capture" &&
+            item.shortcut.keyseq == "Ctrl+Shift+M" &&
+            std::ranges::any_of(bindings, [&](const auto& other) {
+                return other.name != item.name && other.shortcut.keyseq == item.shortcut.keyseq;
+            })) {
+            item.shortcut.keyseq.clear();
+        }
+    }
     EndGroup();
 }
 
@@ -297,6 +308,9 @@ void QtConfig::ReadUIValues() {
 
     ReadCategory(Settings::Category::Ui);
     ReadCategory(Settings::Category::UiGeneral);
+    // Older versions stored true with a default flag. Preserve that actual value while
+    // leaving an absent entry (a new installation) off.
+    UISettings::values.hide_mouse = ReadBooleanSetting("hideInactiveMouse");
 
     EndGroup();
 }

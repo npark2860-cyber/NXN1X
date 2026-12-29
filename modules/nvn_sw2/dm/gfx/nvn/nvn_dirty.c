@@ -32,7 +32,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // (Previously the first range containing the address was always taken: two SMBW ASTC 6x5 textures whose pool's first page is shared with a small preceding pool were judged untracked and re-uploaded on every use, about 6 MB per frame)
 // stage2a2: g1 / g2 = the highest generation of any page in each group of 64 / 4,096 pages (raised by stamp_page after the page's own generation), so that
 // nvn_dirty_each_since skips whole clean groups: the copied pools' sync looked at every 4 KB page of every pool (HWAoI: about 600,000 a submission, 1,400 dirty)
-typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen, *g1, *g2, *fgen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
+typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen, *g1, *g2, *fgen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic uint64_t registration; _Atomic int live; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse)
 enum { G1_SHIFT = 6, G2_SHIFT = 12 };
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
@@ -237,7 +237,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     static int inited;
     if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb);
         { const char *e = getenv("NXN1X_PC_FAULTAHEAD"); g_fa_on = !(e && *e == '0'); LOG("[dm] combined1120: sequential fault-ahead %s (NXN1X_PC_FAULTAHEAD)", g_fa_on ? "on" : "off"); } dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
-    atomic_fetch_add(&g_adds_total, 1);
+    const uint64_t registration = atomic_fetch_add(&g_adds_total, 1) + 1;
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
     int slot = -1;
@@ -274,6 +274,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; r->g1 = g1; r->g2 = g2; r->fgen = fgen;
     sidx_del_locked(slot); sidx_add_locked(slot, base); sidx_pmax_rebuild();   // s56b2 (dirtyidx: the prefix maximum)
     if (slot == n) atomic_store(&g_nr, n + 1);
+    atomic_store_explicit(&r->registration, registration, memory_order_release);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -285,6 +286,7 @@ void nvn_dirty_remove_range(const void *mem) {
     for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) { r = rg(i); ri = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
     if (r) prepare_write_range_locked(r->base, r->end);   // dirtyidx: while r is still in the index (this range and every one sharing its pages)
     if (r) { sidx_del_locked(ri); sidx_pmax_rebuild(); }   // s56b2
+    if (r) atomic_store_explicit(&r->registration, 0, memory_order_release);
     if (r) { atomic_store_explicit(&r->live, 0, memory_order_release); atomic_fetch_sub(&g_live, 1); }
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -292,6 +294,12 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
     return find_span((uintptr_t)addr, len) != NULL;
 }
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
+// Slot blocks never move. Unlike a pointer comparison this also rejects
+// destruction followed by a new pool at exactly the same address.
+uint64_t nvn_dirty_registration(const void *span) {
+    const range_t *r = span;
+    return r ? atomic_load_explicit(&r->registration, memory_order_acquire) : 0;
+}
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 // s56b: the host is about to write [addr, addr+len) through another view of the same pages (the backing alias): no page may change protection. 1 = a page is
 // protected or busy (someone watches it: the caller writes the normal way instead); 0 = none is, and the pages are stamped as a host write stamps unprotected

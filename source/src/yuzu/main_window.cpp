@@ -495,6 +495,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     statusBar()->setCursor(QCursor());
 
     mouse_hide_timer.setInterval(default_mouse_hide_timeout);
+    mouse_hide_timer.setSingleShot(true);
     connect(&mouse_hide_timer, &QTimer::timeout, this, &MainWindow::HideMouseCursor);
     connect(ui->menubar, &QMenuBar::hovered, this, &MainWindow::ShowMouseCursor);
 
@@ -1053,6 +1054,7 @@ void MainWindow::InitializeWidgets() {
             } else {
                 render_window->show();
                 render_window->setFocus();
+                OnMouseActivity();
             }
         }
     });
@@ -1465,11 +1467,18 @@ void MainWindow::InitializeHotkeys() {
             QtCommon::system->GetRenderdocAPI().ToggleCapture();
         }
     });
-    connect_shortcut(QStringLiteral("Toggle Mouse Panning"), [&] {
+    connect_shortcut(QStringLiteral("Toggle Mouse Panning"), [this] {
+        if (!emulation_running || stopping_async || shutting_down_sync ||
+            !render_window->IsPointerInputActive() || Settings::values.mouse_enabled) {
+            return;
+        }
+        render_window->ReleaseNmouseCapture();
         Settings::values.mouse_panning = !Settings::values.mouse_panning;
-        if (Settings::values.mouse_panning) {
-            render_window->installEventFilter(render_window);
-            render_window->setAttribute(Qt::WA_Hover, true);
+        OnMouseActivity();
+    });
+    connect_shortcut(QStringLiteral("Toggle Joy-Con 2 Mouse Capture"), [this] {
+        if (emulation_running && !stopping_async && !shutting_down_sync) {
+            render_window->ToggleNmouseCapture();
         }
     });
 
@@ -1527,6 +1536,9 @@ void MainWindow::OnAppFocusStateChanged(Qt::ApplicationState state) {
     }
     if (!emulation_running || stopping_async || shutting_down_sync) {
         return;
+    }
+    if (state != Qt::ApplicationActive) {
+        ReleasePointer();
     }
     if (Nxn1xGo::IsRemotePlayActive()) {
         if (auto_muted) {
@@ -2176,7 +2188,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     });
 
     connect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
-    connect(render_window, &GRenderWindow::MouseActivity, this, &MainWindow::OnMouseActivity);
+    connect(render_window, &GRenderWindow::MouseActivity, this, &MainWindow::OnMouseActivity,
+            Qt::UniqueConnection);
 
     connect(QtCommon::emu_thread.get(), &EmuThread::LoadProgress, loading_screen,
             &LoadingScreen::OnLoadProgress, Qt::QueuedConnection);
@@ -2192,14 +2205,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     refresh_button->setDisabled(true);
     SetFPSSuffix();
 
-    // Always: hover moves reach the render window only through this filter, and a game reading the Switch 2 mouse (Nmouse) needs them whatever
-    // hide_mouse and mouse panning say (bootmanager.cpp eventFilter decides what to do with each)
+    // Track hover throughout the session, including mode changes made by a shortcut.
     render_window->installEventFilter(render_window);
     render_window->setAttribute(Qt::WA_Hover, true);
-
-    if (UISettings::values.hide_mouse) {
-        mouse_hide_timer.start();
-    }
 
     render_window->InitializeCamera();
 
@@ -2252,6 +2260,8 @@ bool MainWindow::OnShutdownBegin() {
     if (!emulation_running) {
         return false;
     }
+    ReleasePointer();
+    Settings::values.mouse_panning = false;
     Nxn1xGoUi::SetGamePaused(true);
 
     if (ui->action_Fullscreen->isChecked()) {
@@ -2338,6 +2348,8 @@ void MainWindow::OnEmulationStopped() {
     if (shutting_down_sync || (!emulation_running && !QtCommon::emu_thread)) {
         return;
     }
+    ReleasePointer();
+    Settings::values.mouse_panning = false;
     stopping_async = false;
     shutdown_timer.stop();
     status_bar_update_timer.stop();
@@ -3244,6 +3256,7 @@ void MainWindow::OnStartGame() {
     PreventOSSleep();
 
     QtCommon::emu_thread->SetRunning(true);
+    OnMouseActivity();
 
     UpdateMenuState();
     OnTasStateChanged();
@@ -3270,6 +3283,7 @@ void MainWindow::OnRestartGame() {
 }
 
 void MainWindow::OnPauseGame() {
+    ReleasePointer();
     Nxn1xGoUi::SetGamePaused(true);
     QtCommon::emu_thread->SetRunning(false);
     play_time_manager->Stop();
@@ -3646,6 +3660,7 @@ void MainWindow::ToggleShowGameName() {
 }
 
 void MainWindow::OnConfigure() {
+    ReleasePointer();
     const auto old_theme = UISettings::values.theme;
     const bool old_discord_presence = UISettings::values.enable_discord_presence.GetValue();
     const auto old_language_index = Settings::values.language_index.GetValue();
@@ -3743,17 +3758,7 @@ void MainWindow::OnConfigure() {
 
     config->SaveAllValues();
 
-    if ((UISettings::values.hide_mouse || Settings::values.mouse_panning) && emulation_running) {
-        render_window->installEventFilter(render_window);
-        render_window->setAttribute(Qt::WA_Hover, true);
-    } else {
-        render_window->removeEventFilter(render_window);
-        render_window->setAttribute(Qt::WA_Hover, false);
-    }
-
-    if (UISettings::values.hide_mouse) {
-        mouse_hide_timer.start();
-    }
+    OnMouseActivity();
 
     // Restart camera config
     if (emulation_running) {
@@ -4542,33 +4547,44 @@ void MainWindow::UpdateInputDrivers() {
     if (!input_subsystem || shutting_down_sync || closing_main_window)
         return;
     input_subsystem->PumpEvents();
+    if (emulation_running && !stopping_async && render_window->IsNmouseCaptured()) {
+        render_window->ValidateNmouseCapture();
+    }
+}
+
+void MainWindow::ReleasePointer() {
+    mouse_hide_timer.stop();
+    render_window->ReleaseNmouseCapture();
+    render_window->SetCursorHidden(false);
+}
+
+bool MainWindow::ShouldHideIdleCursor() const {
+    return emulation_running && !stopping_async && !shutting_down_sync &&
+           UISettings::values.hide_mouse && render_window->IsPointerInputActive() &&
+           !(UISettings::values.joycon_mouse && Settings::CurrentProgramIsSwitch2());
 }
 
 void MainWindow::HideMouseCursor() {
-    if (QtCommon::emu_thread == nullptr && UISettings::values.hide_mouse) {
-        mouse_hide_timer.stop();
-        ShowMouseCursor();
-        return;
+    if (ShouldHideIdleCursor()) {
+        render_window->SetCursorHidden(true);
     }
-    render_window->setCursor(QCursor(Qt::BlankCursor));
 }
 
 void MainWindow::ShowMouseCursor() {
+    mouse_hide_timer.stop();
     render_window->SetCursorHidden(false);
-    if (QtCommon::emu_thread != nullptr && UISettings::values.hide_mouse)
+    if (ShouldHideIdleCursor()) {
         mouse_hide_timer.start();
+    }
 }
 
 void MainWindow::OnMouseActivity() {
-    // A game reading the Switch 2 mouse draws its own pointer: the host one would be a second
-    // cursor.
-    if (QtCommon::system->HIDCore().IsNmouseInUse()) {
+    if (render_window->IsNmouseCaptured() || render_window->IsPanningActive()) {
+        mouse_hide_timer.stop();
         render_window->SetCursorHidden(true);
         return;
     }
-    if (!Settings::values.mouse_panning) {
-        ShowMouseCursor();
-    }
+    ShowMouseCursor();
 }
 
 void MainWindow::OnCheckFirmwareDecryption() {

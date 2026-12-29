@@ -1,6 +1,7 @@
 """Tests of the dlssmap analyzer against synthetic recordings with known answers (tools/dlssmap_fixtures/synth.py)."""
 
 import json
+import math
 import struct
 import sys
 import tempfile
@@ -312,6 +313,90 @@ class DamagedRecordings(Recorded):
         self.assertIn("lacks v", dlssmap.record_problem({"k": "w", "f": 1, "q": 2, "i": 3, "up": 0}))
         self.assertIn("lacks load", dlssmap.record_problem({"k": "ev", "op": "pass", "f": 1, "q": 2, "w": 4, "h": 4, "att": [{"slot": 0, "i": 1, "v": 1, "fmt": 37, "w": 4, "h": 4}]}))
         self.assertIn("unknown kind", dlssmap.record_problem({"k": "later"}))
+
+
+class CombinedCamera(unittest.TestCase):
+    """Synthetic native draws with a known VP and two different sample rates."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.session = s = dlssmap.Session(folder.name)
+        s.manifest = {"module": "sw2"}
+        self.listing = s.dir / "nvn2_ir_ab12.txt"
+        lines = []
+        for i in range(16):
+            lines.append("[%06x] %%%d = GetCbufF32 #3, #%d (uses: 1)" % (2*i, i+1, 16+4*i))
+            lines.append("[%06x] SetAttribute PositionX, %%%d, #0" % (2*i+1, i+1))
+        self.listing.write_text("\n".join(lines), encoding="utf-8")
+        samples = [(0, -1/6), (-1/4, 1/6), (1/4, -7/18), (-3/8, -1/18)]
+        s.blobs = bytearray()
+        for n in range(8):
+            jx, jy = samples[n % 2]
+            ex, ey = samples[n % 4]
+            # Render at 75% of the output resolution. Rotate about the Y axis.
+            x, y = (jx + .75*ex)/480, -(jy - .75*ey)/270
+            c, t = math.cos(n/10), math.sin(n/10)
+            matrix = (c+x*t, y*t, -.01*t, t, 0, 16/9, 0, 0,
+                      -t+x*c, y*c, -.01*c, c, 2+3*x, 3*y, .97, 3)
+            offset = len(s.blobs)
+            s.blobs.extend(bytes(16) + struct.pack("<16f", *matrix))
+            draws = [{"vs": "ab12", "dt": 1, "vp": [0, 540, 960, -540],
+                      "_binds": [{"st": 0, "c": 3, "a": address, "bo": offset, "bn": 80, "src": "pool"}]}
+                     for address in ("1000", "2000")]
+            targets = [{"slot": 8, "i": 7}, {"slot": 2, "i": 8}]
+            call = {"op": "dlss", "q": 13, "depth": {"i": 7}, "motion": {"i": 8},
+                    "in": [960, 540], "out": [1280, 720], "jitter": [jx, jy]}
+            s.frames[n] = {"f": n, "mark": {}, "lines": [call],
+                           "passes": [{"ev": {"q": 1, "att": targets}, "end": True, "draws": draws}]}
+            s.phase[n] = dlssmap.ROTATE
+
+    def result(self, clean=True):
+        return dlssmap.find_combined_camera(self.session, self.session.dir, clean)
+
+    def test_factored_camera_and_two_scaled_cycles(self):
+        result = self.result()
+        camera, jitter = result["camera"], result["jitter"]
+        self.assertEqual((camera["status"], camera["view"]["offset"]), ("validated", 16))
+        self.assertAlmostEqual(camera["view"]["matrix"][3][0], 2, places=5)
+        self.assertAlmostEqual(camera["projection"]["b"], 1, places=5)
+        self.assertEqual((jitter["status"], jitter["native_period"], jitter["additional_period"]), ("validated", 2, 4))
+
+    def test_no_independent_address(self):
+        for frame in self.session.frames.values():
+            frame["passes"][0]["draws"][1]["_binds"][0]["a"] = "1000"
+        self.assertFalse(self.result())
+
+    def test_requires_paired_motion_and_shader_use(self):
+        for frame in self.session.frames.values():
+            frame["lines"][0]["motion"]["i"] = 9
+        self.assertFalse(self.result())
+        for frame in self.session.frames.values():
+            frame["lines"][0]["motion"]["i"] = 8
+        self.listing.write_text("", encoding="utf-8")
+        self.assertFalse(self.result())
+
+    def test_conflicting_camera(self):
+        self.session.frames[0]["passes"][0]["draws"][1]["_binds"][0]["bo"] = 80
+        camera = self.result()["camera"]
+        self.assertEqual((camera["status"], camera["rejected"]), ("candidate", {"conflict": 1}))
+
+    def test_mismatched_jitter_and_missing_frame(self):
+        self.session.frames[2]["lines"][0]["jitter"][0] += .01
+        result = self.result()
+        self.assertEqual(result["camera"]["rejected"], {"unmatched": 1})
+        self.assertEqual(result["jitter"]["status"], "candidate")
+        del self.session.frames[2]
+        self.assertIsNone(self.result()["jitter"]["additional_period"])
+
+    def test_dirty_or_static_data_never_validates_camera(self):
+        self.assertEqual(self.result(clean=False)["camera"]["status"], "candidate")
+        self.session.phase.clear()
+        self.assertEqual(self.result()["camera"]["status"], "candidate")
+
+    def test_invalid_matrix_and_zero_extent(self):
+        self.assertIsNone(dlssmap._decode_clip([float("nan")]*16, 960, 540))
+        self.assertIsNone(dlssmap._clip_samples((0, 0), (0, 0), (960, 540), (0, 720)))
 
 
 class Pieces(unittest.TestCase):

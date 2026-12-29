@@ -280,7 +280,11 @@ void vk_drawdiff_next_frame(uint64_t present) {
     }
 }
 
+static void s48_stop(void);
 void vk_drawdiff_stop(void) {
+    // The core's shutdown hook from nvnh_vk_archive_shutdown runs after
+    // DrainHostWork and before the owner releases the borrowed device.
+    s48_stop();
     __atomic_store_n(&vk_drawdiff_frame, UINT64_MAX, __ATOMIC_RELEASE);
     __atomic_store_n(&vk_drawdiff_configured, 0, __ATOMIC_RELEASE);
     dd_session_end(DD_NVN);
@@ -553,7 +557,13 @@ static inline const pool_slot *pool_slot_of(const vkpool_t *p) {
     return (const pool_slot *)p; // pool is the first member
 }
 
+// Virtual-to-physical runs from the currently bound global address table.
+// Protected by g_gmem_mu and retained only by the costed replay policy.
+static uint64_t (*g_mirror_runs)[3];
+static int g_mirror_nruns = -1;
+
 static void pool_storage_free(void) {
+    free(g_mirror_runs);
     for (int i = 0; i < g_pool_blocks_used; ++i) free(g_pool_blocks[i]);
     free(g_pool_ord);
     free(g_pool_pmax_hi);
@@ -658,6 +668,19 @@ static void pool_unlock(void) {
     else __atomic_fetch_sub(&g_pl_state, 1, __ATOMIC_RELEASE);
 }
 static uint32_t g_pool_gen;   // bumped under the write lock when a pool is added or removed: vk_pool_of's per-thread cache holds while it is unchanged
+// Pool changes with a known address interval can be checked against an
+// already gathered input. Bulk changes have no entry and always invalidate.
+// Writers hold the pool write lock. Never nest it with the vpool lock.
+typedef struct { uint64_t lo, hi; uint32_t after; } input_pool_edit;
+static input_pool_edit input_pool_edits[64];
+static void pool_range_changed(const vkpool_t *p) {
+    if (nvnh_re_engine_replay()) {
+        const uint32_t next = __atomic_load_n(&g_pool_gen, __ATOMIC_RELAXED) + 1;
+        input_pool_edits[next % 64] = (input_pool_edit){p->lo, p->hi, next};
+    }
+    __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+}
+
 // Pool indices by lo, updated under the write lock whenever a pool is added or removed: vk_pool_of searches it. A linear scan behind the per-thread
 // cache was 18% of the profiler's samples of Super Mario Bros. Wonder's replay in its first level (a draw looks up more pools than the cache holds); with the
 // search its world map's replay took 4.2 ms a frame instead of 4.6-4.9
@@ -768,6 +791,7 @@ static int g_s48_n; static uint64_t g_s48_bytes, g_s48_binds, g_s48_alone;
 // range (s48_mem, every caller); pool_release takes back a chunk's (s48_unref). Only the memory pressure check (nvn2_pressure) frees ranges no buffer holds
 // (s48_free_idle), so steady play keeps today's behaviour: a released chunk made again binds into its range with no new import. Buffers bound otherwise (s29's sparse
 // pieces, chunks dropped by other paths) are never taken back, so their ranges stay. Switch 1 never frees a range, as before
+static uint64_t g_cur_frame;
 static int g_s48_last;   // the range s48_mem used last (s48_bind)
 static uint64_t g_rel_owned;   // NVN2 pressure: bytes of released chunks that had memory of their own (pool_release)
 static uint64_t g_s48_freed, g_s48_freed_n, g_s48_reimp;   // ranges freed (bytes, count); ranges imported again after a free
@@ -786,8 +810,14 @@ static void s48_dump(void) {
         VKLOG("NVN2 s48 range %#llx +%llu MB: count %d, pool chunks %u (%.1f MB), sparse bridges %u%s", (unsigned long long)g_s48[k].lo, (unsigned long long)((g_s48[k].hi - g_s48[k].lo) >> 20),
               g_s48[k].nb, nchunk[k], live[k] / 1048576.0, nbr[k], g_s48[k].nb != (int)(nchunk[k] + nbr[k]) ? " (the count differs: holders not in the pool table)" : ""); }
 }
+#if defined(DM_NXN1X)
+static uint64_t s48_cancel(void);
+#endif
 static uint64_t s48_free_idle(int maxn) {
     uint64_t got = 0;
+#if defined(DM_NXN1X)
+    if (maxn > 0) got = s48_cancel();
+#endif
     for (int k = 0; k < g_s48_n && maxn > 0; k++) {
         if (g_s48[k].nb || g_s48[k].bad || !g_s48[k].mem) continue;
         vk_defer_free_buffer(VK_NULL_HANDLE, g_s48[k].mem);
@@ -823,8 +853,136 @@ static uint64_t s48_blk(void) {
     return b;
 }
 static int s48_sparse_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_S48_SPARSE"); on = !e || !*e || atoi(e) != 0; } return on; }
+static const char *s48_import(uint64_t lo, uint64_t hi, uint32_t bits, uint32_t *type, VkDeviceMemory *imported) {
+    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (NVNH_HOST_PROPERTIES((PFN_vkGetMemoryHostPointerPropertiesEXT)V.get_host_ptr_props, V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp) || !hp.memoryTypeBits) return "no host pointer properties";
+    else if ((*type = vk_mem_type(hp.memoryTypeBits & bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)) == UINT32_MAX) return "no memory type";
+    else {
+        VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, V.has_bda ? &g_pool_af : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo};
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, hi - lo, *type};
+        if (vkAllocateMemory(V.dev, &ai, NULL, imported)) return "the driver refused it";
+    }
+    return NULL;
+}
+#if defined(DM_NXN1X)
+// Only the pool writer can start, take or retire a request. The worker
+// imports private memory on the stable backing view, never a guest VA. It
+// does not bind a buffer, modify the registry, or acquire the pool lock.
+static struct {
+    pthread_t thread;
+    int live, stopped;
+    _Atomic int done;
+    uint64_t lo, hi, base, session, last_lo, last_base, last_frame;
+    uint32_t bits, type;
+    VkDeviceMemory mem;
+} g_s48_next;
+
+static int s48_same_view(uint64_t lo, uint64_t hi, uint64_t base);
+static void *s48_worker(void *arg) {
+    (void)arg;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (s48_same_view(g_s48_next.lo, g_s48_next.hi, g_s48_next.base) &&
+        !s48_import(g_s48_next.lo, g_s48_next.hi, g_s48_next.bits, &g_s48_next.type, &mem))
+        g_s48_next.mem = mem;
+    atomic_store_explicit(&g_s48_next.done, 1, memory_order_release);
+    return NULL;
+}
+
+static int s48_same_view(uint64_t lo, uint64_t hi, uint64_t base) {
+    MEMORY_BASIC_INFORMATION v;
+    return base && lo >= base && hi > lo && VirtualQuery((void *)(uintptr_t)lo, &v, sizeof v) &&
+        (uint64_t)(uintptr_t)v.AllocationBase == base && v.State == MEM_COMMIT &&
+        v.Protect == PAGE_READWRITE && hi - (uint64_t)(uintptr_t)v.BaseAddress <= v.RegionSize;
+}
+
+static void s48_join(void) {
+    if (pthread_join(g_s48_next.thread, NULL)) die("[vk] cannot join backing import");
+    g_s48_next.live = 0;
+}
+static uint64_t s48_cancel(void) {
+    g_s48_next.last_base = 0;
+    if (!g_s48_next.live) return 0;
+    s48_join();
+    if (!g_s48_next.mem) return 0;
+    vkFreeMemory(V.dev, g_s48_next.mem, NULL);
+    g_s48_next.mem = VK_NULL_HANDLE;
+    return g_s48_next.hi - g_s48_next.lo;
+}
+static void s48_stop(void) {
+    if (!V.dev || !vk_is_n1x()) return;
+    pool_wrlock();
+    g_s48_next.stopped = 1;
+    s48_cancel();
+    pool_unlock();
+}
+static int s48_take(uint64_t lo, uint64_t hi, uint64_t base, uint32_t bits,
+                    uint32_t *type, VkDeviceMemory *imported) {
+    if (!g_s48_next.live) return 0;
+    if (lo != g_s48_next.lo || hi != g_s48_next.hi || base != g_s48_next.base ||
+        bits != g_s48_next.bits || g_s48_next.session != nvnh_title_session()) {
+        // A disjoint miss need not wait. Overlaps must retire first.
+        if ((lo < g_s48_next.hi && hi > g_s48_next.lo) ||
+            atomic_load_explicit(&g_s48_next.done, memory_order_acquire)) s48_cancel();
+        return 0;
+    }
+    s48_join();
+    if (!g_s48_next.mem) return 0;  // retry the normal request on refusal
+    *type = g_s48_next.type;
+    *imported = g_s48_next.mem;
+    g_s48_next.mem = VK_NULL_HANDLE;
+    return 1;
+}
+static int s48_has_budget(uint64_t bytes);
+// The prediction must still resolve to the same allocation on demand.
+// MemoryRegionInfo (as in nvnh_range_views) gets its base without walking
+// the page protection runs of the backing. Preserve the original fallback.
+static uint64_t s48_view_base(const void *p) {
+    const uint64_t a = (uint64_t)(uintptr_t)p;
+    if (g_s48_next.live && a >= g_s48_next.lo && a < g_s48_next.hi) {
+        typedef BOOL (WINAPI *query_fn)(HANDLE, const void *, WIN32_MEMORY_INFORMATION_CLASS, void *, SIZE_T, PSIZE_T);
+        HMODULE m = GetModuleHandleW(L"kernelbase.dll");
+        query_fn query = m ? (query_fn)(void *)GetProcAddress(m, "QueryVirtualMemoryInformation") : NULL;
+        WIN32_MEMORY_REGION_INFORMATION r;
+        if (query && query(GetCurrentProcess(), p, MemoryRegionInfo, &r, sizeof r, NULL))
+            return (uint64_t)(uintptr_t)r.AllocationBase;
+    }
+    MEMORY_BASIC_INFORMATION v;
+    return VirtualQuery(p, &v, sizeof v) ? (uint64_t)(uintptr_t)v.AllocationBase : 0;
+}
+static void s48_prepare(int k, uint32_t bits, uint64_t base) {
+    if (!base || g_s48_next.stopped || !dm_sdk_ounce() ||
+        !vk_is_n1x() || !nvnh_re_engine_replay()) return;
+    const uint64_t b = s48_blk(), lo = g_s48[k].lo, hi = g_s48[k].hi;
+    if (!b || b > (128ull << 20) || hi - lo != b || (lo - base) % b) return;
+    // A same-frame burst leaves no useful lead time. Reuse the allocation
+    // identity s48_mem already queried, even when the prediction misses.
+    const uint64_t frame = __atomic_load_n(&g_cur_frame, __ATOMIC_RELAXED);
+    const uint64_t prev = g_s48_next.last_base == base && g_s48_next.last_frame < frame &&
+        g_s48_next.session == nvnh_title_session() ? g_s48_next.last_lo : lo;
+    if (g_s48_next.live) return;
+    g_s48_next.session = nvnh_title_session();
+    g_s48_next.last_frame = frame;
+    g_s48_next.last_base = base;
+    g_s48_next.last_lo = lo;
+    if (prev != hi && prev + b != lo) return;
+    const uint64_t next = prev == hi ? lo - b : hi;
+    if (next < base || next + b <= next || (V.host_align && ((next | b) & (V.host_align - 1)))) return;
+    uint64_t cut;
+    if (nvnh_range_views((void *)(uintptr_t)(next < lo ? next : lo), b * 2, &cut, 1)) return;
+    for (int j = 0; j < g_s48_n; ++j)
+        if (next < g_s48[j].hi && next + b > g_s48[j].lo) return;
+    if (!s48_has_budget(b)) return;
+    g_s48_next.lo = next;
+    g_s48_next.hi = next + b;
+    g_s48_next.base = base;
+    g_s48_next.bits = bits;
+    g_s48_next.mem = VK_NULL_HANDLE;
+    atomic_store_explicit(&g_s48_next.done, 0, memory_order_relaxed);
+    g_s48_next.live = !pthread_create(&g_s48_next.thread, NULL, s48_worker, NULL);
+}
+#endif
 // [al, al + size) of the backing in an imported range: its memory and offset there. 0 = got; the range is imported here when none holds it yet
-static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align, VkDeviceMemory *mem, VkDeviceSize *off) {
+static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align, VkDeviceMemory *mem, VkDeviceSize *off, uint64_t *bound_base) {
     const uint64_t B = s48_blk(); if (!B || !size || !V.has_host_import || !V.get_host_ptr_props) return -1;
     const uint64_t a = (uint64_t)(uintptr_t)al, e = a + size;
     int k = 0; while (k < g_s48_n && !(a >= g_s48[k].lo && e <= g_s48[k].hi)) k++;
@@ -832,9 +990,13 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
         // Keep block boundaries at fixed offsets in the backing view. Rounding
         // the process address can split a later buffer across two live imports
         // just because Windows mapped the same backing at a different address.
+#if defined(DM_NXN1X)
+        const uint64_t base = s48_view_base(al);
+#else
         MEMORY_BASIC_INFORMATION view;
         const uint64_t base = VirtualQuery(al, &view, sizeof view)
                                   ? (uint64_t)(uintptr_t)view.AllocationBase : 0;
+#endif
         const uint64_t mask = B - 1;
         uint64_t lo = a - ((a - base) & mask), hi = e + ((base - e) & mask), cut[1];
         // Trim optional padding, never the requested bytes. A partial block
@@ -866,17 +1028,14 @@ static int s48_mem(uint8_t *al, uint64_t size, uint32_t bits, VkDeviceSize align
         const char *why = NULL; uint64_t t0 = s47_ns(); uint32_t type = UINT32_MAX;
         const int depth = pool_import_leave();
         VkDeviceMemory imported = VK_NULL_HANDLE;
-        VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-        if (NVNH_HOST_PROPERTIES((PFN_vkGetMemoryHostPointerPropertiesEXT)V.get_host_ptr_props, V.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo, &hp) || !hp.memoryTypeBits) why = "no host pointer properties";
-        else if ((type = vk_mem_type(hp.memoryTypeBits & bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)) == UINT32_MAX) why = "no memory type";
-        else {
-            VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, V.has_bda ? &g_pool_af : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)lo};
-            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, hi - lo, type};
-            if (vkAllocateMemory(V.dev, &ai, NULL, &imported)) why = "the driver refused it";
-        }
+#if defined(DM_NXN1X)
+        if (!s48_take(lo, hi, base, bits, &type, &imported))
+#endif
+            why = s48_import(lo, hi, bits, &type, &imported);
         pool_import_return(depth);
         g_s48[k].lo = lo; g_s48[k].hi = hi; g_s48[k].mem = VK_NULL_HANDLE; g_s48[k].type = 0; g_s48[k].bad = 1; g_s48[k].nb = 0; if (k == g_s48_n) g_s48_n++;   // (bad until imported: a refusal is remembered)
         if (!why) {
+            if (bound_base) *bound_base = base;
             g_s48[k].mem = imported;
             g_s48[k].bad = 0; g_s48[k].type = type; g_s48_bytes += hi - lo;
             for (unsigned q = 0; q < 64 && q < g_s48_gone_i; q++) if (g_s48_gone[q] == lo) {   // NVN2: a range the pressure check freed, imported again
@@ -905,10 +1064,14 @@ static int s48_bind(vkpool_t *p, uint8_t *al, uint64_t size) {
     VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m; VkDeviceSize o;
     if (vkCreateBuffer(V.dev, &bi, NULL, &b)) return -1;
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b, &req);
-    if (s48_mem(al, req.size > size ? req.size : size, req.memoryTypeBits, req.alignment, &m, &o)) { vkDestroyBuffer(V.dev, b, NULL); return -1; }
+    uint64_t bound_base = 0;
+    if (s48_mem(al, req.size > size ? req.size : size, req.memoryTypeBits, req.alignment, &m, &o, &bound_base)) { vkDestroyBuffer(V.dev, b, NULL); return -1; }
     const int k = g_s48_last;
     if (vkBindBufferMemory(V.dev, b, m, o)) { g_s48[k].nb--; vkDestroyBuffer(V.dev, b, NULL); return -1; }
     p->buf = b; p->mem = VK_NULL_HANDLE; p->zero_copy = 1; p->s48 = k + 1; pool_gpu_addr(p);
+#if defined(DM_NXN1X)
+    s48_prepare(k, req.memoryTypeBits, bound_base);
+#endif
     return 0;
 }
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
@@ -1098,7 +1261,7 @@ static int sparse_bridge(vkpool_t *p, uint64_t lo, uint64_t hi) {
         VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, V.has_bda ? &g_pool_af : NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, at[k]};
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, n[k], type};
         if (type == UINT32_MAX) { rc = -14; step = "no memory type both the piece and the sparse buffer take"; }
-        else if (s48_sparse_on() && !s48_mem(at[k], n[k], req.memoryTypeBits, req.alignment, &m48[k], &o48[k])) { m[k] = m48[k]; r48[k] = g_s48_last; }   // s48
+        else if (s48_sparse_on() && !s48_mem(at[k], n[k], req.memoryTypeBits, req.alignment, &m48[k], &o48[k], NULL)) { m[k] = m48[k]; r48[k] = g_s48_last; }   // s48
         else if (vkAllocateMemory(V.dev, &ai, NULL, &m[k])) { m[k] = VK_NULL_HANDLE; rc = -15; step = "importing a piece"; }
     }
     if (!rc) {
@@ -1422,7 +1585,27 @@ static uint64_t pool_release(uint64_t want, uint64_t idle, int now) {   // now: 
 // HWAoI 11-15 ran out of device memory after 759 s ("FATAL vkAllocateMemory ... failed: -2", Windows event 0xc0000409) with 2358 MB of pools imported and 1305 MB of textures
 static void vk_slot_stats(uint64_t o[8]);   // (below, with the submission slots)
 static uint64_t g_press_n;   // NVN2 pressure trims (nvn2_pressure)
-static int g_scr_squeeze;    // NVN2 pressure: recycles that trim scratch down to its floor (scratch_trim)
+// Both the heap monitor and an allocation retry can request a trim.
+// Only the submission owner consumes it, after the physical slot's fence.
+static _Atomic uint64_t g_scr_pressure_epoch;
+static int nslot_on(void);
+static _Atomic int g_scr_squeeze;
+// The heap monitor and slot recycle run on the submission owner. An
+// allocation failure from any thread still requests the full emergency
+// trim via g_scr_pressure_epoch, independently of this soft target.
+static uint64_t g_scr_shortfall;
+static void scratch_budget(uint64_t bytes) {
+    g_scr_shortfall = bytes;
+}
+static void scratch_request_trim(void) {
+#if defined(DM_NXN1X)
+    if (!nvnh_re_engine_replay()) {
+        atomic_store_explicit(&g_scr_squeeze, 2 * nslot_on(), memory_order_relaxed);
+        return;
+    }
+#endif
+    atomic_fetch_add_explicit(&g_scr_pressure_epoch, 1, memory_order_relaxed);
+}
 static int nslot_on(void);   // slot12 (the submission slots below)
 static uint64_t pipes_built_now(void);   // (below, after g_vkst's declaration)
 uint64_t g_views_freed;   // image views given to vk_defer_free_view (gfx_vk_tex.c counts those it makes)
@@ -1455,6 +1638,15 @@ static const nvn2_pressure_limits *nvn2_limits(void) {
     pthread_once(&g_nvn2_limits_once, nvn2_limits_init);
     return &g_nvn2_limits;
 }
+#if defined(DM_NXN1X)
+static int s48_has_budget(uint64_t bytes) {
+    const nvn2_pressure_limits *limits = nvn2_limits();
+    uint64_t use, budget;
+    if (!limits->on || !vk_heap_worst(&use, &budget) || !budget) return 0;
+    const uint64_t limit = budget / 100 * (uint64_t)limits->lo;
+    return use < limit && bytes < limit - use;
+}
+#endif
 uint64_t vk_nvn2_memory_need(uint64_t extra) {
     uint64_t use, budget;
     if (!dm_sdk_ounce()) return 0;
@@ -1563,6 +1755,7 @@ static void nvn2_pressure(void) {
     g_nvn2_heap_pct = (int)(use * 100 / bud);
     { static uint64_t heap_t; if (use * 100 >= bud * 85ull && now - heap_t >= 5000000000ull) { heap_t = now;   // NVN2 (11-16): the climb, every 5 s at 85% or more
         VKLOG("NVN2 heap: %.0f of %.0f MB (%.0f%%; trims from %d%% to %d%%, %s)", use / 1048576.0, bud / 1048576.0, 100.0 * (double)use / (double)bud, hi, lo, trimming ? "trimming" : "not trimming"); } }
+    scratch_budget(0);  // a fresh reading supersedes any outstanding shortfall
     if (use * 100 <= bud * (uint64_t)lo) { trimming = 0; return; }
     if (!trimming && use * 100 < bud * (uint64_t)hi) return;
     trimming = 1;
@@ -1580,7 +1773,14 @@ static void nvn2_pressure(void) {
     // completed GPU work and recoverable contents. The return value is physical memory freed.
     const uint64_t img_idle = use * 100 >= bud * 95ull ? 2 : 8;   // completed images only; GPU contents now have lossless backing
     if (freed < want) { uint64_t w = want - freed; b = vk_tex_evict_mem(w < (512ull << 20) ? w : (512ull << 20), img_idle); }
-    if (freed + b < want) g_scr_squeeze = 2 * nslot_on();   // (two recycles of each slot in use; slot12: was 12 for 6 slots)
+    if (freed + b < want) {
+#if defined(DM_NXN1X)
+        if (nvnh_re_engine_replay() && img_idle > 2)
+            scratch_budget(want - freed - b);
+        else
+#endif
+            scratch_request_trim();
+    }
     g_press_n++;
     // NVN2 diagnostic (11-16): what the images take, at the first trim and every 30 s while trimming goes on (Eden's own allocations are not reachable from here: its VMA
     // stats file, vma_stats.json, is written by Eden, not counted in this line)
@@ -1590,7 +1790,7 @@ static void nvn2_pressure(void) {
         VKLOG("[RED] NVN2 memory pressure: heap at %.0f of %.0f MB (%.0f%%, trims from %d%% to %d%%): imported chunks %.1f MB released, %.1f MB of memory freed (s48 ranges %.1f MB in %llu ranges, "
             "chunks alone %.1f MB), idle images %.1f MB reclaimed (idle %llu presents or more)%s (trim %llu)",
             use / 1048576.0, bud / 1048576.0, 100.0 * (double)use / (double)bud, hi, lo, a / 1048576.0, (s48f + own) / 1048576.0, s48f / 1048576.0, (unsigned long long)s48n, own / 1048576.0,
-            b / 1048576.0, (unsigned long long)img_idle, g_scr_squeeze ? ", scratch to its floor" : "", (unsigned long long)g_press_n); }
+            b / 1048576.0, (unsigned long long)img_idle, g_scr_shortfall ? ", scratch to low watermark" : freed + b < want ? ", scratch to its floor" : "", (unsigned long long)g_press_n); }
 }
 // NVN2 (11-16, MKW: vkBeginCommandBuffer and the scratch block's vkAllocateMemory refused with -2 between two pressure checks, and the host ended at its VKCHK): a host
 // allocation or command buffer begin refused for memory (-1 / -2) on a Switch 2 boot first trims at once, in the critical mode: recoverable images by the 2-present
@@ -1607,7 +1807,7 @@ static uint64_t nvn2_emergency(const char *site, VkResult rc) {
         own = g_rel_owned - w0; s48f = s48_free_idle(S48_MAXR); s48n = g_s48_freed_n - n0;
         pool_unlock(); pooled = 1;
     }
-    g_scr_squeeze = 2 * nslot_on();   // slot12: two recycles of each slot in use
+    scratch_request_trim();
     VKLOG("[RED] NVN2 memory: %s refused (%d): critical trim at once: image memory %.1f MB reclaimed (2 presents), s48 ranges %.1f MB in %llu ranges, imported chunks %.1f MB released "
           "(%.1f MB of their own memory)%s, scratch to its floor; trying once more", site, (int)rc, img / 1048576.0, s48f / 1048576.0, (unsigned long long)s48n, a / 1048576.0,
           own / 1048576.0, pooled ? "" : " (pool parts skipped: a pool read lock held here)");
@@ -1616,14 +1816,16 @@ static uint64_t nvn2_emergency(const char *site, VkResult rc) {
 static int nvn2_mem_err(VkResult r) { return (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) && dm_sdk_ounce(); }
 // vkBeginCommandBuffer with one retry. A begin that failed leaves the command buffer in no defined recording state, so it is reset first: the slots' pools are made with
 // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT (slots_init), which makes vkResetCommandBuffer valid, and the buffer is not pending (it was being begun)
-static VkResult nvn2_begin(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi, const char *site) {
-    VkResult r = vkBeginCommandBuffer(cb, bi);
+static VkResult nvn2_begin_result(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi, const char *site, VkResult r) {
     if (!nvn2_mem_err(r)) return r;
     nvn2_emergency(site, r);
     vkResetCommandBuffer(cb, 0);
     r = vkBeginCommandBuffer(cb, bi);
     VKLOG("%sNVN2 memory: %s after the critical trim: %d", r ? "[RED] " : "", site, (int)r);
     return r;
+}
+static VkResult nvn2_begin(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi, const char *site) {
+    return nvn2_begin_result(cb, bi, site, vkBeginCommandBuffer(cb, bi));
 }
 static VkResult nvn2_alloc(const VkMemoryAllocateInfo *ai, VkDeviceMemory *m, const char *site) {
     VkResult r = vkAllocateMemory(V.dev, ai, NULL, m);
@@ -2228,7 +2430,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; p->serial = ++g_pool_ser;
     g_reg_bytes += size;
     if (!pool_lazy()) pool_make(p, 0);
-    g_npool++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+    g_npool++; pool_ord_make(); pool_range_changed(p);
     pool_unlock();
     if (pool_lazy()) { static int nlog; if (nlog++ < 24) VKLOG("memory pool %p +%#llx: registered, its GPU buffer made at its first GPU use (r77; %.1f MB in pools)", mem, (unsigned long long)size, g_reg_bytes / 1048576.0); }
 }
@@ -2323,7 +2525,7 @@ void mtl_pool_del(const void *mem) {
             if (p.zero_copy) g_zc_bytes -= p.hi - p.lo;
             else g_cp_bytes -= p.hi - p.lo;
         }
-        __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        pool_range_changed(&p);
         if (p.s48) s48_unref(p.s48 - 1);   // NVN2 (11-16): a finalized pool's chunks gave nothing back, so their ranges stayed held (MKW: 1536 MB of ranges, 267 MB
         if (p.s48b) s48_unref(p.s48b - 1); //  of chunks). Only nvn2_pressure frees a range (s48_free_idle), so Switch 1 keeps every range as before
         pool_unlock();
@@ -2440,7 +2642,7 @@ static vkpool_t *bridge_make_0(uint64_t addr, uint64_t len, int *neg) {
         vkpool_t *b = pool_next_slot();
         b->lo = lo; b->hi = hi; b->base = p->base; b->end = p->end; b->flags = p->flags; b->bridge = 1;   // (s29: made again as a bridge after a release)
         g_bridging = 1; pool_make(b, 1); g_bridging = 0;
-        g_npool++; g_nbridge++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        g_npool++; g_nbridge++; pool_ord_make(); pool_range_changed(b);
         static int nl; if (nl++ < 16) VKLOG("s13: range %#llx +%#llx crosses two mapped views of memory pool %p: a bridge %#llx +%#llx made for it, %s (%d bridges)",   // s30c: says which
             (unsigned long long)addr, (unsigned long long)len, (void *)(uintptr_t)b->base, (unsigned long long)lo, (unsigned long long)(hi - lo),
             b->mem2 ? "a sparse buffer (not copied)" : !b->buf ? "not made yet" : b->zero_copy ? "zero-copy" : "copied", g_nbridge);
@@ -2474,7 +2676,7 @@ vkpool_t *vk_pool_of(uint64_t addr, uint64_t len) {
         int ok = 0;
         pool_wrlock();
         { uint64_t ser = r->serial;
-            if (pool_slot_of(r)->index < g_npool && r->serial == ser && addr >= r->lo && addr + len <= r->hi) { ok = 1; if (!r->buf && r->retry <= g_nsubs) { pool_make(r, 1); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE); }
+            if (pool_slot_of(r)->index < g_npool && r->serial == ser && addr >= r->lo && addr + len <= r->hi) { ok = 1; if (!r->buf && r->retry <= g_nsubs) { pool_make(r, 1); pool_range_changed(r); }
                 // s10/s11: over memory other pools share, the best-ranked one holding the range that has a buffer (the pool made at this use may rank below
                 // another: a per-view chunk refused too)
                 if (pool_slot_of(r)->overlaps) for (int i = 0; i < g_npool; i++) { vkpool_t *q = pool_at(i);
@@ -2521,6 +2723,34 @@ static uint64_t drawdiff_report_location(uint64_t address, uint64_t bytes) {
 extern uint64_t nvn_sparse_gen(void);
 extern int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max);
 uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE); }   // pools added or removed (gfx_vk_exec.c's descriptor set memo: vk_pool_of's results hold while it is unchanged)
+int vk_input_pools_stable(uint32_t since, uint32_t now, uint64_t addr, uint64_t bytes) {
+    extern uint64_t nvn_vpool_phys(uint64_t, uint64_t *);
+    input_pool_edit edits[64];
+    if (!nvnh_re_engine_replay() || since >= now || now - since > 64 ||
+        !addr || !bytes || bytes > UINT64_MAX - addr) return 0;
+    pool_rdlock();
+    int ok = vk_pool_gen() == now;
+    for (uint32_t k = 0; ok && k < now - since; ++k) {
+        uint32_t id = since + 1 + k;
+        edits[k] = input_pool_edits[id % 64];
+        ok = edits[k].after == id && edits[k].lo < edits[k].hi &&
+             (edits[k].hi <= addr || addr + bytes <= edits[k].lo);
+    }
+    pool_unlock();
+    if (!ok) return 0;
+    while (bytes) {
+        uint64_t n = 0, physical = nvn_vpool_phys(addr, &n);
+        if (!physical || !n) return 0;
+        if (n > bytes) n = bytes;
+        if (n > UINT64_MAX - physical) return 0;
+        for (uint32_t k = 0; k < now - since; ++k)
+            if (physical < edits[k].hi && edits[k].lo < physical + n) return 0;
+        bytes -= n;
+        addr += n;
+    }
+    return vk_pool_gen() == now;
+}
+
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     uint64_t want = len ? len : 1;
     vkpool_t *p = vk_pool_of(addr, want);
@@ -2731,6 +2961,8 @@ static int gmem_map_locked(VkBuffer *buf, VkDeviceSize *size) {
         *size = g_gmem_bytes;
         return 1;
     }
+    uint64_t (*mirror_runs)[3] = NULL;
+    int mirror_nruns = -1;
     int nv_added = 0, capacity = 0, nents = 0;
     gmem_ent_t *ents = NULL;
     // A sparse run may itself cross several imports. Size the two lists
@@ -2760,7 +2992,12 @@ static int gmem_map_locked(VkBuffer *buf, VkDeviceSize *size) {
                 off += step;
             }
         }
-        free(runs);
+        if (nvnh_costed_dispatch()) {
+            mirror_runs = runs;
+            mirror_nruns = nruns;
+        } else {
+            free(runs);
+        }
     }
     pool_rdlock();
     // Use the sparse generation from before the snapshot. A concurrent remap
@@ -2779,6 +3016,7 @@ static int gmem_map_locked(VkBuffer *buf, VkDeviceSize *size) {
     const VkDeviceSize bytes = (VkDeviceSize)(n < N ? N : n) * E;
     if (bytes > V.props.limits.maxStorageBufferRange) {
         VKLOG("GPU pool table exceeds the storage buffer range (%llu bytes)", (unsigned long long)bytes);
+        free(mirror_runs);
         free(ents);
         return 0;
     }
@@ -2847,6 +3085,9 @@ static int gmem_map_locked(VkBuffer *buf, VkDeviceSize *size) {
         }
     }
     free(ents);
+    free(g_mirror_runs);
+    g_mirror_runs = mirror_runs;
+    g_mirror_nruns = mirror_nruns;
     g_gmem_bytes = *size;
     if (g_gmem_buf) vk_defer_free_buffer(g_gmem_buf, g_gmem_mem);
     g_gmem_buf = b; g_gmem_mem = m; g_gmem_gen = gen; g_gmem_rebuilds++;
@@ -2855,6 +3096,51 @@ static int gmem_map_locked(VkBuffer *buf, VkDeviceSize *size) {
           VKLOG("raw global memory: pool table of %d ranges (%d virtual-pool runs; pool gen %u, sparse gen %u)", n - 1, nv_added, (unsigned)((gen - 1) >> 32), (unsigned)((gen - 1) & 0xffffffffu)); }
     *buf = b; return 1;
 }
+// Caller holds the mirror write lock. Include overlapping registrations,
+// even if the first address is in a gap or an earlier pool claims the page.
+static void gmem_visit_mirrors(uint64_t lo, uint64_t hi,
+                               void (*mark)(vkpool_t *, uint64_t, uint64_t)) {
+    int left = 0, right = g_npool;
+    while (left < right) {
+        const int mid = left + (right - left) / 2;
+        if (g_pool_pmax_hi[mid] <= lo) left = mid + 1;
+        else right = mid;
+    }
+    for (int i = left; i < g_npool; ++i) {
+        vkpool_t *p = pool_at(g_pool_ord[i]);
+        if (p->lo >= hi) break;
+        if (!p->zero_copy || p->bridge || p->hi <= lo) continue;
+        const uint64_t a = lo > p->lo ? lo : p->lo;
+        mark(p, a, (hi < p->hi ? hi : p->hi) - a);
+    }
+}
+
+// Match the exact sparse snapshot used to build the shader's address table.
+// Never wait for a table rebuild while holding the mirror lock.
+int vk_gmem_mirror_writes(VkBuffer table, const uint64_t *bases, unsigned count, uint64_t bytes,
+                          void (*mark)(vkpool_t *, uint64_t, uint64_t)) {
+    if (pthread_mutex_trylock(&g_gmem_mu)) return 0;
+    const int ok = table && table == g_gmem_buf && g_mirror_nruns >= 0;
+    if (ok) {
+        pool_rdlock();
+        for (unsigned k = 0; k < count; ++k) {
+            const uint64_t a = bases[k], end = a + bytes;
+            gmem_visit_mirrors(a, end, mark);
+            for (int j = 0; j < g_mirror_nruns; ++j) {
+                const uint64_t *r = g_mirror_runs[j];
+                if (r[0] >= end || a >= r[1]) continue;
+                const uint64_t lo = a > r[0] ? a : r[0];
+                const uint64_t hi = end < r[1] ? end : r[1];
+                const uint64_t pa = r[2] + (lo - r[0]);
+                gmem_visit_mirrors(pa, pa + (hi - lo), mark);
+            }
+        }
+        pool_unlock();
+    }
+    pthread_mutex_unlock(&g_gmem_mu);
+    return ok;
+}
+
 int vk_gmem_map(VkBuffer *buf, VkDeviceSize *size) {
     // Check the generation under the same lock that publishes its replacement
     // and hands the previous buffer/memory pair to the open submission once.
@@ -3322,8 +3608,10 @@ struct vksub; static void pools_copy_back(const struct vksub *s);
 #define NSLOT 12
 // rptfix: 6 in use by default again (11-21 10:2x: with 12 the GPU results reached the game a frame later and OoT flashed white; at 6 no flash, no slower: the slot wait
 // was the completion thread, which rptfix lightens). DM_VK_NSLOT=12 to test
-static int g_nslot = -1;
-static int nslot_on(void) { if (g_nslot < 0) { const char *e = getenv("DM_VK_NSLOT"); int n = e && *e ? atoi(e) : 6; g_nslot = n < 1 ? 1 : n > NSLOT ? NSLOT : n;
+enum { SLOT_BASE = 6 };
+_Static_assert(2 * SLOT_BASE <= NSLOT, "one reserve per submission slot");
+static int g_nslot = -1, g_slot_fixed;
+static int nslot_on(void) { if (g_nslot < 0) { const char *e = getenv("DM_VK_NSLOT"); g_slot_fixed = e && *e; int n = g_slot_fixed ? atoi(e) : SLOT_BASE; g_nslot = n < 1 ? 1 : n > NSLOT ? NSLOT : n;
     VKLOG("slot12: %d submission slots in use (DM_VK_NSLOT=<1..%d>; 6 as before)", g_nslot, NSLOT); } return g_nslot; }
 int vk_nslot_in_use(void) { return nslot_on(); }
 #define MAIN_CBS 32   // (allocated as used: DM_VK_PASS_SPLIT cuts inside passes as well)
@@ -3369,14 +3657,15 @@ static void occ2_report(uint64_t addr); static void occ2_reset(void); static voi
 static void occ2_resolve(int why); static void occ2_dropped(void); enum { O2R_PASS, O2R_PART, O2R_SUB, O2R_FORCED, O2R_JOIN, O2R_READ, O2R_N };   // occ-s2: resolve points (a pass end after reports, a part's end, the submission's end, forced by a condition, a part's join; occ-s3fast: a pass end or record boundary the plan names, a copy reading a pending word)
 static void occ2_opp(int why); static int occ2_unres_in(uint64_t a, uint64_t n); static void par_out_moved(int at, int d);   // occ-s3fast: a resolve opportunity (no pass open): taken when the plan or a bound says so; a range holding a report word not resolved yet
 #define SCRATCH_BLOCK (8u << 20)
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; } scratch_blk;
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; int transfer_only; } scratch_blk;
 // R3 (parallel recording): what recording allocates per draw/dispatch and a slot rewinds when the GPU has passed it (slot_recycle): scratch blocks (vk_scratch,
 // uniform shadows, driver segments) and descriptor pools (vk_alloc_set). Were fields of struct vksub; each slot has one (ar), the replay thread's. A thread's
 // allocations go to its recording target's arena (g_vk_rt->ar, gfx_vk.h), NULL meaning the current slot's: so far every target's is NULL
 typedef struct vk_arena {
-    VkDescriptorSetLayout sampled_pool_layout; // same lifetime as this arena's descriptor pools
+    VkDescriptorSetLayout sampled_pool_layout[3]; // fragment / compute / vertex layouts live with this arena
     scratch_blk *blk; int nblk, capblk;
-    uint64_t scr_peak; uint32_t scr_age;   // NVN2 scratch_trim: the most this arena used in its recent recycles, recycles since it was set
+    int scr_trimmed;  // normal trim already done for this completed arena
+    uint64_t scr_peak; uint32_t scr_age;   // NVN2 scratch_trim: capacity through the last block needed, recycles since that peak
     VkDescriptorPool *dp; int ndp, capdp, dp_cur;
     uint32_t dp_used[9], dp_sets; int dp_counted;   // what pool dp_cur has given out (vk_alloc_set)
 } vk_arena;
@@ -3435,6 +3724,8 @@ struct vksub {
     VkBuffer atomic_scratch;
     VkDeviceMemory atomic_memory;
     int atomic_used;
+    uint64_t scr_pressure_epoch;
+    unsigned scr_pressure_left;
     vk_arena ar;   // R3 (parallel recording): the slot's scratch blocks and descriptor pools (were blk, nblk, capblk, scr_peak, scr_age, dp, ndp, capdp, dp_cur, dp_used, dp_sets, dp_counted here)
     int no_ts;
     dfree_t *df; int ndf, capdf;
@@ -3866,7 +4157,15 @@ static VkCommandBuffer g_slot_main_cb(void) { return g_vk_rt->cb; }   // R2 (par
 enum { PASSQ = 512 };   // passes (and, 11-04 r22, dispatches) timed per submission; 128 ran out in DK gameplay
 static VkQueryPool g_pq;
 static int g_pass_times_requested;
-int vk_pass_times_active(void) { return g_pq != VK_NULL_HANDLE; }
+// The worker gate and the timestamp writer must agree for the entire replay
+// frame. Completion can lag behind and consumes the submitted query count.
+static unsigned g_pass_interval = 1;
+static uint64_t g_pass_samples;
+static double g_pass_sample_ms;
+int vk_pass_times_active(void) {
+    extern uint64_t g_tex_frame;
+    return g_pq != VK_NULL_HANDLE && (g_pass_interval == 1 || g_tex_frame % g_pass_interval == 0);
+}
 #define VK_TS_DISPATCH 0xC0FFEEu   // pass_meta.fmt of a timed dispatch (gfx_vk_exec.c dispatch): w, h = its group counts, draws = the low 32 bits of the shader key
 #define VK_TS_OCC2 0x0CC2u         // occ-s3fast: pass_meta.fmt of a timed occlusion resolve point (occ2_resolve: its query copies, dispatch, guest copies and barriers)
 static uint64_t g_o2_gpu_ns, g_o2_gpu_n;   // occ-s3fast: the completion thread (atomic adds): GPU time of the timed resolve points (DM_VK_PASS_TIMES=1), how many
@@ -3893,10 +4192,13 @@ static void r138_add(const pass_meta *m, double ms) {
     g_r138_full++;
 }
 static void r138_report(void) {
-    uint64_t nf = g_r138_nf - g_r138_nf0; if (!nf) return;
+    uint64_t nf = g_pass_interval > 1 ? g_pass_samples : g_r138_nf - g_r138_nf0;
+    if (!nf) return;
     static int ix[R138N]; int n = 0; double tot = 0;
     for (int i = 0; i < R138N; i++) if (g_r138[i].n) { int j = n++; while (j > 0 && g_r138[ix[j - 1]].ms < g_r138[i].ms) { ix[j] = ix[j - 1]; j--; } ix[j] = i; tot += g_r138[i].ms; }
-    double busy = (double)(g_gpu_ns - g_r138_gpu0) / 1e6 / (double)nf;
+    double busy = (g_pass_interval > 1 ? g_pass_sample_ms : (double)(g_gpu_ns - g_r138_gpu0) / 1e6) / (double)nf;
+    g_pass_samples = 0;
+    g_pass_sample_ms = 0;
     VKLOG("r138: pass groups (last %llu completed frames, per frame): %d groups, %.2f ms in timed passes, GPU busy %.2f ms, outside timed passes %.2f ms%s", (unsigned long long)nf, n, tot / (double)nf, busy,
           busy - tot / (double)nf, g_r138_full ? " (group table full: some passes not counted)" : "");
     static const char *bn[5] = {"0", "1", "2-99", "100-999", "1000+"};
@@ -3907,7 +4209,8 @@ static void r138_report(void) {
         else VKLOG("r138:   %6.2f ms %6.2f a frame: %ux%u fmt %u, draws %s (%.0f on average)", g->ms / (double)nf, (double)g->n / (double)nf, g->w, g->h, g->fmt, bn[g->b], (double)g->dr / (double)g->n); }
     memset(g_r138, 0, sizeof g_r138); g_r138_full = 0; g_r138_gpu0 = g_gpu_ns; g_r138_nf0 = g_r138_nf;
 }   // by the pass's place in its frame (the completion thread adds)
-static int pass_times_on(void) { return vk_pass_times_active(); }
+// Always reset reused slots and read completed queries even on an unsampled frame.
+static int pass_times_on(void) { return g_pq != VK_NULL_HANDLE; }
 // ootgap (diagnostic, NPARK 11-20, OoT: its submissions' GPU span about 180 ms a frame, the timed passes and dispatches in it about 11 ms): on while DM_VK_PASS_TIMES
 // is (DM_VK_OOTGAP=0 off, read at each submission's start). Per gap between timed passes (before the first, between two, after the last): its GPU time from the pass
 // timestamps (one's end, BOTTOM_OF_PIPE, to the next one's start, TOP_OF_PIPE), the GPU commands recorded into the main command buffer in it (by kind: the s63
@@ -3921,7 +4224,7 @@ typedef struct { int nb, nu, bopen, uopen, skipped; og_mark b[MAIN_CBS], u[MAIN_
 static VkQueryPool g_ogq; static int g_og_on, g_og_inpass;   // g_og_on: this submission is measured; g_og_inpass: a timed pass is open (both the replay thread's)
 static og_gap g_og_gap[NSLOT][PASSQ + 1]; static og_marks g_og[NSLOT];
 void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws) {
-    if (!pass_times_on() || g_cur < 0) return; int *n = &g_npass[g_cur]; if (*n >= PASSQ) return;
+    if (!vk_pass_times_active() || g_cur < 0) return; int *n = &g_npass[g_cur]; if (*n >= PASSQ) return;
     const uint32_t query = (uint32_t)(*n * 2 + end);
     vkCmdWriteTimestamp(g_slot_main_cb(), (end || fmt == VK_TS_SCALE_WRITEBACK) ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_pq, (uint32_t)g_cur * PASSQ * 2 + query);
     g_og_inpass = !end;   // ootgap
@@ -4062,7 +4365,6 @@ static uint64_t g_fence;   // fence of the last commit
 static VkSemaphore g_timeline;
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_done;
-static uint64_t g_cur_frame;
 // F0 milestones are observed lower bounds, not synchronization primitives.
 static _Atomic int g_f0_on = -1;
 static _Atomic uint64_t g_f0_ids, g_f0_errors, g_f0_scope_drops;
@@ -4655,15 +4957,32 @@ static void gpupart_read(int slot, uint64_t frame) {   // the submission complet
     if (!g_ptq || slot < 0) return;
     const double per = V.props.limits.timestampPeriod;
     uint64_t first = 0, last = 0, sum = 0, tail = 0;
-    for (int i = 0; i < g_ptn[slot]; i++) {
+    const int ordered = dm_sdk_ounce() && nvnh_re_engine_replay();
+    uint64_t elapsed[MAIN_CBS];
+    const int count = g_ptn[slot];
+    // A stale timestamp pair may be internally ordered but precede the
+    // first timestamp of this submission. Validate before publishing any
+    // part of the sample. Never turn a backwards clock into unsigned idle.
+    for (int i = 0; i < count; i++) {
         uint64_t t[2];
-        if (vkGetQueryPoolResults(V.dev, g_ptq, ((uint32_t)slot * MAIN_CBS + (uint32_t)i) * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || t[1] <= t[0]) continue;
-        const uint64_t ns = (uint64_t)((double)(t[1] - t[0]) * per);
+        const VkResult rc = vkGetQueryPoolResults(V.dev, g_ptq, ((uint32_t)slot * MAIN_CBS + (uint32_t)i) * 2,
+                                                  2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT);
+        if (ordered && (rc != VK_SUCCESS || t[1] < t[0] || (first && (t[0] < first || t[1] < last)) ||
+                        (g_lq_prev_frame == frame && g_lq_prev_end && t[1] < g_lq_prev_end))) {
+            g_lq_prev_end = 0;
+            return;
+        }
+        if (rc != VK_SUCCESS || t[1] <= t[0]) { elapsed[i] = UINT64_MAX; continue; }
+        elapsed[i] = (uint64_t)((double)(t[1] - t[0]) * per);
+        if (!first) first = t[0];
+        last = t[1];
+    }
+    for (int i = 0; i < count; ++i) {
+        const uint64_t ns = elapsed[i];
+        if (ns == UINT64_MAX) continue;
         g_gpu_pure_ns += ns;
         g_gpu_parts++;
         spike_part(frame, slot, i, ns);
-        if (!first) first = t[0];
-        last = t[1];
         sum += ns;
         tail = ns;
     }
@@ -4699,15 +5018,19 @@ static void slots_init(void) {
     default_on = nvnh_default_pass_times();
 #endif
     g_pass_times_requested = timers && *timers ? atoi(timers) != 0 : default_on;
+    g_pass_interval = (!(timers && *timers) && default_on > 1) ? (unsigned)default_on : 1;
     if (g_pass_times_requested) {
         VkQueryPoolCreateInfo pq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
                                     VK_QUERY_TYPE_TIMESTAMP, NSLOT * PASSQ * 2};
         VkResult result = g_tsq ? vkCreateQueryPool(V.dev, &pq, NULL, &g_pq) : VK_ERROR_FEATURE_NOT_PRESENT;
         if (result != VK_SUCCESS) g_pq = VK_NULL_HANDLE;
         VKLOG("DM_VK_PASS_TIMES=1 (%s): timestamp pool %s, VkResult %d, capacity %u pass pairs/submission",
-              timers && *timers ? "environment" : "HWAoI title default",
+              timers && *timers ? "environment" : "title default",
               g_pq ? "active" : "unavailable", (int)result, (unsigned)PASSQ);
-        if (g_pq) { VkQueryPoolCreateInfo oq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * OGQ};   // ootgap
+        if (g_pq && g_pass_interval > 1)
+            VKLOG("pass timestamps: serial sample every %u presents; other frames eligible for workers", g_pass_interval);
+        // Gap tracing installs additional hooks on the replay command buffer.
+        if (g_pq && g_pass_interval == 1) { VkQueryPoolCreateInfo oq = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, NSLOT * OGQ};   // ootgap
             if (vkCreateQueryPool(V.dev, &oq, NULL, &g_ogq)) g_ogq = VK_NULL_HANDLE;
             VKLOG("ootgap: %s (gaps between timed passes, part boundaries, upload command buffers; DM_VK_OOTGAP=0 off)", g_ogq ? "on" : "off: no query pool"); }
     }
@@ -4746,15 +5069,31 @@ static uint64_t g_ss_slot_ns;   // s15: waited for a free slot
 static void ss_begin(void), ss_begun(void), ss_end(uint64_t c0, uint64_t qs);   // s15 (below, before mtl_sub_commit)
 int rd_on(void); void vk_rd_start(void), vk_rd_mark(int k); extern uint64_t g_rd_ns[64], g_rd_n[64]; extern int g_rdiag;   // replaydiag (gfx_vk_exec.c)
 static uint64_t g_scr_hw;   // the most scratch one submission used (slot_recycle; NVN2 memory report)
-// NVN2 (Switch 2 boots): a slot keeps scratch blocks for the most it used in its last 300 recycles, at least 32 MB; the blocks past that are freed at once (slot_recycle
-// runs once the GPU is past the slot's last submission, so none is in use). HWAoI 11-16 (587 s, out of device memory): 352 MB in 43 blocks, kept after one submission
-// that used 195 MB at 137 s, while the driver's heap stayed at 95-97% of its budget. Blocks are taken first-fit in order, so the first ones stay
+// NVN2: trim only after the fence, retaining the recent first-fit block
+// prefix (at least 32 MiB). Expire old peaks after 300 smaller recycles.
 static uint64_t g_scr_freed, g_scr_freed_n;
-static void scratch_trim(vk_arena *s, uint64_t used) {   // R3 (parallel recording): an arena (was the slot)
-    if (used >= s->scr_peak) { s->scr_peak = used; s->scr_age = 0; } else if (++s->scr_age > 300) { s->scr_peak = used; s->scr_age = 0; }
-    const int pressure = g_scr_squeeze > 0;
-    if (pressure) { g_scr_squeeze--; s->scr_peak = 0; s->scr_age = 0; }   // NVN2 pressure (nvn2_pressure): down to the floor
-    const uint64_t keep = s->scr_peak > (32ull << 20) ? s->scr_peak : (32ull << 20);
+// A borrowed slot can be visited out of order. Each physical slot gets
+// two completed recycles per request, regardless of the number of arenas.
+static int scratch_pressure_recycle(vksub_t *s) {
+    const uint64_t epoch = atomic_load_explicit(&g_scr_pressure_epoch, memory_order_relaxed);
+    if (s->scr_pressure_epoch != epoch) {
+        s->scr_pressure_epoch = epoch;
+        s->scr_pressure_left = 2;
+    }
+    if (!s->scr_pressure_left) return 0;
+    --s->scr_pressure_left;
+    return 1;
+}
+static void scratch_trim(vk_arena *s, uint64_t required, int pressure, int *budgeted) {
+    if (required >= s->scr_peak || ++s->scr_age > 300) {
+        s->scr_peak = required;
+        s->scr_age = 0;
+    }
+    if (pressure) { s->scr_peak = 0; s->scr_age = 0; }   // NVN2 pressure (nvn2_pressure): down to the floor
+    // Do not evict the just-used prefix on ordinary pressure. Across all
+    // arenas of one completed slot spend at most one extra tail block.
+    const uint64_t peak = *budgeted && g_scr_shortfall ? required : s->scr_peak;
+    const uint64_t keep = peak > (32ull << 20) ? peak : (32ull << 20);
     uint64_t have = 0; int k = 0;
     while (k < s->nblk && have < keep) have += s->blk[k++].size;
     if (k >= s->nblk) return;
@@ -4765,6 +5104,11 @@ static void scratch_trim(vk_arena *s, uint64_t used) {   // R3 (parallel recordi
     }
     uint64_t freed = 0; int n = s->nblk - k;
     for (int i = k; i < s->nblk; i++) { vkDestroyBuffer(V.dev, s->blk[i].b, NULL); vkFreeMemory(V.dev, s->blk[i].m, NULL); freed += s->blk[i].size; }
+    if (g_scr_shortfall) {
+        g_scr_shortfall -= freed < g_scr_shortfall ? freed : g_scr_shortfall;
+        *budgeted = 0;
+        if (s->scr_peak > have) s->scr_peak = have;
+    }
     s->nblk = k; g_scr_freed += freed; g_scr_freed_n += (uint64_t)n;
     static int nl; if (nl++ < 8) VKLOG("NVN2 scratch: a slot freed %d blocks (%.1f MB) past its recent need (%.1f MB kept; %.0f MB freed so far)", n, freed / 1048576.0, have / 1048576.0, g_scr_freed / 1048576.0);
 }
@@ -4859,6 +5203,104 @@ void nvn_pwait_leave(int slot) {
     atomic_store(&g_pw[slot].what, NULL); atomic_store(&g_pw[slot].since, 0);
     if (w && t0) { const uint64_t d = now_ns() - t0; if (d >= 500000000ull) VKLOG("[RED] pwait: %s ended after %.2f s (present %llu)", w, d / 1e9, (unsigned long long)g_tex_frame); }
 }
+// Keep the logical ring in submit order. Its previous occupant is the newer
+// fence of the pair, even when it was recorded in the reserve. A pending
+// occupant means the entire logical ring is still in flight (one ordered
+// completion queue). Only borrow submission capacity within one present.
+// Across presents a free buffer can record early, but its first submit
+// still waits on the logical fence. Physical reuse always goes through
+// slot_recycle including copy-back and pool reset. Submission owner only.
+static unsigned g_slot_borrows;
+static int slot_select(int logical, int allow_borrow, uint64_t frame, uint64_t done) {
+    static uint64_t previous_frame[SLOT_BASE];
+    if (g_slot_fixed || logical >= SLOT_BASE) return logical;
+    const int reserve = logical + SLOT_BASE;
+    const int latest = g_slot[reserve].fence > g_slot[logical].fence ? reserve : logical;
+    const int same = previous_frame[logical] == frame;
+    previous_frame[logical] = frame;
+    if (g_slot[latest].fence <= done) return logical;
+    if (!allow_borrow || !frame || !same) return latest;
+    ++g_slot_borrows;
+    return latest == logical ? reserve : logical;
+}
+
+// The physical command pool and the logical submit limit are separate.
+// Snapshot the host-visible dependency at each fence, not at the next
+// frame: later writes must not hide an earlier still-pending copy-back.
+static uint64_t g_slot_host[NSLOT], g_slot_host_tail, g_record_after, g_record_host;
+static void slot_seal_host(const vksub_t *s) {
+    const uint64_t writes = atomic_load(&g_pool_sync_fence);
+    if (writes > g_slot_host_tail) g_slot_host_tail = writes;
+    if (s->npost || s->npce || s->pc_unk || s->nwr || s->wr_over)
+        g_slot_host_tail = s->fence;
+    g_slot_host[g_cur] = g_slot_host_tail;
+}
+
+static int slot_record_ahead(int selected, uint64_t done) {
+    // The last host write can precede the logical limit. Wait only for
+    // that write and for the older physical pool before recording. The
+    // limit still applies to every split and to the final queue submit.
+    const uint64_t fence = g_slot[selected].fence;
+    if (fence <= done || g_slot_host[selected] > fence) return selected;
+    const int other = selected < SLOT_BASE ? selected + SLOT_BASE : selected - SLOT_BASE;
+    if (g_slot[other].fence >= fence) return selected;
+    extern uint64_t nvn_replaying_job(void); extern int g_nvn_fs_skip;
+    if (!g_nvn_fs_skip || !nvn_replaying_job()) return selected; // synchronous snapshots still need completion at begin
+    g_record_host = g_slot_host[selected] > done ? g_slot_host[selected] : 0;
+    // A pending host effect blocks guest input, not the recycled slot's
+    // query commands. When host and submission limits coincide the first
+    // wait covers both, including any early split.
+    g_record_after = g_record_host == fence ? 0 : fence;
+    return other;
+}
+
+static void slot_before_submit(void) {
+    if (!g_record_after) return;
+    if (!mtl_wait(g_record_after, 0)) {
+        const uint64_t start = now_ns();
+        nvf0_scope wait;
+        vk_f0_begin(&wait, NVF0_SLOT_WAIT, 0);
+        nvn_pwait_enter(6, "replay: previous frame before submit");
+        if (!mtl_wait(g_record_after, ~0ull)) die("[vk] previous frame completion timed out");
+        nvn_pwait_leave(6);
+        vk_f0_end(&wait, 0);
+        g_ss_slot_ns += now_ns() - start;
+    }
+    g_record_after = 0;
+}
+
+// The submission owner has no recording jobs yet. While a host write
+// still prevents guest reads, do one already-due trim per completed slot.
+// Never touch an in-flight arena, a movable transfer or a live block. Aging
+// still advances just once per actual recycle, even after many waits.
+static void scratch_trim_waiting(uint64_t host) {
+    for (int i = 0; i < NSLOT; ++i) {
+        const uint64_t done = vk_fence_done();
+        if (done >= host) return;
+        vksub_t *s = &g_slot[i];
+        if (i == g_cur || !s->fence || s->fence > done || s->scr_pressure_left ||
+            s->scr_pressure_epoch != atomic_load_explicit(&g_scr_pressure_epoch, memory_order_relaxed))
+            continue;
+        for (int w = -1; w < g_npar_ctx; ++w) {
+            vk_arena *a = w < 0 ? &s->ar : &g_par[w].slot[i].ar;
+            if (a->scr_trimmed) break;
+            if (a->nblk < 2 || a->blk[a->nblk - 1].used || a->blk[a->nblk - 1].transfer_only) continue;
+            uint64_t prefix = 0, required = 0;
+            for (int j = 0; j < a->nblk - 1; ++j) {
+                prefix += a->blk[j].size;
+                if (a->blk[j].used) required = prefix;
+            }
+            if (prefix < (32ull << 20) ||
+                (!g_scr_shortfall && a->scr_age < 300 && prefix < a->scr_peak)) continue;
+            if (vk_fence_done() >= host) return;
+            int budgeted = g_scr_shortfall != 0;
+            scratch_trim(a, required, 0, &budgeted);
+            a->scr_trimmed = 1;
+            break;
+        }
+    }
+}
+
 static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last submission: free what it held, rewind its allocators
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
     uint64_t w0 = now_ns();
@@ -4869,7 +5311,7 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     if (g_prereset || pc_async()) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);   // stage2c: its pre/post copies are read by its merge (review T10: not reused before)
     pcb_reset(s->pc_st); pcb_reset(s->pc_rb); s->npce = 0;
     { static uint64_t n, ns, mx; uint64_t d = now_ns() - w0; ns += d; g_ss_slot_ns += d; if (d > mx) mx = d;   // r53 measure: the replay waiting for a free submission slot
-      if (!(++n % 2400)) { VKLOG("submission slots: waited %.2f ms a submission for a free slot (max %.1f ms, last 2400)", ns / 2.4e9, mx / 1e6); ns = mx = 0; } }
+      if (!(++n % 2400)) { VKLOG("submission slots: waited %.2f ms a submission for a free slot (max %.1f ms, last 2400), same-frame alternates %u", ns / 2.4e9, mx / 1e6, g_slot_borrows); ns = mx = 0; g_slot_borrows = 0; } }
     if (s->atomic_scratch && !s->atomic_used) {
         vkDestroyBuffer(V.dev, s->atomic_scratch, NULL);
         vkFreeMemory(V.dev, s->atomic_memory, NULL);
@@ -4882,11 +5324,38 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     { // R3 (parallel recording): the slot's arena rewound; S1a: and every worker's arena of this slot, its command pool reset (its primaries reused from the first) and the
       // chunk list emptied. The fence has passed, and a worker records into the open slot only, which this one is not yet: no worker is using them
       const int slot = (int)(s - g_slot); uint64_t su = 0;
+      const int trim = dm_sdk_ounce();
+      int used_pools_only = 0;
+#if defined(DM_NXN1X)
+      used_pools_only = trim && nvnh_re_engine_replay();
+#endif
+      const int pressure = used_pools_only && scratch_pressure_recycle(s);
+      int budgeted = used_pools_only && !pressure && g_scr_shortfall;
       for (int w = -1; w < g_npar_ctx; w++) { vk_arena *const a = w < 0 ? &s->ar : &g_par[w].slot[slot].ar;   // (S1e: the helper context's too)
-        { uint64_t u = 0; for (int i = 0; i < a->nblk; i++) u += a->blk[i].used; su += u;
-          if (dm_sdk_ounce()) scratch_trim(a, u); }
+        // vk_scratch needs a single contiguous fit. Unused tails in earlier
+        // blocks cannot replace the last block used by this submission.
+        uint64_t capacity = 0, required = 0;
+        for (int i = 0; i < a->nblk; i++) {
+            capacity += a->blk[i].size;
+            su += a->blk[i].used;
+            if (!used_pools_only) required += a->blk[i].used;
+            else if (a->blk[i].used) required = capacity;
+        }
+        if (trim && (!a->scr_trimmed || pressure)) {
+            // Other profiles count pressure per arena, not per physical slot.
+            int squeeze = pressure;
+            if (!used_pools_only && atomic_load_explicit(&g_scr_squeeze, memory_order_relaxed) > 0)
+                squeeze = atomic_fetch_sub_explicit(&g_scr_squeeze, 1, memory_order_relaxed) > 0;
+            scratch_trim(a, required, squeeze, &budgeted);
+        }
+        a->scr_trimmed = 0;
         for (int i = 0; i < a->nblk; i++) a->blk[i].used = 0;
-        for (int i = 0; i < a->ndp; i++) vkResetDescriptorPool(V.dev, a->dp[i], 0);
+        // vk_alloc_set visits a prefix, with dp_counted naming its
+        // last pool (-1 on an idle slot). The remaining pools are
+        // still empty from the last time this slot retired them.
+        const int reset_count = used_pools_only && a->dp_counted + 1 < a->ndp
+                                    ? a->dp_counted + 1 : a->ndp;
+        for (int i = 0; i < reset_count; i++) vkResetDescriptorPool(V.dev, a->dp[i], 0);
         a->dp_cur = 0; a->dp_counted = -1;
         if (w >= 0) { vk_par_slot *const ps = &g_par[w].slot[slot]; if (ps->used || ps->sused) { vkResetCommandPool(V.dev, ps->pool, 0); ps->used = 0; ps->sused = 0; } } }
       if (su > g_scr_hw) g_scr_hw = su;   // (NVN2 memory report: the submission's scratch, its workers' included)
@@ -4981,6 +5450,7 @@ void vk_cmd_split(void) {
     // 700 draws (NEO's handheld frames: VK_ERROR_OUT_OF_HOST_MEMORY at vkEndCommandBuffer whatever the draws were, and in one command buffer or several)
     const char *se = getenv("DM_VK_SUBMIT_SPLIT"); int send = !(se && !atoi(se));   // on unless DM_VK_SUBMIT_SPLIT=0
     if (send && !s->cb_err) {
+        slot_before_submit();
         { void vk_rpt_flush(void); vk_rpt_flush(); }   // replay2: the reports recorded so far are in memory before this part reaches the GPU
         // Freeze still-unused copied sources before any part can write guest
         // memory through a different physical alias. Later parts must not read
@@ -5048,8 +5518,9 @@ static inline void par_yield(void) {
     __asm__ volatile("pause");
 #endif
 }
+void vk_name_self(const char *name);
 static void *par_main(void *a) {
-    vk_worker *const w = a; char nm[32]; snprintf(nm, sizeof nm, "dm-vk-rec-%d", w->id); pthread_setname_np(pthread_self(), nm);
+    vk_worker *const w = a; char nm[32]; snprintf(nm, sizeof nm, "dm-vk-rec-%d", w->id); vk_name_self(nm);
     tl_worker = w; g_vk_rt = &w->rt; vk_rec_ctx_bind(w->rec, w->rec_e);   // this thread records with its own contexts and target
     if (g_par_pin) vk_par_pin_self(w->id);   // S1e (parallel recording): on the P-cores (gfx_vk_present.c; DM_VK_PARALLEL_PIN=0 off)
     const uint64_t spin_ns = (uint64_t)(g_par_spin_us > 0 ? g_par_spin_us : 0) * 1000ull;
@@ -5098,6 +5569,47 @@ static void *par_main(void *a) {
     }
     return NULL;
 }
+// Array preparation runs with the upload and sampled-table locks held.
+// Only lend idle workers to a read-only pass. Never wait for a queued
+// recorder here: it may itself be waiting for one of those locks.
+struct sampled_work {
+    void (*scan)(void *);
+    void *data;
+    _Atomic unsigned left;
+};
+static void sampled_help(void *arg) {
+    struct sampled_work *work = arg;
+    work->scan(work->data);
+    atomic_fetch_sub_explicit(&work->left, 1, memory_order_acq_rel);
+}
+
+unsigned vk_par_sampled(unsigned limit, void (*scan)(void *), void *data) {
+    if (!limit || tl_worker || !g_npar) return 0;
+    struct sampled_work work = {scan, data, 0};
+    unsigned n = 0;
+    pthread_mutex_lock(&g_parq_mu);
+    if (g_parq_h == g_parq_t) {
+        for (int i = 0; i < g_npar && n < limit; ++i) {
+            vk_worker *w = &g_par[i];
+            if (w->busy || w->qh != w->qt) continue;
+            w->q[w->qt++ % PAR_Q] = (vk_par_job){sampled_help, &work};
+            ++n;
+        }
+    }
+    if (n) {
+        atomic_store_explicit(&work.left, n, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_parq_avail, n, memory_order_release);
+        if (g_parq_sleepers) pthread_cond_broadcast(&g_parq_cv);
+    }
+    pthread_mutex_unlock(&g_parq_mu);
+    if (n) {
+        scan(data);
+        while (atomic_load_explicit(&work.left, memory_order_acquire)) par_yield();
+    }
+    return n;
+}
+
+
 void vk_par_run(int wi, void (*fn)(void *), void *arg) {
     if (wi < 0) {   // shared dynamic work-stealing queue: any idle worker pulls immediately
         pthread_mutex_lock(&g_parq_mu);
@@ -5353,16 +5865,62 @@ VkBuffer vk_atomic_scratch(VkDeviceSize n) {
     s->atomic_memory = mem;
     return buf;
 }
-void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
+// Only the submission owner can move a block. Every occupied byte range
+// must be a GPU gather or a main-thread packaged upload. Neither
+// keeps a host reference beyond submission. g_done covers the fence,
+// copy-back, callbacks and command resets.
+static int scratch_take_transfer(scratch_blk *dst, VkDeviceSize standard) {
+    const uint64_t done = vk_fence_done();
+    vk_arena *owner = NULL;
+    int index = 0;
+    for (int k = 0; k < NSLOT; ++k) {
+        const vksub_t *slot = &g_slot[k];
+        if (k == g_cur || !slot->fence || slot->fence > done) continue;
+        // Only the owner records retries in the helper. Ordinary workers
+        // keep their own arenas and cannot move a block.
+        for (int helper = 0; helper <= (g_npar_ctx > 0); ++helper) {
+            vk_arena *a = helper ? &g_par[g_npar].slot[k].ar : &g_slot[k].ar;
+            for (int i = a->nblk - 1; i >= 0; --i) {
+                const scratch_blk *b = &a->blk[i];
+                if (!b->transfer_only || b->size < dst->size) continue;
+                // Small gathers share standard blocks. Do not strand an oversized
+                // block in that role. Prefer the smallest fit for a large gather.
+                if (dst->size == standard && b->size != standard) continue;
+                if (owner && b->size >= owner->blk[index].size) continue;
+                owner = a;
+                index = i;
+                if (b->size == dst->size) goto found;
+            }
+        }
+    }
+    if (!owner) return 0;
+found:
+    *dst = owner->blk[index];
+    --owner->nblk;
+    memmove(&owner->blk[index], &owner->blk[index+1],
+            (size_t)(owner->nblk - index) * sizeof *owner->blk);
+    uint64_t prefix = 0;
+    for (int i = 0; i < index; ++i) prefix += owner->blk[i].size;
+    if (owner->scr_peak >= prefix + dst->size) owner->scr_peak -= dst->size;
+    return 1;
+}
+
+static void *scratch_alloc(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off, int movable) {
     vk_arena *s = rec_arena(); if (!align) align = 16;   // R3 (parallel recording): the thread's arena (was the slot, cur())
     for (int i = 0; i < s->nblk; i++) {
         scratch_blk *b = &s->blk[i]; VkDeviceSize o = (b->used + align - 1) & ~(align - 1);
-        if (o + n <= b->size) { b->used = o + n; *buf = b->b; *off = o; return b->p + o; }
+        if (o + n <= b->size) {
+            // Packing another transfer is safe. Other uses pin the
+            // entire block until the next completed recycle.
+            b->transfer_only = movable && (!b->used || b->transfer_only);
+            b->used = o + n; *buf = b->b; *off = o; return b->p + o;
+        }
     }
     // S1a (parallel recording): a new block is made in a local and listed under g_ar_mu (a worker's vk_buf_size may read the slot's own list: only whole blocks, never the array moving)
     scratch_blk nb_, *const b = &nb_; memset(b, 0, sizeof *b);
     static VkDeviceSize blk = 0; if (!blk) { const char *e = getenv("DM_VK_SCRATCH_MB"); blk = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) << 20 : SCRATCH_BLOCK; }
     b->size = n > blk ? (n + 0xffff) & ~0xffffull : blk;
+    if (movable && scratch_take_transfer(b, blk)) goto attach;
 #if defined(DM_NXN1X)
     // NXN1X: with buffer device address on (Eden's descriptor-buffer mode, lane B) Eden's descriptors may name a scratch range by address, so the block has one
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, b->size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
@@ -5391,6 +5949,8 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
 #endif
     VKCHK(nvn2_alloc(&ai, &b->m, "a scratch block's vkAllocateMemory")); VKCHK(vkBindBufferMemory(V.dev, b->b, b->m, 0));
     void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
+attach:
+    b->transfer_only = movable;
     b->used = n; *buf = b->b; *off = 0;
     pthread_mutex_lock(&g_ar_mu);   // S1a (parallel recording)
     if (s->nblk == s->capblk) { s->capblk = s->capblk ? 2 * s->capblk : 8; s->blk = realloc(s->blk, s->capblk * sizeof *s->blk); }
@@ -5398,6 +5958,24 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     pthread_mutex_unlock(&g_ar_mu);
     return b->p;
 }
+void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
+    return scratch_alloc(n, align, buf, off, 0);
+}
+#if defined(DM_NXN1X)
+static int scratch_can_move(void) {
+    return g_sub_owned && g_prereset > 0 && g_cur >= 0 &&
+        rec_arena() == &g_slot[g_cur].ar && dm_sdk_ounce() && nvnh_re_engine_replay();
+}
+void vk_scratch_span(VkDeviceSize n, VkBuffer *buf, VkDeviceSize *off) {
+    const int helper = g_sub_owned && g_prereset > 0 && g_cur >= 0 && g_npar_ctx > 0 &&
+                       tl_worker == &g_par[g_npar] && rec_arena() == &tl_worker->slot[g_cur].ar &&
+                       dm_sdk_ounce() && nvnh_re_engine_replay();
+    scratch_alloc(n, 4, buf, off, helper || scratch_can_move());
+}
+void *vk_scratch_pkg_upload(VkDeviceSize n, VkBuffer *buf, VkDeviceSize *off) {
+    return scratch_alloc(n, 16, buf, off, scratch_can_move());
+}
+#endif
 #if defined(DM_NXN1X)
 const uint8_t *vk_drawdiff_scratch(VkBuffer buffer, uint64_t offset, uint64_t size) {
     if (!buffer || g_cur < 0) return NULL;
@@ -5637,20 +6215,183 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
     }
 }
 
-VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t count) {
+static VkDescriptorSetLayout sampled_pool_layout(uint32_t count, int kind) {
+    static const VkShaderStageFlags stages[] = {
+        VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_VERTEX_BIT};
+    if ((unsigned)kind >= sizeof stages / sizeof stages[0]) return VK_NULL_HANDLE;
     vk_arena *arena = rec_arena();
     if (!count || count > DP_CAP[VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER]) return VK_NULL_HANDLE;
-    if (!arena->sampled_pool_layout) {
+    VkDescriptorSetLayout *const cached = &arena->sampled_pool_layout[kind];
+    if (!*cached) {
         const VkDescriptorSetLayoutBinding sampled = {
-            0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+            0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count,
+            stages[kind], NULL};
         const VkDescriptorSetLayoutCreateInfo info = {
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &sampled};
         VkDescriptorSetLayout layout;
         if (vkCreateDescriptorSetLayout(V.dev, &info, NULL, &layout) != VK_SUCCESS) return VK_NULL_HANDLE;
         vk_dsl_register(layout, &sampled, 1);
-        arena->sampled_pool_layout = layout;
+        *cached = layout;
     }
-    return vk_alloc_set(arena->sampled_pool_layout);
+    return *cached;
+}
+VkDescriptorSet vk_alloc_sampled_pool_set(uint32_t count, int kind) {
+    const VkDescriptorSetLayout layout = sampled_pool_layout(count, kind);
+    return layout ? vk_alloc_set(layout) : VK_NULL_HANDLE;
+}
+
+// Shared tables have a lifetime that is
+// independent of the transient descriptor pools reset at slot_recycle.
+// Rebinding an unchanged set is safe even while older commands read it.
+// Only completed versions can be edited, including when two changes are
+// recorded before the current submission has been committed.
+typedef struct {
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    VkDescriptorImageInfo *images;
+    VkDescriptorImageInfo blank;
+    uint16_t *ids;
+    unsigned active;
+    uint64_t fence, views, revision;
+} sampled_version;
+
+static sampled_version sampled_versions[10][NSLOT];
+static pthread_mutex_t sampled_locks[10] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER
+};
+
+// A descriptor handle alone cannot identify its contents once its fence
+// completes. Transient sets never appear in this table. Publication and
+// a later reservation both use the same lock as sampled_set_locked.
+uint64_t vk_graphics_reserve(unsigned bank, VkDescriptorSet set, uint64_t expected) {
+    if (!set || bank >= 7) return 0;
+    bank += 3;
+    uint64_t result = 0;
+    pthread_mutex_lock(&sampled_locks[bank]);
+    for (unsigned i = 0; i < NSLOT; ++i) {
+        sampled_version *v = &sampled_versions[bank][i];
+        if (v->set != set) continue;
+        if (expected && expected == v->revision) v->fence = g_fence + 1;
+        if (v->fence == g_fence + 1 && (!expected || expected == v->revision))
+            result = v->revision;
+        break;
+    }
+    pthread_mutex_unlock(&sampled_locks[bank]);
+    return result;
+}
+
+static int sampled_equal(const VkDescriptorImageInfo *a, const VkDescriptorImageInfo *b) {
+    return a->imageView == b->imageView && a->sampler == b->sampler && a->imageLayout == b->imageLayout;
+}
+
+// Only the publication and fence reservation are serialized. Resolution
+// never runs under this lock. No submitted set is updated in place.
+static VkDescriptorSet sampled_set_locked(unsigned bank, uint32_t count, VkDescriptorImageInfo *images,
+                                  const uint16_t *ids, unsigned active, const VkDescriptorImageInfo *blank,
+                                  uint64_t views, int kind) {
+    static unsigned latest[10];
+    sampled_version *const row = sampled_versions[bank];
+    sampled_version *v = &row[latest[bank]];
+    const size_t bytes = count * sizeof *images;
+    const uint64_t done = vk_fence_done();
+    // Different workers may alternate samplers in one bank. Search earlier
+    // snapshots too, including those still being read by the GPU.
+    for (unsigned k = 0; k < NSLOT; ++k) {
+        const unsigned index = (latest[bank] + k) % NSLOT;
+        sampled_version *candidate = &row[index];
+        if (!candidate->set || candidate->views != views || candidate->active != active ||
+            !sampled_equal(&candidate->blank, blank) ||
+            memcmp(ids, candidate->ids, active * sizeof *ids)) continue;
+        // The sorted IDs and default descriptor prove every missing slot
+        // identical. Compare only live descriptors, ignoring struct padding.
+        uint32_t i = 0;
+        while (i < active && sampled_equal(&images[ids[i]], &candidate->images[ids[i]])) ++i;
+        if (i == active) {
+            latest[bank] = index;
+            v = candidate;
+            v->fence = g_fence + 1;
+            return v->set;
+        }
+    }
+    if (v->fence > done) {
+        unsigned i = 0;
+        while (i < NSLOT && row[i].fence > done) ++i;
+        if (i == NSLOT) return VK_NULL_HANDLE; // original transient allocation
+        v = &row[i];
+    }
+    const int full = !v->set || v->views != views;
+    if (!v->set) {
+        if (!v->images) v->images = malloc(bytes);
+        if (!v->ids) v->ids = malloc(count * sizeof *v->ids);
+        if (!v->images || !v->ids) return VK_NULL_HANDLE;
+        const VkDescriptorSetLayout layout = sampled_pool_layout(count, kind);
+        if (!layout) return VK_NULL_HANDLE;
+        if (!v->pool) {
+            const VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count };
+            const VkDescriptorPoolCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &size };
+            VKCHK(vkCreateDescriptorPool(V.dev, &ci, NULL, &v->pool));
+        }
+        const VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, v->pool, 1, &layout };
+        VkDescriptorSet set;
+        const VkResult result = vkAllocateDescriptorSets(V.dev, &ai, &set);
+        if (result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL)
+            return VK_NULL_HANDLE;
+        VKCHK(result);
+        v->set = set;
+    }
+    // Materialize holes only on a miss. Leave the common hit path sparse.
+    for (uint32_t i = 0, j = 0; i < count; ++i) {
+        if (j < active && ids[j] == i) ++j;
+        else images[i] = *blank;
+    }
+    v->active = active;
+    memcpy(v->ids, ids, active * sizeof *ids);
+    v->blank = *blank;
+    // Include removals (the dummy view) in the delta. A destroyed view
+    // can reappear with the same handle; invalidate the snapshot in that case.
+    VkWriteDescriptorSet writes[32];
+    unsigned nw = 0;
+    for (uint32_t pos = 0; pos < count;) {
+        if (!full && sampled_equal(&images[pos], &v->images[pos])) { ++pos; continue; }
+        const uint32_t first = pos++;
+        if (full) pos = count;
+        else while (pos < count && !sampled_equal(&images[pos], &v->images[pos])) ++pos;
+        writes[nw++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = v->set,
+            .dstArrayElement = first, .descriptorCount = pos - first,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = images + first,
+        };
+        memcpy(v->images + first, images + first, (pos - first) * sizeof *images);
+        if (nw == sizeof writes / sizeof writes[0]) {
+            vkUpdateDescriptorSets(V.dev, nw, writes, 0, NULL);
+            nw = 0;
+        }
+    }
+    if (nw) vkUpdateDescriptorSets(V.dev, nw, writes, 0, NULL);
+    v->views = views;
+    ++v->revision;
+    v->fence = g_fence + 1;
+    latest[bank] = (unsigned)(v - row);
+    return v->set;
+}
+
+VkDescriptorSet vk_cached_sampled_set(unsigned bank, uint32_t count, VkDescriptorImageInfo *images,
+                                  const uint16_t *ids, unsigned active, const VkDescriptorImageInfo *blank,
+                                  uint64_t views, int kind) {
+    if (count != 32768 || !images) return VK_NULL_HANDLE;
+    if (kind == 1) {
+        if (bank >= 3) return VK_NULL_HANDLE;
+    } else {
+        if (bank >= 7 || kind != (bank < 5 ? 0 : 2)) return VK_NULL_HANDLE;
+        bank += 3;
+    }
+    pthread_mutex_lock(&sampled_locks[bank]);
+    VkDescriptorSet set = sampled_set_locked(bank, count, images, ids, active, blank, views, kind);
+    pthread_mutex_unlock(&sampled_locks[bank]);
+    return set;
 }
 
 // ---------------- submissions: begin, CPU-visible effects, commit ----------------
@@ -5669,7 +6410,7 @@ uint64_t g_ns_subwait, g_ns_poolsync, g_nsubs;   // r30: time a submission's sta
 static int drain_async_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_DRAIN_ASYNC"); v = !(e && *e == '0'); VKLOG("replay2: content observer drain %s (DM_VK_DRAIN_ASYNC=%d)", v ? "on its own thread" : "on the replay thread", v); } return v; }
 static pthread_mutex_t g_drq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_drq_cv = PTHREAD_COND_INITIALIZER; static int g_drq, g_drq_started;
 static void *drain_main(void *a) {
-    (void)a; pthread_setname_np(pthread_self(), "dm-vk-observer");
+    (void)a; vk_name_self("dm-vk-observer");
     extern int g_rdiag; extern uint64_t g_rd_ns[64], g_rd_n[64];
     for (;;) {
         pthread_mutex_lock(&g_drq_mu); while (!g_drq) pthread_cond_wait(&g_drq_cv, &g_drq_mu); g_drq = 0; pthread_mutex_unlock(&g_drq_mu);
@@ -5722,6 +6463,27 @@ static void gp_record(VkCommandBuffer cb, int slot) {
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, g_gp_q, 2 * (uint32_t)slot + 1);
     g_gp_rec[slot] = 1;
 }
+// Only the recycled physical slot owns these query ranges. Recording the
+// resets and timestamps does not publish them or read any guest address.
+static void slot_begin_queries(vksub_t *s) {
+    if (g_tsq) { vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2); vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur); }
+    gp_record(s->main, g_cur);   // gpuprobe
+    g_ptn[g_cur] = 0;
+    g_pt_open[g_cur] = 0;
+    gpupart_begin(s);   // gpupart
+    // On first use (and after a dropped submission) initialize the entire range.
+    // Afterwards only the prefix written by the last use needs another reset.
+    uint32_t cq_reset = s->queries_initialized ? (uint32_t)s->ncq : CQ;
+    uint32_t oq_reset = s->queries_initialized ? (uint32_t)(s->noq < OQ ? s->noq : OQ) : OQ;   // (S1e (parallel recording): noq is taken by atomic adds, which may pass OQ by the threads racing at it)
+    if (g_cq && cq_reset) vkCmdResetQueryPool(s->main, g_cq, (uint32_t)g_cur * CQ, cq_reset);
+    s->ncq = 0;
+    s->noq = 0; if (g_oq) { if (g_oq_active >= 0) { VKRED_ONCE(99, "occlusion query still active at a submission start"); g_oq_active = -1; } if (oq_reset) vkCmdResetQueryPool(s->main, g_oq, (uint32_t)g_cur * OQ, oq_reset); }
+    const uint32_t pass_reset = s->queries_initialized ? s->pass_queries_written : PASSQ * 2;
+    if (pass_times_on() && pass_reset)
+        vkCmdResetQueryPool(s->main, g_pq, (uint32_t)g_cur * PASSQ * 2, pass_reset);
+    s->pass_queries_written = 0;
+}
+
 void mtl_sub_begin(void) {
     ss_begin();   // s15
     vk_init();
@@ -5761,12 +6523,57 @@ void mtl_sub_begin(void) {
     g_sub_owned=1;
     // the next slot of the ring (g_cur is -1 between submissions, so it cannot say where the ring is: every submission took slot 0 and waited in slot_recycle
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
-    static int next; if (next >= nslot_on()) next = 0; g_cur = next; next = (next + 1) % nslot_on(); vksub_t *s = &g_slot[g_cur];   // slot12: the slots in use
+    static int next;
+    const int slots = nslot_on();
+    if (next >= slots) next = 0;
+    int borrow = 0;
+#if defined(DM_NXN1X)
+    borrow = g_prereset > 0 && g_npar > 0 && dm_sdk_ounce() && nvnh_re_engine_replay();
+#endif
+    g_cur = nvnh_re_engine_replay() ? slot_select(next, borrow, g_tex_frame, vk_fence_done()) : next;
+    if (borrow && !g_slot_fixed && g_tex_frame)
+        g_cur = slot_record_ahead(g_cur, vk_fence_done());
+    next = (next + 1) % slots;
+    vksub_t *s = &g_slot[g_cur];
     g_vk_rt_main.cb = s->main;   // R2 (parallel recording): the replay thread's target follows g_cur (as cur()->main did)
     nvf0_submission diag = f0_submission(); g_f0_sub = &diag;
     nvf0_scope slot_wait; vk_f0_begin(&slot_wait, NVF0_SLOT_WAIT, 0);
     nvn_pwait_enter(6, "replay: a submission slot (slot_recycle, the GPU)");   // pwait
     slot_recycle(s);
+    // slot_recycle has retired this physical pool, including all CPU
+    // callbacks. Begin an empty command buffer while the logical slot
+    // retires. Leave recovery and guest state after the wait.
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    const int early = g_record_host && g_record_host > vk_fence_done();
+    const VkResult begun = early ? vkBeginCommandBuffer(s->mains[0], &bi) : VK_SUCCESS;
+    // The reserve pool is retired. Start its independent commands even
+    // if the logical slot still owes an event, a report or a pool write.
+    // The optional probe must read its old query first. A failed begin
+    // must pass through the usual post-wait recovery before recording.
+    const int queries_recorded = early && begun == VK_SUCCESS && !g_ogq && !gp_on() &&
+                                 g_record_host > vk_fence_done();
+    if (queries_recorded) {
+        s->main = s->mains[0];
+        slot_begin_queries(s);
+        if (g_record_host > vk_fence_done()) {
+            extern uint64_t nvn_replaying_job(void);
+            extern void vk_sampled_prepare_lists(uint64_t);
+            vk_sampled_prepare_lists(nvn_replaying_job());
+            extern void vk_sampled_prepare_spans(uint64_t);
+            vk_sampled_prepare_spans(g_record_host);
+        }
+    }
+    // slot_recycle waits for the physical pool, which need not be the
+    // submission that publishes the last guest-visible write.
+    if (g_record_host) {
+        if (g_record_host > vk_fence_done()) scratch_trim_waiting(g_record_host);
+        if (g_record_host > vk_fence_done()) {
+            const uint64_t start = now_ns();
+            if (!mtl_wait(g_record_host, ~0ull)) die("[vk] prior host writes incomplete");
+            g_ss_slot_ns += now_ns() - start;
+        }
+        g_record_host = 0;
+    }
     nvn_pwait_leave(6);   // pwait
     gp_read(g_cur);   // gpuprobe
     vk_f0_end(&slot_wait, 0);
@@ -5778,9 +6585,9 @@ void mtl_sub_begin(void) {
 #endif
     s->npost = 0; s->up_used = 0; s->ngw = 0; s->ngml = 0; s->nwr = 0; s->wr_over = 0; s->wseq = 0; s->post_gen = 0; memset(s->gw_exact, 0, sizeof s->gw_exact); memset(s->gw_bm, 0, sizeof s->gw_bm); s->gw_mru[0] = s->gw_mru[1] = s->gw_mru[2] = s->gw_mru[3] = -1;   // (combined1120)
     g_pool_unknown_write_start = g_sbufu_w;
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     s->main = s->mains[0]; s->nmain_used = 1; s->cb_err = 0; s->up = s->ups[0]; s->nup_used = 1; s->nmain_sent = 0; g_vk_rt_main.cb = s->main; s->nrcb_used = 0;   // R2 (parallel recording); S1e: no R chunk taken yet
-    VKCHK(nvn2_begin(s->main, &bi, "vkBeginCommandBuffer (main)")); g_vk_rt_main.gen++; g_vk_rt_main.dirty = 0;   // R2 (parallel recording): was g_cmd_gen++
+    VKCHK(nvn2_begin_result(s->main, &bi, "vkBeginCommandBuffer (main)", early ? begun : vkBeginCommandBuffer(s->main, &bi)));
+    g_vk_rt_main.gen++; g_vk_rt_main.dirty = 0;
     if (g_par_selftest > 0) par_selftest();   // S1a (parallel recording): DM_VK_PARALLEL_SELFTEST=1 with workers, once (S1c: =2 adds the stress test)
     g_pc_input_count = 0; g_pc_input_unavailable = 0;
     g_pool_sync_epoch = g_nsubs + 1; g_pool_demand_pending = 0;
@@ -5831,22 +6638,7 @@ void mtl_sub_begin(void) {
     if (g_nsubs % 120 == 0) { void vk_stgimp_report(void); vk_stgimp_report(); }   // stgimp (log only)
     { void vk_drawtime_poll(void); vk_drawtime_poll(); }   // drawtime (log only)
     if (rd) vk_rd_mark(7);   // replaydiag: pool_budget, hy_report
-    if (g_tsq) { vkCmdResetQueryPool(s->main, g_tsq, 2 * (uint32_t)g_cur, 2); vkCmdWriteTimestamp(s->main, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_tsq, 2 * (uint32_t)g_cur); }
-    gp_record(s->main, g_cur);   // gpuprobe
-    g_ptn[g_cur] = 0;
-    g_pt_open[g_cur] = 0;
-    gpupart_begin(s);   // gpupart
-    // On first use (and after a dropped submission) initialize the entire range.
-    // Afterwards only the prefix written by the last use needs another reset.
-    uint32_t cq_reset = s->queries_initialized ? (uint32_t)s->ncq : CQ;
-    uint32_t oq_reset = s->queries_initialized ? (uint32_t)(s->noq < OQ ? s->noq : OQ) : OQ;   // (S1e (parallel recording): noq is taken by atomic adds, which may pass OQ by the threads racing at it)
-    if (g_cq && cq_reset) vkCmdResetQueryPool(s->main, g_cq, (uint32_t)g_cur * CQ, cq_reset);
-    s->ncq = 0;
-    s->noq = 0; if (g_oq) { if (g_oq_active >= 0) { VKRED_ONCE(99, "occlusion query still active at a submission start"); g_oq_active = -1; } if (oq_reset) vkCmdResetQueryPool(s->main, g_oq, (uint32_t)g_cur * OQ, oq_reset); }
-    const uint32_t pass_reset = s->queries_initialized ? s->pass_queries_written : PASSQ * 2;
-    if (pass_times_on() && pass_reset)
-        vkCmdResetQueryPool(s->main, g_pq, (uint32_t)g_cur * PASSQ * 2, pass_reset);
-    s->pass_queries_written = 0;
+    if (!queries_recorded) slot_begin_queries(s);
     g_npass[g_cur] = 0;
     if (g_occdiag || g_occ2) occ_sub_begin();   // occ-s0 / occ-s1: the last submission's overflow context, per-submission counts, the 600-present lines
     vk_exec_reset();
@@ -6555,7 +7347,81 @@ static void sub_gpu_wrote_0(uint64_t a, uint64_t n) {   // into the open submiss
     // buffer was selected for the write. This only records work, before submit.
     pool_sync_pending(lo, hi);
 }
+// The main recorder owns the input snapshots. Count write intents even
+// when the submission's range list coalesces them. Workers publish on
+// join and cannot share a snapshot while a storage writer is outstanding.
+// Gathered input belongs to the replay thread. Track the original intents
+// before deduplication: the copy-back list includes older stores, fills
+// gaps, and can absorb a second write without advancing its version.
+static uint64_t input_write_sequence;
+enum { INPUT_HISTORY = 256 };
+static struct input_intent { uint64_t addr, size; } input_history[INPUT_HISTORY];
+static void input_note_store(uint64_t a, uint64_t n) {
+    // Every profile needs the sequence. Only RE looks back through ranges.
+    const uint64_t seq = input_write_sequence++;
+    if (nvnh_re_engine_replay()) input_history[seq % INPUT_HISTORY] = (struct input_intent){a, n};
+}
+uint64_t vk_input_write_sequence(void) { return input_write_sequence; }
+// A proved fragment scatter is a possible write, not a copy-back request.
+// Track both address spaces so other virtual bindings of its pages also miss.
+int vk_input_scatter(uint64_t a, uint64_t n) {
+    extern int nvn_in_vpool(uint64_t);
+    extern uint64_t nvn_vpool_write_run(uint64_t, uint64_t, uint64_t *);
+    if (tl_wv || !a || (a & 3) || !n || n > UINT64_MAX - a) return 0;
+    if (!nvn_in_vpool(a)) {
+        vkpool_t *p = pool_find(a, 1);
+        if (!p || a < p->lo || a >= p->hi || n > p->hi - a) return 0;
+        input_note_store(a, n);
+        return 1;
+    }
+    input_note_store(a, n);
+    while (n) {
+        uint64_t span = 0;
+        const uint64_t pa = nvn_vpool_write_run(a, n, &span);
+        if (!pa || !span || (pa & 3)) return 0;
+        if (span > n) span = n;
+        if (span > UINT64_MAX - pa) return 0;
+        input_note_store(pa, span);
+        a += span;
+        n -= span;
+    }
+    return 1;
+}
+// A compute store with a data-dependent 32-bit offset can cross pool
+// boundaries. Without virtual aliases a single conservative physical
+// intent covers the entire window, including holes. Otherwise require a
+// complete translation of a bounded range or invalidate the snapshot.
+int vk_input_compute_scatter(uint64_t a, uint64_t n) {
+    extern int nvn_sparse_alias(uint64_t, uint64_t);
+    if (tl_wv || !a || (a & 3) || !n || n > UINT64_MAX - a) return 0;
+    if (nvn_sparse_alias(a, a + n)) {
+        extern int nvn_in_vpool(uint64_t);
+        return n <= UINT32_MAX && nvn_in_vpool(a) && vk_input_scatter(a, n);
+    }
+    const vkpool_t *pool = pool_find(a, 1);
+    if (!pool || a < pool->lo || a >= pool->hi) return 0;
+    input_note_store(a, n);
+    return 1;
+}
+static _Thread_local uint64_t input_check_start;
+static int input_changed(uint64_t a, uint64_t n) {
+    if (n > UINT64_MAX - a || vk_ubd_overlaps(a, n)) return 1;
+    for (uint64_t i = input_check_start; i < input_write_sequence; ++i) {
+        const struct input_intent v = input_history[i % INPUT_HISTORY];
+        if (v.size > UINT64_MAX - v.addr || (v.addr < a + n && a < v.addr + v.size)) return 1;
+    }
+    return 0;
+}
+int vk_input_changed_since(uint64_t first, uint64_t a, uint64_t n) {
+    extern int nvn_vpool_written(uint64_t, uint64_t, int (*)(uint64_t, uint64_t));
+    // Only gather_input on the main recorder, never a worker. The mapping
+    // walker calls input_changed synchronously under its read lock.
+    if (tl_wv || first > input_write_sequence || input_write_sequence - first > INPUT_HISTORY) return 1;
+    input_check_start = first;
+    return input_changed(a, n) || nvn_vpool_written(a, n, input_changed);
+}
 static void sub_gpu_wrote(uint64_t a, uint64_t n) {
+    input_note_store(a, n);
     const uint64_t t0 = core_tick_ns();
     sub_gpu_wrote_0(a, n);
     g_st_gpuw_ns += core_tick_ns() - t0; g_st_gpuw_n++;
@@ -6586,7 +7452,10 @@ void vk_gpu_wrote(uint64_t a, uint64_t n) {
     if (g_ubd_watch && g_ubd_wn > 0 && a <= g_ubd_watch && g_ubd_watch < a + n) { float m; memcpy(&m, (const void *)(uintptr_t)g_ubd_watch, 4); g_ubd_wn--;
         VKLOG("ubd watch: GPU write %#llx +%llu covers %#llx (memory now %g)", (unsigned long long)a, (unsigned long long)n, (unsigned long long)g_ubd_watch, m); }
     uint64_t f = g_fence + 1;
-    for (int i = g_ngw - 1; i >= 0 && g_gw[i].fence == f; i--) if (g_gw[i].lo <= a && a + n <= g_gw[i].hi) return;
+    for (int i = g_ngw - 1; i >= 0 && g_gw[i].fence == f; i--) if (g_gw[i].lo <= a && a + n <= g_gw[i].hi) {
+        input_note_store(a, n);
+        return;
+    }
     if (g_ngw == GW_MAX) { uint64_t done = vk_fence_done(); int o = 0; for (int i = 0; i < g_ngw; i++) if (g_gw[i].fence > done) g_gw[o++] = g_gw[i]; g_ngw = o; }
     if (g_ngw == GW_MAX) { memmove(g_gw, g_gw + 1, sizeof *g_gw * (GW_MAX - 1)); g_ngw--; }
     g_gw[g_ngw++] = (gpuw_t){a, a + n, f, ++g_gw_seq}; g_hyb_gw[g_hy_attr] += n;   // (hybrid1 diagnostic)
@@ -6862,7 +7731,35 @@ int vk_par_handout_sec(int worker, vk_par_view *v, int *wrap_ci_out) {
 }
 static _Thread_local int tl_oq_saved = -1; static _Thread_local uint64_t tl_o2_saved[2];   // (occ-s1: the old span's serials too)
 void vk_par_wk_begin(vk_par_view *v) { v->npost = 0; v->ngw_out = 0; if (v->o2b && v->o2n) memset(v->o2b, 0, sizeof *v->o2b * (size_t)((v->o2n + 63) / 64)); tl_wv = v; tl_oq_saved = g_oq_active; g_oq_active = -1; tl_o2_saved[0] = g_occ2_slo; tl_o2_saved[1] = g_occ2_shi; }   // (the helper on the replay thread: its open query, if any, kept aside; occ-s2: a run again begins its queries again)
+// The recording is still private. Compare the actual shader storage
+// writes with every physical run of the staged input before accepting
+// this chunk. nvn_vpool_written invokes the callback under the map lock.
+static int worker_hits_input(uint64_t addr, uint64_t bytes) {
+    if (!addr || !bytes || bytes > UINT64_MAX - addr) return 1;
+    for (int i = 0; i < tl_wv->ngw_out; ++i) {
+        const uint64_t a = tl_wv->gw_out[i].a, n = tl_wv->gw_out[i].n;
+        if (a < addr + bytes && addr < a + n) return 1;
+    }
+    return 0;
+}
+int vk_worker_inputs_disjoint(const NVNbufferRange *ranges, unsigned count) {
+    extern int nvn_vpool_written(uint64_t, uint64_t, int (*)(uint64_t, uint64_t));
+    extern int nvn_sparse_alias(uint64_t, uint64_t);
+    if (!tl_wv || !count || !tl_wv->ngw_out) return 0;
+    // A virtual destination can alias another mapping of the same page.
+    for (int i = 0; i < tl_wv->ngw_out; ++i) {
+        const uint64_t a = tl_wv->gw_out[i].a, n = tl_wv->gw_out[i].n;
+        if (!a || !n || n > UINT64_MAX - a || nvn_sparse_alias(a, a + n)) return 0;
+    }
+    for (unsigned i = 0; i < count; ++i)
+        if (nvn_vpool_written(ranges[i].address, ranges[i].size, worker_hits_input)) return 0;
+    return 1;
+}
 void vk_par_wk_end(void) { tl_wv = NULL; g_oq_active = tl_oq_saved; tl_oq_saved = -1; g_occ2_slo = tl_o2_saved[0]; g_occ2_shi = tl_o2_saved[1]; }
+// Read only after vk_chunk_get observed a successfully finished worker.
+int vk_par_compile_clear(const vk_par_view *v) {
+    return v && !v->npost && !v->ngw_out;
+}
 void vk_par_merge_posts(vk_par_view *v) {   // replay thread: the segment's post ops where its placeholder is; the queued reports' places (npost) after it move with it
     for (int i = 0; i < v->ngw_out; i++) vk_sub_wrote(v->gw_out[i].a, v->gw_out[i].n);
     v->ngw_out = 0;
@@ -6990,12 +7887,21 @@ static void s67_pass(double ms, const pass_meta *m) {   // the completion thread
 static void s67_span(uint64_t a, uint64_t b) { if (!g_s67_t0 || a < g_s67_t0) g_s67_t0 = a; if (b > g_s67_t1) g_s67_t1 = b; }
 static int pass_times_on(void);
 static void s67_done(uint64_t pf) {
-    double thr = s67_thr(), g; if (thr <= 0 || pf == ~0ull || (g = mtl_gpu_ms(pf)) < thr) return;
-    static int nlog; if (nlog >= 4000) return; nlog++;
+    if (pf == ~0ull) return;
+    const double thr = s67_thr(), g = mtl_gpu_ms(pf);
+    const int sampled = g_pass_interval > 1 && pass_times_on() && g_s67_ntop;
+    if (sampled) {
+        ++g_pass_samples;
+        if (g >= 0) g_pass_sample_ms += g;
+    } else if (thr <= 0 || g < thr) return;
+    static int nlog;
+    if (!sampled && nlog >= 4000) return;
+    if (!sampled) ++nlog;
     s67_rec r = g_s67[pf % 64]; if (r.of != pf + 1) memset(&r, 0, sizeof r);
     char top[480]; int o = 0;
     if (!pass_times_on()) o = snprintf(top, sizeof top, "%s", g_pass_times_requested ?
                                       "n/a (timestamp pool unavailable)" : "n/a (DM_VK_PASS_TIMES=0)");
+    else if (g_pass_interval > 1 && !sampled) o = snprintf(top, sizeof top, "not sampled");
     else for (int i = 0; i < g_s67_ntop && o < (int)sizeof top - 80; i++) { const pass_meta *m = &g_s67_top[i].m;
         if (m->fmt == VK_TS_SCALE_WRITEBACK)
             o += snprintf(top + o, sizeof top - (size_t)o, "%s%.1f ms 2X writeback %ux%u (#%u)",
@@ -7050,6 +7956,8 @@ static struct { uint64_t q, sub_q, sub_max, resets, waits, wait_ns, red, longw, 
 static uint64_t g_o2_wq, g_o2_wunready, g_o2_wcb_off;   // workers (atomic adds): queries begun, draws whose chunk the hand-out had not reset (never), end on another buffer
 static uint64_t g_o2c_cmp, g_o2c_mis, g_o2c_maxd, g_o2c_unrec, g_o2c_zero_unrec, g_o2c_lostold, g_o2c_slots;   // the completion thread, since start (the line takes differences)
 static int g_occ2_redn;
+uint64_t g_re_occ_check = UINT64_MAX;
+static int re_occ;
 static void occ2_red(const char *what, uint64_t a, uint64_t b) { g_o2.red++; if (g_occ2_redn++ < 16) VKLOG("[RED] occ-s1: %s (%llu, %llu)", what, (unsigned long long)a, (unsigned long long)b); }
 static int occ2_s2_init(int want);   // occ-s2 / occ-s3 (below): the resolve's buffer and compute pipeline, the conditional rendering entry points; the level taken
 static void occ2_init(void) {   // slots_init, after g_oq
@@ -7081,7 +7989,10 @@ static void occ2_init(void) {   // slots_init, after g_oq
     VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, OCC2_RING};
     if (vkCreateQueryPool(V.dev, &qi, NULL, &g_occ2_q) != VK_SUCCESS) { g_occ2_q = VK_NULL_HANDLE; VKLOG("[RED] occ-s1: the 64K occlusion query ring could not be made: the old path"); return; }
     if (g_vk_hqr) { g_occ2_hreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(V.dev, "vkResetQueryPool"); if (!g_occ2_hreset) g_occ2_hreset = (PFN_vkResetQueryPool)vkGetDeviceProcAddr(V.dev, "vkResetQueryPoolEXT"); }
-    if (want >= 2) { g_occ2 = occ2_s2_init(want); if (g_occ2 < 2) { g_occ2 = 0; VKLOG("[RED] occ-s2: DM_VK_OCC2=s%d not taken (above): the old path", want); } return; }   // (its own line)
+    if (want >= 2) { g_occ2 = occ2_s2_init(want);
+        re_occ = g_occ2 >= 2 && nvnh_re_engine_replay();
+        g_re_occ_check = re_occ ? 0 : UINT64_MAX;
+        if (g_occ2 < 2) { g_occ2 = 0; VKLOG("[RED] occ-s2: DM_VK_OCC2=s%d not taken (above): the old path", want); } return; }   // (its own line)
     g_occ2 = 1;
     VKLOG("occ-s1: DM_VK_OCC2=s1: one occlusion query per draw by stream serial (ring %d, chunks of %d reset %s), %s; the old path's values written unchanged, its span sums taken from "
           "the same queries; per samples-passed report the window sum compared with the old span sum (log every 600 presents)", OCC2_RING, OCC2_CHUNK,
@@ -7106,6 +8017,38 @@ static int occ2_prep(uint64_t lo, uint64_t hi) {
         __atomic_store_n(&g_occ2_ck[i].lap, lap, __ATOMIC_RELEASE); g_occ2_ck[i].fence = cur; g_o2.resets++;
     }
     return ok;
+}
+// Called in stream order before a new chunk is first used. The query
+// slots are physical resources. A reset in the submission's upload CB
+// would run BEFORE earlier draws and copies in this same submission.
+static int occ2_must(void);
+void vk_re_occ_reserve(uint64_t ser, uint64_t count) {
+    if (!re_occ || !count || ser + count <= g_re_occ_check) return;
+    if (occ2_must()) {
+        vk_end_pass();
+        vk_seg_part_join();
+        vk_occ2_opp();
+    }
+    const uint64_t last = (ser + count - 1) / OCC2_CHUNK;
+    const uint64_t first = (ser > g_re_occ_check ? ser : g_re_occ_check) / OCC2_CHUNK;
+    g_re_occ_check = (last + 1) * OCC2_CHUNK;
+    for (uint64_t chunk = first; chunk <= last; ++chunk) {
+        const uint32_t i = (uint32_t)(chunk % OCC2_NCK);
+        const uint64_t lap = chunk / OCC2_NCK + 1;
+        if (g_occ2_ck[i].lap >= lap || g_occ2_ck[i].fence != g_fence + 1) continue;
+        vk_end_pass();
+        vk_seg_part_join();
+        vk_occ2_opp();
+        if (g_occ2_ck[i].lap >= lap) continue;
+        VkCommandBuffer cb = vk_cmd();
+        vk_img_barrier_all(cb);
+        vk_bar_flush(cb);
+        vkCmdResetQueryPool(cb, g_occ2_q, i * OCC2_CHUNK, OCC2_CHUNK);
+        memset(g_o2_bits + i * (OCC2_CHUNK / 64), 0, OCC2_CHUNK / 8);
+        g_occ2_ck[i].fence = g_fence + 1;
+        __atomic_store_n(&g_occ2_ck[i].lap, lap, __ATOMIC_RELEASE);
+        g_o2.resets++;
+    }
 }
 static void occ2_mark(uint64_t lo, uint64_t hi) {   // replay thread: the open submission records into or reads serials [lo, hi) (their chunks' next reset waits for it)
     if (hi <= lo) return; const uint64_t cur = g_fence + 1;
@@ -7440,6 +8383,36 @@ static void o2_put_opd(uint32_t *w, const o2_opd *o) { w[0] = o->t; if (o->t == 
 typedef struct { uint64_t lo, hi; } o2_run;
 static int o2_cmp_run(const void *x, const void *y) { const o2_run *a = x, *b = y; return a->lo < b->lo ? -1 : a->lo > b->lo; }
 enum { O2_GAP = 256 };   // occ-s3fast: runs of slots closer than this are one query copy (the slots between hold begun queries of draws no window counts, or get empty ones)
+// An entire unused word of the begun bitmap has no samples. Clear
+// those result records directly. wsum ignores unavailable entries.
+// Partial words retain the ordinary individual queries, so the copy
+// always waits for exactly the issued queries, even across a wrap.
+static uint32_t re_occ_empty(uint32_t slot, uint32_t left) {
+    if ((slot & 63) || left < 64 || g_o2_bits[slot >> 6]) return 0;
+    uint32_t n = 64;
+    while (n + 64 <= left && !g_o2_bits[(slot + n) >> 6]) n += 64;
+    return n;
+}
+static void re_occ_results(VkCommandBuffer cb, uint32_t first, uint32_t count, VkQueryResultFlags flags) {
+    const uint32_t end = first + count;
+    for (uint32_t slot = first; slot < end;) {
+        const VkDeviceSize off = (VkDeviceSize)(O2W_RES + 4 * slot) * 4;
+        uint32_t empty = re_occ_empty(slot, end - slot);
+        if (empty) {
+            vkCmdFillBuffer(cb, g_o2r.buf, off, (VkDeviceSize)empty * 16, 0);
+            slot += empty;
+        } else {
+            uint32_t next = (slot | 63u) + 1;
+            while (next < end && !re_occ_empty(next, end - next)) next += 64;
+            if (next > end) next = end;
+            vk_bar_flush(cb);
+            g_o2_cqr(cb, g_occ2_q, slot, next - slot, g_o2r.buf, off, 16, flags);
+            g_o2c.qruns++;
+            g_o2c.slots += next - slot;
+            slot = next;
+        }
+    }
+}
 static void occ2_resolve(int why) {
     if (g_occ2 < 2 || g_cur < 0 || !g_o2r.pipe) return;
     const uint64_t now = vk_occ2_serial();
@@ -7504,6 +8477,10 @@ static void occ2_resolve(int why) {
           (void)occ2_prep(rn[r].lo, rn[r].hi); occ2_mark(rn[r].lo, rn[r].hi);
           for (uint64_t s = rn[r].lo; s < rn[r].hi; s++) { const uint32_t k = (uint32_t)(s % OCC2_RING);
               if (g_occ2_ck[k / OCC2_CHUNK].lap != s / OCC2_RING + 1) { unsafe = 1; rbad[r] = 1; continue; }   // (a chunk occ2_prep could not reset ([RED] there): a slot of it may never become available)
+              if (re_occ && !(k & 63) && s + 64 <= rn[r].hi && !g_o2_bits[k >> 6]) {
+                  s += 63;
+                  continue;
+              }
               if (g_o2_bits[k >> 6] >> (k & 63) & 1) continue;
               if (oot) oot_occ_mark_empty(s);
               vkCmdBeginQuery(cb, g_occ2_q, k, 0); vkCmdEndQuery(cb, g_occ2_q, k); g_o2_bits[k >> 6] |= 1ull << (k & 63); g_o2c.empty++; } }
@@ -7596,6 +8573,11 @@ static void occ2_resolve(int why) {
         const VkQueryResultFlags fl = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT;
         for (uint32_t r = 0; r < nr; r++) {
             const uint32_t f0 = (uint32_t)(rn[r].lo % OCC2_RING); const uint64_t n = rn[r].hi - rn[r].lo; const uint32_t n0 = (uint32_t)(n < (uint64_t)(OCC2_RING - f0) ? n : (uint64_t)(OCC2_RING - f0));
+            if (re_occ) {
+                re_occ_results(cb, f0, n0, fl);
+                if (n > n0) re_occ_results(cb, 0, (uint32_t)(n - n0), fl);
+                continue;
+            }
             g_o2_cqr(cb, g_occ2_q, f0, n0, g_o2r.buf, (VkDeviceSize)(O2W_RES + 4 * f0) * 4, 16, fl); g_o2c.qruns++;
             if (n > n0) { g_o2_cqr(cb, g_occ2_q, 0, (uint32_t)(n - n0), g_o2r.buf, (VkDeviceSize)O2W_RES * 4, 16, fl); g_o2c.qruns++; }
             g_o2c.slots += n; } }
@@ -8957,7 +9939,7 @@ static uint64_t report_timestamp(const report_clock *clock, uint64_t query, uint
 
 static void *completion_main(void *a) {
     report_clock clock = report_clock_init();
-    (void)a; pthread_setname_np(pthread_self(), "dm-vk-complete");
+    (void)a; vk_name_self("dm-vk-complete");
     uint32_t oq_ep = ~0u; uint64_t oq_sum = 0; int oq_n = 0, oq_lost = 0, oq_logged = 0;   // r50: the current counter epoch's samples (vk_oq_reset)
     uint64_t metrics_ticket = 0, metrics_seq = 0, metrics_ns = 0;
     unsigned metrics_submits = 0, metrics_samples = 0;
@@ -8970,6 +9952,19 @@ static void *completion_main(void *a) {
         vk_f0_begin(&gpu_wait, NVF0_GPU_WAIT, 0);
         const VkResult completion_result = wait_fence(c->fence);
         const uint64_t lq_seen = now_ns();   // latq: the GPU done, as this thread sees it
+        vk_f0_end(&gpu_wait, completion_result);
+        // A failed timeline wait proves nothing about the submitted work.
+        // In particular, do not publish g_done or reset a still-live slot.
+        if (completion_result != VK_SUCCESS) {
+            vk_f0_end(&completion, completion_result);
+            VKLOG("[RED] GPU completion failed: sub=%llu frame=%llu fence=%llu slot=%d result=%d last_done=%llu",
+                  (unsigned long long)c->f0.id, (unsigned long long)c->frame,
+                  (unsigned long long)c->fence, c->rslot, completion_result,
+                  (unsigned long long)vk_fence_done());
+            vk_f0_result(completion_result, "vkWaitSemaphores(completion)", c->f0.accepted_last_part);
+            die("[vk] vkWaitSemaphores failed: %d (fence %llu, slot %d)",
+                completion_result, (unsigned long long)c->fence, c->rslot);
+        }
 #if defined(DM_NXN1X)
         void nvn_trace_gpu_completion(uint64_t fence, int reports_done);
         nvn_trace_gpu_completion(c->fence, 0);
@@ -8977,7 +9972,6 @@ static void *completion_main(void *a) {
         unsigned content_origin = nvnc_origin_push(NVNC_GPU_WRITEBACK);
 #endif
         if (c->f0.id) f0_max(&g_f0_gpu_observed, c->fence);
-        vk_f0_end(&gpu_wait, 0);
         const int crd = g_rdiag > 0; uint64_t ct = crd ? now_ns() : 0;   // replaydiag: the completion thread's work after the GPU fence (slots 43-46, 47 post ops)
 #define CRD(k) do { if (crd) { const uint64_t tn = now_ns(); g_rd_ns[k] += tn - ct; g_rd_n[k]++; ct = tn; } } while (0)
         s67_frame(c->frame);   // s67: a later frame: the one before has ended on the GPU
@@ -9193,6 +10187,7 @@ uint64_t mtl_sub_commit(void) {
     vksub_t *s = cur();
     vk_end_pass_land();
     if (g_npar) vk_seg_part_join();   // S1e (parallel recording): the last part's worker segments recorded and their post ops merged (after the replay thread's pass ended: no query of it open) before the rest
+    slot_before_submit();
     // Workers use the write list at hand-off. An earlier draw can finish its
     // upload after a later write already invalidated the mirror on replay.
     // Close that race before another submission can reuse the uploaded pages.
@@ -9313,6 +10308,7 @@ uint64_t mtl_sub_commit(void) {
     if (s->f0.id) f0_max(&g_f0_submitted, f);
     s->fence = f;
     if (s56_any()) s56_seal(f, er < 0);   // s56: this submission's write-backs land when it completes (refused: dropped)
+    if (dm_sdk_ounce() && nvnh_re_engine_replay()) slot_seal_host(s);
     cpend *c = calloc(1, sizeof *c); c->fence = f; c->frame = __atomic_load_n(&g_cur_frame, __ATOMIC_RELAXED); c->n = s->npost; c->rslot = g_cur; c->slot = s->no_ts ? -1 : g_cur; s->queries_initialized = !s->no_ts && er >= 0; s->no_ts = 0;
     c->f0 = s->f0;   // independent of ring-slot reuse once CPU completion is published
     // Use replay order. The guest's g_cur_frame can be ahead in async mode.
@@ -10046,4 +11042,20 @@ int vk_poolcopy_selftest(void) {
     VKLOG("%spoolcopy self-test: %d of %d checks passed (%s mode)", pct_ok == pct_n ? "" : "[RED] ", pct_ok, pct_n, pc_hybrid() ? "hybrid" : vk_poolcopy_on() ? "copy" : "import");
     return pct_ok == pct_n ? 0 : -1;
 }
+#endif
+
+// This host uses nvnh_posix rather than posix_win. As in dm_setname_self,
+// use the current-thread pseudo-handle: pthread_detach may close the
+// handle borrowed by pthread_setname_np while the worker is starting.
+#if defined(DM_NXN1X) && defined(_WIN32)
+#include <windows.h>
+void vk_name_self(const char *name) {
+    typedef HRESULT (WINAPI *setdesc_fn)(HANDLE, PCWSTR);
+    const setdesc_fn set = (setdesc_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription");
+    WCHAR wide[32];
+    if (set && MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 32))
+        (void)set(GetCurrentThread(), wide);
+}
+#else
+void vk_name_self(const char *name) { pthread_setname_np(pthread_self(), name); }
 #endif

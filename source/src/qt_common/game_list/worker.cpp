@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSettings>
 
 #include "common/fs/fs.h"
@@ -199,6 +200,27 @@ QString FormatPatchNameVersions(const FileSys::PatchManager& patch_manager,
     return out;
 }
 
+QString GetGameVersion(Loader::AppLoader& loader, const QString& patch_versions) {
+    // NUP already includes its selected update. A cached patch list for the same
+    // title ID can belong to another file and must not override that version.
+    if (loader.IsRomFSUpdatable()) {
+        // Skip disabled updates and container labels such as "Update (NSP)".
+        static const QRegularExpression update{
+            QStringLiteral(R"(^Update \(([^()\n]*[0-9][^()\n]*)\)\r?$)"),
+            QRegularExpression::MultilineOption};
+        const auto match = update.match(patch_versions);
+        if (match.hasMatch()) {
+            return match.captured(1);
+        }
+    }
+
+    FileSys::NACP control;
+    if (loader.ReadControlData(control) == Loader::ResultStatus::Success) {
+        return QString::fromStdString(control.GetVersionString()).trimmed();
+    }
+    return {};
+}
+
 QList<QStandardItem*> MakeGameListEntry(const std::string& path, const std::string& name,
                                         const std::size_t size, const std::vector<u8>& icon,
                                         Loader::AppLoader& loader, u64 program_id,
@@ -215,7 +237,8 @@ QList<QStandardItem*> MakeGameListEntry(const std::string& path, const std::stri
     u64 play_time = play_time_manager.GetPlayTime(program_id);
     return QList<QStandardItem*>{
         new GameListItemPath(FormatGameName(path), icon, QString::fromStdString(name),
-                             file_type_string, program_id, play_time, patch_versions),
+                             file_type_string, program_id, play_time,
+                             GetGameVersion(loader, patch_versions)),
         new GameListItem(file_type_string),
         new GameListItemSize(size),
         new GameListItemPlayTime(play_time),

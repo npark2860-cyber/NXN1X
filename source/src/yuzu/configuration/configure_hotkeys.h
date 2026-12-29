@@ -22,6 +22,7 @@ class ConfigureHotkeys;
 }
 
 class HotkeyRegistry;
+class ConfigureInput;
 class QStandardItemModel;
 
 class ConfigureHotkeys : public QWidget {
@@ -39,9 +40,14 @@ public:
      * @param registry The HotkeyRegistry whose data is used to populate the list.
      */
     void Populate(const HotkeyRegistry& registry);
+    void SetContext(bool switch2, bool nvn);
+    void SetInput(ConfigureInput* input_) { input = input_; }
+    QString KeyUsage(int key) const;
 
 private:
     void changeEvent(QEvent* event) override;
+    bool eventFilter(QObject* object, QEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     void RetranslateUI();
 
     void Configure(QModelIndex index);
@@ -49,11 +55,7 @@ private:
     std::pair<bool, QString> IsUsedKey(QKeySequence key_sequence) const;
     std::pair<bool, QString> IsUsedControllerKey(const QString& key_sequence) const;
 
-    void RestoreDefaults();
-    void ClearAll();
     void PopupContextMenu(const QPoint& menu_location);
-    void RestoreControllerHotkey(QModelIndex index);
-    void RestoreHotkey(QModelIndex index);
 
     void SetPollingResult(bool cancel);
     QString GetButtonCombinationName(Core::HID::NpadButton button, bool home, bool capture) const;
@@ -61,6 +63,9 @@ private:
     std::unique_ptr<Ui::ConfigureHotkeys> ui;
 
     QStandardItemModel* model;
+    ConfigureInput* input{};
+    bool is_switch2{};
+    bool is_nvn{};
 
     bool pressed_home_button;
     bool pressed_capture_button;

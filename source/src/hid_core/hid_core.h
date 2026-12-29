@@ -67,14 +67,15 @@ public:
     /// Returns the npad id of the last controller that pushed a button
     NpadIdType GetLastActiveController() const;
 
-    /// An application reads the Switch 2 mouse (nn::hid::InitializeNmouse): the host mouse is
-    /// player 1's right Joy-Con mouse, it draws its own pointer, and the host mouse buttons are
-    /// that Joy-Con's ZR and R.
+    /// Initializing the Switch 2 mouse permits the frontend to request capture.
+    /// Only explicit capture routes relative motion and player 1's ZR/R clicks.
     void SetNmouseInUse(bool in_use);
     bool IsNmouseInUse() const;
+    bool SetNmouseCaptured(bool captured);
+    bool IsNmouseCaptured() const;
 
     /// Relative host mouse motion for the Switch 2 mouse, as fractions of the render window: the
-    /// frontend holds the cursor at the window's centre while Nmouse is in use, so a mouse keeps
+    /// frontend holds the cursor at the window's centre while captured, so a mouse keeps
     /// turning past the window's edges (Red Dead Redemption aims with it).
     void AddNmouseMotion(float dx, float dy);
     std::pair<float, float> TakeNmouseMotion();
@@ -110,7 +111,8 @@ public:
     Kernel::KernelCore& kernel;
     NpadStyleTag supported_style_tag{NpadStyleSet::All};
     NpadIdType last_active_controller{NpadIdType::Handheld};
-    std::atomic<bool> nmouse_in_use{false};
+    enum class NmouseState : u8 { Inactive, Ready, Captured };
+    std::atomic<NmouseState> nmouse_state{NmouseState::Inactive};
     std::mutex nmouse_motion_mutex;
     float nmouse_motion_x{};
     float nmouse_motion_y{};

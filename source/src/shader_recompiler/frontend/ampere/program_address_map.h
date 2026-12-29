@@ -11,9 +11,13 @@ constexpr u64 NativeAddressMapMagic = 0x50414d4e4544454eULL;
 inline bool HasNativeAddressMap(std::span<const u64> code) {
     return code.size() >= 2 && code.back() == NativeAddressMapMagic;
 }
-inline void AppendNativeAddressMap(std::vector<u64>& code, std::span<const u32> offsets) {
+inline void AppendNativeAddressMap(std::vector<u64>& code, std::span<const u32> offsets,
+                                   size_t first_target = 0) {
     if (offsets.empty()) return;
-    for (u32 index : offsets) code.push_back(0x50U + index * 8 + ((index + 1) / 3) * 8);
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const u32 index = offsets[i];
+        code.push_back(i < first_target ? 0 : 0x50U + index * 8 + ((index + 1) / 3) * 8);
+    }
     code.push_back(offsets.size());
     code.push_back(NativeAddressMapMagic);
 }

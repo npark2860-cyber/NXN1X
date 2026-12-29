@@ -588,6 +588,21 @@ std::shared_ptr<const LoweredNativeCode> SelectNvn2Frontend(
     Shader::Maxwell::Flow::CFG cfg{reference, flow, start, false};
     const auto baseline = Shader::Maxwell::TranslateProgram(inst, blocks, reference, cfg, host_info);
     if (const auto reason = InterfaceMismatch(direct, baseline); !reason.empty()) {
+        if (TraceNativeRejections() && reason == "resource layout") {
+            const auto& a = direct.info;
+            const auto& b = baseline.info;
+            LOG_INFO(Shader, "amp reject {:016x} resource differences: cbuf_mask={} sizes={} "
+                     "cbuf={} ssbo={} texbuf={} imgbuf={} texture={} image={} base={} count={} used={}",
+                     legacy->native_program_key, a.constant_buffer_mask != b.constant_buffer_mask,
+                     a.constant_buffer_used_sizes != b.constant_buffer_used_sizes,
+                     a.constant_buffer_descriptors != b.constant_buffer_descriptors,
+                     a.storage_buffers_descriptors != b.storage_buffers_descriptors,
+                     a.texture_buffer_descriptors != b.texture_buffer_descriptors,
+                     a.image_buffer_descriptors != b.image_buffer_descriptors,
+                     a.texture_descriptors != b.texture_descriptors,
+                     a.image_descriptors != b.image_descriptors, a.nvn_buffer_base != b.nvn_buffer_base,
+                     a.nvn_buffer_count != b.nvn_buffer_count, a.nvn_buffer_used != b.nvn_buffer_used);
+        }
         return fallback(reason);
     }
     NoteNativeChoice(candidate.LoweredNative()->native_program_key, true, "verified");

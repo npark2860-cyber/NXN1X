@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -220,9 +221,9 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(16);
         operand(24, input.Bits(73, 1) ? 2 : 1);
         break;
-    case 0x36d: // TXD.B: handle followed by the two coordinates
+    case 0x36d: // TXD.B: handle, coordinates and optional array layer
         operand(16, std::min(2U, static_cast<u32>(std::popcount(input.Bits(72, 4)))));
-        operand(24, 3);
+        operand(24, input.Bits(61, 3) == 5 && UseReEngineNvnPath() ? 4 : 3);
         operand(32, 4);
         if (const auto n = std::popcount(input.Bits(72, 4)); n > 2) operand(64, n - 2);
         break;

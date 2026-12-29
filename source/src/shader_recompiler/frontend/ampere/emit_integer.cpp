@@ -10,6 +10,7 @@
 // One file holds the whole family, uniform twins included, so it is longer than most: the twins
 // share every emitter with their vector rows.
 
+#include "shader_recompiler/re4_ui_shader.h"
 #include <algorithm>
 #include <array>
 #include <initializer_list>
@@ -568,7 +569,7 @@ bool IsLegacyMultiplyAdd(const Context& c) {
         if (is_extended) {
             return is_zero_product && (!c.IsUniform() || c.Bits(87, 3) == PT);
         }
-        return !negates_register_addend || is_zero_product;
+        return !c.IsUniform() || !negates_register_addend || is_zero_product;
     case 3:
         if (is_extended) {
             return c.Bits(24, 8) == RZ && c.Bits(64, 8) == RZ && c.Bit(73) && !c.Bit(63);
@@ -582,8 +583,13 @@ bool IsLegacyMultiplyAdd(const Context& c) {
         return !is_extended && !negates_register_addend;
     case 2:
     case 5:
-    case 7:
         return !is_extended;
+    case 7:
+        // IMAD.X Rd, RZ, RZ, URc, Pn. Imad already checks the PT result
+        // and the integer modifiers. Only the low six UR bits and its
+        // inversion flag may be set in the uniform operand word.
+        return !is_extended || (UseReEngineNvnPath() && c.Bits(24, 8) == RZ && c.Bits(64, 8) == RZ &&
+                                c.Bit(91) && c.Bits(38, 25) == 0);
     default:
         return false;
     }
@@ -601,6 +607,11 @@ void Imad(Context& c) {
         c.Refuse("IMAD carry result");
     }
     const bool is_extended{c.Bit(74)};
+    // FE24_IMAD_1 was admitted with the RE uniform carry lowering.
+    if (is_extended && !c.IsUniform() && c.Bits(0, 12) == 0xe24 && !UseReEngineNvnPath()) {
+        c.Refuse("IMAD.X uniform addend");
+        return;
+    }
     if (!is_extended && c.Bits(87, 4) != 0xf) {
         c.Refuse("IMAD carry source without .X");
     }

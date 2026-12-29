@@ -102,9 +102,9 @@ static pthread_mutex_t g_sub_mu = PTHREAD_MUTEX_INITIALIZER;
 static void s46_drain(int why);
 static _Atomic int g_event_waits, g_event_pending;
 static void ev_resume(void);
-static void ev_forget(uint64_t serial);
+static void ev_finalize_queue(uint64_t serial);
 static uint64_t queue_fence_ticket(const NVNqueue *q);
-static int s46_fin_queue(const void *t);   // s46pc: a texture's (tex_t) finalization queued behind the replay work (1), or 0: do it here
+static int s46_fin_queue(const void *t, uint64_t through);   // s46pc: a texture's (tex_t) finalization queued behind the replay work (1), or 0: do it here
 uint64_t nvn_fence_now(void);
 static int nvn_fence_wait(uint64_t api, uint64_t timeout_ns);
 uint64_t g_nvn_fs_ticket; int g_nvn_fs_skip;   // OP_FENCE_SYNC's value (gfx_vk_exec.c); skipped when the submit marked the syncs
@@ -742,7 +742,22 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     ft_add(o);
     return 1;
 }
-NVN(nvnTextureFinalize, void, NVNtexture *t) { if (!s46_fin_queue(TX(t))) { s46_drain(3); ft_del(TX(t)->serial); mtl_tex_release(TX(t)); } TX(t)->magic = 0; }   // s46pc
+uint64_t nvn_jobs_queued(void);
+__attribute__((weak)) void mtl_tex_release_after(tex_t *t, uint64_t through) {
+    (void)through;
+    mtl_tex_release(t);
+}
+NVN(nvnTextureFinalize, void, NVNtexture *t) {
+    // A deferred finalizer can run after newer jobs have been queued.
+    // Take the cutoff at the API call, not on the replay thread.
+    const uint64_t through = nvn_jobs_queued();
+    if (!s46_fin_queue(TX(t), through)) {
+        s46_drain(3);
+        ft_del(TX(t)->serial);
+        mtl_tex_release_after(TX(t), through);
+    }
+    TX(t)->magic = 0;
+}
 NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
 NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
 NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
@@ -1013,6 +1028,7 @@ static void r130_tick(const win_t *o, int idx) {
 #define ACQ_ID_TAG (1ull << 62)
 static void acq_ensure_present_returned(uint64_t id);
 static void s46_queue_wait_acq(uint64_t id);
+static void queue_wait_ticket(queue_t *q, uint64_t ticket);
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit
 NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) {
     sync_t *so = (sync_t *)s;
@@ -1025,8 +1041,8 @@ NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f)
     slog(c == NVN_SYNC_CONDITION_GRAPHICS_WORLD_SPACE_COMPLETE ? "QueueFenceSync world-space" : "QueueFenceSync all", s, f, fv, 0);
 }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
-// A GPU-side wait on a sync: the host has a single queue that executes submissions in order, so commands before a queue fence are always done first. For a deferred acquire sync
-// (fenced 4 / ACQ_ID_TAG), record its acquire ID on the queue so the next QueueSubmitCommands ensures the window texture's previous present has returned before GPU replay writes to it
+// An acquire waits for a display buffer. A queue fence names a submit,
+// possibly still held by a GPU event on another guest queue.
 NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
     static int once;
     const sync_t *so = (const sync_t *)s;
@@ -1039,6 +1055,9 @@ NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) {
     if (fn == 4u && (fv & ACQ_ID_TAG)) {
         const uint64_t prev = atomic_exchange_explicit(&((queue_t *)q)->wait_acq, fv, memory_order_acq_rel);
         if (prev && prev != fv) s46_queue_wait_acq(prev);
+    } else if (fn == 1u && fv && q && atomic_load(&g_event_waits)) {
+        // Snapshot the value now. The caller can reuse or destroy the sync.
+        queue_wait_ticket((queue_t *)q, fv);
     }
     return 1;
 }
@@ -1359,7 +1378,7 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
-    s46_drain(4); pthread_mutex_lock(&g_sub_mu); ev_forget(((queue_t *)q)->serial); mtl_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
+    s46_drain(4); pthread_mutex_lock(&g_sub_mu); ev_finalize_queue(((queue_t *)q)->serial); mtl_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
 }
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
@@ -1862,7 +1881,6 @@ static _Atomic int g_s55st_n;
 static _Atomic uint64_t g_s55st_placed, g_s55st_hosted, g_s55st_bytes;
 static _Thread_local int t_s55st_host;   // a flush into a host-lent segment: nothing waits again
 static uint8_t *cmd_alloc(cmd_t *o, uint32_t size);
-static void usnp_moved(const void *old, void *moved);   // ubosnap: a marker record moved by s55order (below, with the marker tables)
 static int s55st_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("DM_S55_ORDER"); on = !(e && *e == '0'); LOG("[nvn] s55order: a record past the game's memory waits for its callback's memory: %s (DM_S55_ORDER)", on ? "on" : "off"); }
@@ -1935,7 +1953,6 @@ static void s55st_flush(cmd_t *o, s55st_t *s, int host) {
         uint8_t *p = cmd_alloc(o, size);
         memcpy(p, tmp + at + 8, size);
         rec_moved(p, buf + at + 8, size);   // (its snapshot pointers were into the waiting buffer)
-        usnp_moved(buf + at + 16, p + 8);   // (a ubosnap marker, registered by its body after the 8-byte header, at its waiting place)
         at += 8 + size;
         recs++;
     }
@@ -2203,9 +2220,7 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
 // A recording starts with its first command, as in NVN: no BEGIN record, and an empty recording takes no command memory, only its control entry. Games size command memory
 // by GetCommandMemoryUsed (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands,
 // and with an 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
-static void ubosnap_begun(const void *c); static void ubosnap_ended(const void *c, uint64_t h);   // ubosnap (below)
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
-    ubosnap_begun(c);   // ubosnap
     cmd_t *o = CB(c);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
@@ -2229,7 +2244,6 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     ctl_put(o, o->ctl_q[0] | CTL_LAST); o->ctl_q[0] = 0;
     uint8_t *h = o->ctl_list; o->ctl_list = NULL;
 #if DM_WINDOWS
-    ubosnap_ended(c, (uint64_t)(uintptr_t)h);   // ubosnap
     cbev(o, 'E', (uintptr_t)h, (uint64_t)(uintptr_t)o->cur);
 #endif
     return (NVNcommandHandle)h;
@@ -2280,7 +2294,13 @@ NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcom
     }
 }
 // CopyCommands: the called recording's records are copied into the caller's command memory, as the driver copies the GPU commands; the source may be recorded over at once.
-// A ubosnap marker is not the copy's (its buffers are taken for the handle it was recorded in)
+// A copied uniform marker still belongs to its bind. Its reference is
+// assigned only after the host has resolved all submitted pieces.
+typedef struct { uint32_t magic, stage, index, pad; uint64_t ref; } p_ubo_snap;
+enum { USNP_MAGIC = 0x504e5355u };
+static _Atomic int g_usnp_active;
+static void ubosnap_take(int n, uint64_t *lists);
+static void ubosnap_release(const uint64_t *lists);
 NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
     cmd_t *o = CB(c);
     if (!o->recording) { LOG("[RED] CopyCommands outside a recording"); return; }
@@ -2291,7 +2311,11 @@ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcom
             const uint8_t *const base = ctl_addr(v), *p = base; const uint64_t len = ctl_piece_bytes(v); op_hdr r; int k;
             while ((k = nvn_piece_next(p, len - (uint64_t)(p - base), &r)) > 0) {
                 uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size); rec_moved(d, p, r.size);
-                if (r.op == OP_BEGIN) memset(d + 8, 0, r.size - 8);
+                if (r.op == OP_BEGIN) {
+                    p_ubo_snap *m = (p_ubo_snap *)(d + sizeof r);
+                    if (r.size == sizeof r + sizeof *m && m->magic == USNP_MAGIC) m->ref = 0;
+                    else memset(d + sizeof r, 0, r.size - sizeof r);
+                }
                 p += r.size;
             }
             if (k < 0) piece_red((const void *)(uintptr_t)h[i], base, len, p);
@@ -2326,9 +2350,14 @@ static uint64_t *nvn_submit_lists(int n, const NVNcommandHandle *h, uint64_t api
     uint64_t *l = malloc((size_t)(n > 0 ? n : 1) * sizeof *l);
     if (!l) die("NVN submit: out of memory for the command lists");
     for (int i = 0; i < n; i++) l[i] = (uint64_t)(uintptr_t)nvn_submit_list(h[i], api);
+    if (n && atomic_load_explicit(&g_usnp_active, memory_order_acquire)) ubosnap_take(n, l);
     return l;
 }
-static void nvn_submit_free(int n, uint64_t *l) { for (int i = 0; i < n; i++) free((void *)(uintptr_t)l[i]); free(l); }
+static void nvn_submit_free(int n, uint64_t *l) {
+    if (atomic_load_explicit(&g_usnp_active, memory_order_acquire)) ubosnap_release(l);
+    for (int i = 0; i < n; i++) free((void *)(uintptr_t)l[i]);
+    free(l);
+}
 static void record_event(NVNcommandBuffer *c, const NVNevent *e, uint32_t op, uint32_t mode, uint32_t value) {
     uint8_t *p = cmd_alloc(CB(c), 24); put_hdr(p, op, 24);
     volatile uint32_t *word = ((const ev_t *)e)->val;
@@ -2450,10 +2479,26 @@ NVN(nvnCommandBufferBindDepthStencilState, void, NVNcommandBuffer *c, const NVNd
 NVN(nvnCommandBufferBindVertexAttribState, void, NVNcommandBuffer *c, int n, const NVNvertexAttribState *st) {
     // 32 on NVN2 (16 on NVN): Yoshi and the Mysterious Book's Unreal Engine 5.4 binds 17, the last on its own stream, and refusing the bind left the scene's draws without vertex layouts: a black scene
     if (n < 0 || n > 32) { LOG("[RED] BindVertexAttribState n=%d", n); return; }
+#if DM_WINDOWS
+    p_vertex_words packed;
+    const size_t bytes = pack_vertex_words(&packed, st, (unsigned)n);
+    if (bytes) {
+        memcpy(rec(c, OP_BIND_VATTR, bytes), &packed, bytes);
+        return;
+    }
+#endif
     p_bind_vattr *r = RECN(c, OP_BIND_VATTR, p_bind_vattr, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 4 * n);
 }
 NVN(nvnCommandBufferBindVertexStreamState, void, NVNcommandBuffer *c, int n, const NVNvertexStreamState *st) {
     if (n < 0 || n > 16) { LOG("[RED] BindVertexStreamState n=%d", n); return; }
+#if DM_WINDOWS
+    p_vertex_words packed;
+    const size_t bytes = pack_vertex_words(&packed, st, 2u * (unsigned)n);
+    if (bytes) {
+        memcpy(rec(c, OP_BIND_VSTREAM, bytes), &packed, bytes);
+        return;
+    }
+#endif
     p_bind_vstream *r = RECN(c, OP_BIND_VSTREAM, p_bind_vstream, st, n); r->first = 0; r->n = n; memcpy(r->st, st, 8 * n);
 }
 NVN(nvnCommandBufferBindVertexBuffers, void, NVNcommandBuffer *c, int first, int n, const NVNbufferRange *rg) {
@@ -2472,132 +2517,170 @@ static inline NVNshaderStage st_host(NVNshaderStage st) { return (unsigned)st ==
 // ubosnap (NPARK 11-23, Ocarina of Time's one-frame white flash; docs OCARINA_FLASH_FINDINGS_2026-11-23.md): in the flash frame a depth draw read its vertex-stage uniform buffer 0
 // (Eden's bank 3, the 0x3500 camera block; the game alternates two copies of it, 0x32365bb000 / 0x32365be500) and wrote no depth, so the EQUAL-tested foliage after it went and the
 // scene brightened. The console's GPU reads that buffer when it runs the draw, at most about a frame after the submit; NXN1X's replay and GPU may run later, after the game has
-// written the same copy for a later frame. Each such bind now records a marker after it (OP_BEGIN, ignored elsewhere: magic 'USNP', stage, index, snapshot ref); at the
-// nvnQueueSubmitCommands that follows, the buffer's bytes are copied into a ring here and the ref written into the marker. The replay compares them with memory when it
-// builds the binding (gfx_vk_exec.c cbuf_desc): different = the game wrote the buffer after the submit (counted and logged), and the draw reads the submit's bytes. Ocarina
-// of Time only; DM_VK_UBO_SNAP=0 off (no markers)
-// ubosnap2 (NPARK 11-23: with only the vertex buffer 0 taken, "the light on the castle trembles": its draws had the submit's camera and the next frame's lighting from the other
-// buffers): every uniform buffer bind of every stage now records a marker. Markers are kept per command buffer (cb table below); at the submit the buffers of the submitted
-// handles are copied, once per (address, size) per submit (an open-addressed table), into a 64 MiB ring; per submit at most 32 MiB, past that the rest read memory as before
-// (counted). The copies and their time are logged every 600 submits
-typedef struct { uint32_t magic, stage, index, pad; uint64_t ref; } p_ubo_snap;
-enum { USNP_MAGIC = 0x504e5355u, USNP_CBS = 512, USNP_SEEN = 1 << 14 };
+// written the same copy for a later frame. Keep the marker layout, and
+// resolve every stage's bytes once per (address, size) at submission.
+// A bind and its marker can be in different pieces. CallCommands borrows
+// those pieces and CopyCommands duplicates them. Neither the handle nor a
+// mutable marker in guest command memory identifies a particular submission.
+enum { USNP_SEEN = 1 << 14 };
 static const uint64_t USNP_RING = 64ull << 20, USNP_CAP = 32ull << 20;
-static uint8_t *g_usnp_ring; static uint64_t g_usnp_head, g_usnp_seq; static pthread_mutex_t g_usnp_mu = PTHREAD_MUTEX_INITIALIZER;
-typedef struct { p_ubo_snap *m; uint64_t a, n; } usnp_ent;
-static struct { const void *c; uint64_t h; int n, cap; usnp_ent *e; } g_usnp_cb[USNP_CBS]; static int g_usnp_ncb;
-static uint64_t g_usnp_drop, g_usnp_taken, g_usnp_bytes, g_usnp_capped, g_usnp_subs, g_usnp_ns, g_usnp_marks;
-typedef struct { uint64_t seq, a, n; uint32_t state, pad; } usnp_hdr;   // at the start of each ring entry (the replay checks it before it reads); state: the replay's compare, 0 not yet, 1 same as memory, 2 different
+typedef struct { uint64_t seq, a, n; uint32_t state, pad; } usnp_hdr;
+static pthread_mutex_t g_usnp_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_usnp_ring;
+static uint64_t g_usnp_head, g_usnp_seq, g_usnp_gen;
+static struct { uint64_t a, n, ref, gen; } g_usnp_seen[USNP_SEEN];
+static uint64_t g_usnp_marks, g_usnp_taken, g_usnp_bytes, g_usnp_subs, g_usnp_ns, g_usnp_capped;
+
+// Event waits can let a later job finish first. Keep each job's ring bytes
+// pinned through CPU replay. GPU descriptors get their own slot-owned storage.
+typedef struct usnp_pin {
+    const uint64_t *lists;
+    uint64_t begin;
+    struct usnp_pin *next;
+} usnp_pin;
+static usnp_pin *g_usnp_pins;
+
 static int ubosnap_on(void) {
     static int v = -1;
     if (v < 0) { int nvnh_oot_upscale_standin(void); const char *e = getenv("DM_VK_UBO_SNAP"); v = !(e && *e == '0') && nvnh_oot_upscale_standin();
         if (nvnh_oot_upscale_standin()) LOG("[nvn] ubosnap: every uniform buffer taken at each submit for the replay %s (DM_VK_UBO_SNAP)", v ? "on" : "off"); }
     return v;
 }
-static int usnp_cb_find(const void *c, int make) {   // under g_usnp_mu
-    for (int k = 0; k < g_usnp_ncb; k++) if (g_usnp_cb[k].c == c) return k;
-    if (!make || g_usnp_ncb == USNP_CBS) return -1;
-    g_usnp_cb[g_usnp_ncb].c = c; g_usnp_cb[g_usnp_ncb].h = 0; g_usnp_cb[g_usnp_ncb].n = 0; return g_usnp_ncb++;
+
+static void ubosnap_mark(NVNcommandBuffer *c, int st, int i) {
+    *REC(c, OP_BEGIN, p_ubo_snap) = (p_ubo_snap){USNP_MAGIC, (uint32_t)st, (uint32_t)i, 0, 0};
+    if (!atomic_load_explicit(&g_usnp_active, memory_order_relaxed))
+        atomic_store_explicit(&g_usnp_active, 1, memory_order_release);
 }
-static void ubosnap_mark(NVNcommandBuffer *c, int st, int i, uint64_t a, uint64_t n) {   // right after the bind record
-    p_ubo_snap *m = REC(c, OP_BEGIN, p_ubo_snap); *m = (p_ubo_snap){USNP_MAGIC, (uint32_t)st, (uint32_t)i, 0, 0};
+
+static void ubosnap_release(const uint64_t *lists) {
     pthread_mutex_lock(&g_usnp_mu);
-    const int k = usnp_cb_find(c, 1);
-    if (k >= 0 && g_usnp_cb[k].n == g_usnp_cb[k].cap) { const int nc = g_usnp_cb[k].cap ? 2 * g_usnp_cb[k].cap : 256; void *p = realloc(g_usnp_cb[k].e, sizeof(usnp_ent) * (size_t)nc); if (p) { g_usnp_cb[k].e = p; g_usnp_cb[k].cap = nc; } }
-    if (k >= 0 && g_usnp_cb[k].n < g_usnp_cb[k].cap) { g_usnp_cb[k].e[g_usnp_cb[k].n++] = (usnp_ent){m, a, n}; g_usnp_marks++; } else g_usnp_drop++;   // (no room: that bind reads memory, as before)
-    pthread_mutex_unlock(&g_usnp_mu);
-}
-// ubosnap3 (NPARK 11-23 23:41, the castle light still trembles; the log: 4068 snapshots "gone" against 18187 found): the markers were kept per command buffer and a new
-// BeginRecording dropped them, so a handle ended before (a game records several handles in one command buffer and submits them later, or submits one handle again) was
-// never refreshed: its markers kept a ref from an older submit, the ring's old bytes (an older frame's constants) or "gone". Now EndRecording moves the markers to a table
-// per handle (g_usnp_h); a submit refreshes every marker of each handle it names, each time; a handle it names that is not in the table is counted (logged with the rest)
-enum { USNP_HS = 4096 };
-// ubosnap4: a handle is kept while it is still submitted: the slot a new handle takes is the one submitted longest ago (used), not the oldest recorded. Ocarina of Time
-// records some command buffers once (its light probe analysis among them) and submits them every frame; once 4,096 newer handles had been recorded they fell out of
-// the table and their markers were never refreshed again (500 of 1,300 handles a submit window "unknown")
-static struct { uint64_t h, used; int n; usnp_ent *e; } g_usnp_h[USNP_HS]; static int g_usnp_hn;
-static uint64_t g_usnp_clock;   // submits so far: a handle's used
-static int usnp_h_slot(void) {   // under g_usnp_mu: a free slot, else the one submitted longest ago
-    if (g_usnp_hn < USNP_HS) return g_usnp_hn++;
-    int best = 0;
-    for (int i = 1; i < USNP_HS; i++) if (g_usnp_h[i].used < g_usnp_h[best].used) best = i;
-    return best;
-}
-static uint64_t g_usnp_unknown, g_usnp_handles;
-static int usnp_h_find(uint64_t h) {   // under g_usnp_mu
-    for (int k = 0; k < g_usnp_hn; k++) if (g_usnp_h[k].h == h) return k;
-    return -1;
-}
-// usnpmove (NPARK 11-30: Ocarina of Time's flower beds vanish once an area has loaded; fine in 2.5, not in 2.5.1): s55order writes a record that does not fit
-// into a waiting buffer and moves it into the game's memory later (s55st_flush). A marker written there was registered at its waiting place, so every submit
-// wrote its ref into the waiting buffer and the marker the replay reads kept ref 0: that bind read the game's memory (a later frame's constants) and not the
-// submit's bytes. The registration follows the marker to where it lies
-static void usnp_moved(const void *old, void *moved) {
-    const p_ubo_snap *m = moved;
-    if (((const op_hdr *)moved - 1)->op != OP_BEGIN || m->magic != USNP_MAGIC) return;
-    pthread_mutex_lock(&g_usnp_mu);
-    int found = 0;
-    for (int k = 0; k < g_usnp_ncb && !found; k++)
-        for (int i = 0; i < g_usnp_cb[k].n; i++) if (g_usnp_cb[k].e[i].m == old) { g_usnp_cb[k].e[i].m = (p_ubo_snap *)moved; found = 1; break; }
-    pthread_mutex_unlock(&g_usnp_mu);
-    static _Atomic uint64_t n_moved, n_lost;
-    const uint64_t k = atomic_fetch_add(found ? &n_moved : &n_lost, 1) + 1;
-    if (k <= 4 || (k & (k - 1)) == 0) LOG("[nvn] usnpmove: a ubosnap marker moved by s55order %s (%llu so far)", found ? "follows to its place" : "[RED] was not registered", (unsigned long long)k);
-}
-static void ubosnap_begun(const void *c) {   // nvnCommandBufferBeginRecording: c records a new handle; markers not ended yet go (their handle never ended)
-    if (!g_usnp_ncb) return;
-    pthread_mutex_lock(&g_usnp_mu); const int k = usnp_cb_find(c, 0); if (k >= 0) { g_usnp_cb[k].n = 0; g_usnp_cb[k].h = 0; } pthread_mutex_unlock(&g_usnp_mu);
-}
-static void ubosnap_ended(const void *c, uint64_t h) {   // nvnCommandBufferEndRecording: the markers c recorded since its BeginRecording belong to handle h, for every submit of h
-    if (!g_usnp_ncb || !h) return;
-    pthread_mutex_lock(&g_usnp_mu);
-    const int k = usnp_cb_find(c, 0);
-    if (k >= 0) {
-        int j = usnp_h_find(h);   // (the same memory recorded again gives the same handle: its old markers go)
-        if (j < 0) j = usnp_h_slot();
-        g_usnp_h[j].used = g_usnp_clock;
-        free(g_usnp_h[j].e); g_usnp_h[j].h = h; g_usnp_h[j].n = g_usnp_cb[k].n; g_usnp_h[j].e = NULL;
-        if (g_usnp_cb[k].n) { g_usnp_h[j].e = malloc(sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); if (g_usnp_h[j].e) memcpy(g_usnp_h[j].e, g_usnp_cb[k].e, sizeof(usnp_ent) * (size_t)g_usnp_cb[k].n); else g_usnp_h[j].n = 0; }
-        g_usnp_cb[k].n = 0; g_usnp_cb[k].h = h;
+    for (usnp_pin **it = &g_usnp_pins; *it; it = &(*it)->next) {
+        if ((*it)->lists != lists) continue;
+        usnp_pin *p = *it;
+        *it = p->next;
+        free(p);
+        break;
     }
     pthread_mutex_unlock(&g_usnp_mu);
 }
-static void ubosnap_take(int nh, const NVNcommandHandle *hs) {   // nvnQueueSubmitCommands: the bytes of every marked buffer of the submitted handles, once per (address, size)
-    if (!g_usnp_ncb || nh <= 0) return;
+
+// Under g_usnp_mu. Only take an address from the bind, never from a
+// marker. Keep the original per-submit payload cap and ring wrap checks.
+static uint64_t ubosnap_save(uint64_t a, uint64_t n, uint64_t limit, uint64_t *bytes) {
+    uint32_t s = (uint32_t)((((a >> 4) ^ (n * 0x9E3779B97F4A7C15ull)) * 0x9E3779B97F4A7C15ull) >> 50) & (USNP_SEEN - 1);
+    for (int probe = 0; probe < 64; probe++, s = (s + 1) & (USNP_SEEN - 1)) {
+        if (g_usnp_seen[s].gen != g_usnp_gen) break;
+        if (g_usnp_seen[s].a == a && g_usnp_seen[s].n == n) return g_usnp_seen[s].ref;
+    }
+    const uint64_t need = (sizeof(usnp_hdr) + n + 15) & ~15ull;
+    uint64_t start = g_usnp_head, off = start % USNP_RING;
+    if (off + need > USNP_RING) { start += USNP_RING - off; off = 0; }
+    if (*bytes + n > USNP_CAP || start + need > limit) { g_usnp_capped++; return 0; }
+    usnp_hdr *h = (usnp_hdr *)(g_usnp_ring + off);
+    __atomic_store_n(&h->seq, 0, __ATOMIC_RELEASE);
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)(h + 1), &got) != KERN_SUCCESS || got != n)
+        return 0;
+    h->a = a; h->n = n; h->state = 0;
+    const uint64_t seq = ++g_usnp_seq;
+    __atomic_store_n(&h->seq, seq, __ATOMIC_RELEASE);
+    const uint64_t ref = (off + 1) | (seq << 32);
+    g_usnp_head = start + need;
+    g_usnp_taken++; *bytes += n;
+    if (g_usnp_seen[s].gen != g_usnp_gen)
+        g_usnp_seen[s] = (typeof(g_usnp_seen[0])){a, n, ref, g_usnp_gen};
+    return ref;
+}
+
+// Only pieces containing snapshot markers need private command storage.
+// Keep them after OP_END in the list's allocation, with the same piece
+// boundaries for the event walker, dry pass and recording workers.
+static void ubosnap_list(uint64_t *list, uint64_t limit, uint64_t *bytes) {
+    uint8_t *b = (uint8_t *)(uintptr_t)*list;
+    const size_t stride = sizeof(op_hdr) + sizeof(p_piece);
+    size_t end = 0, capacity = 0;
+    while (((op_hdr *)(b + end))->op == OP_PIECE) {
+        p_piece pc;
+        memcpy(&pc, b + end + sizeof(op_hdr), sizeof pc);
+        if (pc.len > SIZE_MAX - capacity) die("NVN submit: invalid piece length");
+        capacity += pc.len;
+        end += stride;
+    }
+    size_t used = end + sizeof(op_hdr);
+    if (capacity > SIZE_MAX - used) die("NVN submit: invalid list length");
+    int expanded = 0;
+    p_bind_ubo_small bind = {0};
+    for (size_t at = 0; at < end; at += stride) {
+        p_piece pc;
+        memcpy(&pc, b + at + sizeof(op_hdr), sizeof pc);
+        const uint8_t *src = (const uint8_t *)(uintptr_t)pc.addr;
+        uint8_t *copy = NULL;
+        op_hdr hd;
+        for (uint64_t off = 0; nvn_piece_next(src + off, pc.len - off, &hd) > 0; off += hd.size) {
+            const uint8_t *payload = src + off + sizeof hd;
+            if (hd.op == OP_BIND_UBO_SMALL && hd.size == sizeof hd + sizeof bind) {
+                memcpy(&bind, payload, sizeof bind);
+                continue;
+            }
+            if (hd.op == OP_BEGIN && hd.size == sizeof hd + sizeof(p_ubo_snap)) {
+                p_ubo_snap m;
+                memcpy(&m, payload, sizeof m);
+                if (m.magic == USNP_MAGIC && bind.addr && bind.size && bind.size <= 65536 &&
+                    bind.stage < 6 && bind.index < 16 && m.stage == bind.stage && m.index == bind.index) {
+                    if (!copy) {
+                        if (!expanded) {
+                            b = realloc(b, used + capacity);
+                            if (!b) die("NVN submit: no storage for uniform markers");
+                            *list = (uintptr_t)b;
+                            expanded = 1;
+                        }
+                        copy = b + used; used += pc.len;
+                        memcpy(copy, src, pc.len);
+                        // Texture records can point into their own payload.
+                        op_hdr rec;
+                        for (uint64_t k = 0; nvn_piece_next(src + k, pc.len - k, &rec) > 0; k += rec.size)
+                            rec_moved(copy + k, src + k, rec.size);
+                        pc.addr = (uintptr_t)copy;
+                        memcpy(b + at + sizeof(op_hdr), &pc, sizeof pc);
+                    }
+                    m.ref = ubosnap_save(bind.addr, bind.size, limit, bytes);
+                    memcpy(copy + off + sizeof hd, &m, sizeof m);
+                    g_usnp_marks++;
+                }
+            }
+            bind.addr = 0;
+        }
+    }
+}
+
+static void ubosnap_take(int n, uint64_t *lists) {
     const uint64_t t0 = now_ns();
     pthread_mutex_lock(&g_usnp_mu);
     if (!g_usnp_ring) g_usnp_ring = malloc(USNP_RING);
-    static struct { uint64_t a, n, ref, gen; } seen[USNP_SEEN]; static uint64_t gen; gen++;
-    uint64_t bytes = 0;
-    for (int j = 0; j < nh && g_usnp_ring; j++) {
-        const int k = usnp_h_find((uint64_t)hs[j]); g_usnp_handles++;
-        if (k < 0) { g_usnp_unknown++; continue; }
-        g_usnp_h[k].used = ++g_usnp_clock;   // ubosnap4: still submitted
-        for (int q = 0; q < g_usnp_h[k].n; q++) {
-            const uint64_t a = g_usnp_h[k].e[q].a, n = g_usnp_h[k].e[q].n; uint64_t ref = 0;
-            uint32_t s = (uint32_t)((((a >> 4) ^ (n * 0x9E3779B97F4A7C15ull)) * 0x9E3779B97F4A7C15ull) >> 50) & (USNP_SEEN - 1);
-            for (int probe = 0; probe < 64; probe++, s = (s + 1) & (USNP_SEEN - 1)) { if (seen[s].gen != gen) break; if (seen[s].a == a && seen[s].n == n) { ref = seen[s].ref; break; } }
-            if (!ref) {
-                if (bytes + n > USNP_CAP) { g_usnp_capped++; p_ubo_snap *m = g_usnp_h[k].e[q].m; if (m->magic == USNP_MAGIC) __atomic_store_n(&m->ref, 0, __ATOMIC_RELEASE); continue; }   // (past the cap: memory, as before; no older ref left)
-                const uint64_t need = (sizeof(usnp_hdr) + n + 15) & ~15ull;
-                if (g_usnp_head + need > USNP_RING) g_usnp_head = 0;
-                usnp_hdr *h = (usnp_hdr *)(g_usnp_ring + g_usnp_head); const uint64_t seq = ++g_usnp_seq;
-                __atomic_store_n(&h->seq, 0, __ATOMIC_RELEASE);
-                memcpy(h + 1, (const void *)(uintptr_t)a, n); h->a = a; h->n = n; h->state = 0; __atomic_store_n(&h->seq, seq, __ATOMIC_RELEASE);
-                ref = (g_usnp_head + 1) | (seq << 32); g_usnp_head += need; g_usnp_taken++; bytes += n;
-                if (seen[s].gen != gen) { seen[s].gen = gen; seen[s].a = a; seen[s].n = n; seen[s].ref = ref; }
-            }
-            p_ubo_snap *m = g_usnp_h[k].e[q].m;   // (only an untouched marker of a bind gets the ref)
-            if (m->magic == USNP_MAGIC && m->stage < 6 && m->index < 16) __atomic_store_n(&m->ref, ref, __ATOMIC_RELEASE);
-        }
+    const uint64_t begin = g_usnp_head;
+    uint64_t oldest = begin, bytes = 0;
+    for (usnp_pin *p = g_usnp_pins; p; p = p->next)
+        if (p->begin < oldest) oldest = p->begin;
+    g_usnp_gen++;
+    if (g_usnp_ring)
+        for (int i = 0; i < n; i++) ubosnap_list(&lists[i], oldest + USNP_RING, &bytes);
+    if (bytes) {
+        usnp_pin *p = malloc(sizeof *p);
+        if (!p) die("NVN submit: no storage for uniform ownership");
+        *p = (usnp_pin){lists, begin, g_usnp_pins};
+        g_usnp_pins = p;
     }
     g_usnp_bytes += bytes; g_usnp_ns += now_ns() - t0;
-    if (!(++g_usnp_subs % 600)) { LOG("[nvn] ubosnap: last 600 submits: %llu buffers taken, %.1f MB (%.2f ms in all), %llu past the 32 MB cap, %llu marks, %llu not marked (no room); %llu handles submitted, %llu without markers (unknown handle; %d handles kept)",
-        (unsigned long long)g_usnp_taken, g_usnp_bytes / 1048576.0, g_usnp_ns / 1e6, (unsigned long long)g_usnp_capped, (unsigned long long)g_usnp_marks, (unsigned long long)g_usnp_drop,
-        (unsigned long long)g_usnp_handles, (unsigned long long)g_usnp_unknown, g_usnp_hn);
-        g_usnp_taken = g_usnp_bytes = g_usnp_ns = g_usnp_capped = g_usnp_marks = g_usnp_drop = g_usnp_handles = g_usnp_unknown = 0; }
+    if (!(++g_usnp_subs % 600)) {
+        LOG("[nvn] ubosnap: last 600 submits: %llu buffers taken, %.1f MB (%.2f ms in all), %llu past snapshot capacity, %llu marks",
+            (unsigned long long)g_usnp_taken, g_usnp_bytes / 1048576.0, g_usnp_ns / 1e6,
+            (unsigned long long)g_usnp_capped, (unsigned long long)g_usnp_marks);
+        g_usnp_taken = g_usnp_bytes = g_usnp_ns = g_usnp_marks = g_usnp_capped = 0;
+    }
     pthread_mutex_unlock(&g_usnp_mu);
 }
+
 // the replay (gfx_vk_exec.c): the entry a marker's ref names for [a, a + n), NULL when it was overwritten since (the ring went round) or does not match; *state: its compare
 const uint8_t *nvn_ubosnap_get2(uint64_t ref, uint64_t a, uint64_t n, uint32_t **state) {
     if (!ref || !g_usnp_ring) return NULL;
@@ -2631,7 +2714,7 @@ NVN(nvnCommandBufferBindUniformBuffer, void, NVNcommandBuffer *c, NVNshaderStage
     ubo_watch(st_game, (int)st, i, a, n);
     const int snap = (unsigned)st < 6 && (unsigned)i < 16 && n && n <= 65536 && a && ubosnap_on();   // ubosnap2: every stage and index
     if ((unsigned)st < 6 && (unsigned)i < 16 && n <= UINT32_MAX) {
-        *REC(c, OP_BIND_UBO_SMALL, p_bind_ubo_small) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; if (snap) ubosnap_mark(c, st, i, a, n); return;
+        *REC(c, OP_BIND_UBO_SMALL, p_bind_ubo_small) = (p_bind_ubo_small){(uint16_t)st, (uint16_t)i, (uint32_t)n, a}; if (snap) ubosnap_mark(c, st, i); return;
     }
     *REC(c, OP_BIND_UBO, p_bind_buf) = (p_bind_buf){st, i, a, n};
 }
@@ -2923,9 +3006,11 @@ void dm_gfx_suspend(int on) {
 // textures, pools and queues: changing or finalizing one waits until the queue is empty.
 enum { S46_Q = 64, S46_MAP = 1024 };
 #include "nvn_event_index.h"
-typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, wait_acq, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; nvn_event_index events; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
+typedef struct { int kind, ll, n, has_crop; uint64_t serial, api, ptk, wait_acq, wait_api, *h; const tex_t *t; int crop[4]; double period; tex_t *fin; uint64_t tq; nvn_event_index events; } s46_job;   // kind 0 submit, 1 present, 2 texture finalization (s46pc: fin, a copy of the object)
 static void acq_ensure_present_returned(uint64_t id);
-static s46_job g_s46_q[S46_Q]; static uint64_t g_s46_head, g_s46_tail, g_s46_ptk, g_s46_pdone;   // under g_s46_mu (g_s46_ptk: the last present ticket)
+static s46_job g_s46_q[S46_Q];
+static uint64_t g_s46_head, g_s46_tail, g_s46_pdone;  // g_s46_mu: replay accepted the request, not necessarily displayed
+static _Atomic uint64_t g_s46_ptk;  // also reserved by synchronous presents during a live mode change
 static pthread_mutex_t g_s46_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_s46_cv = PTHREAD_COND_INITIALIZER;
 static volatile int g_s46_mode; static int g_s46_started, g_s46_bad;
 static _Atomic uint64_t g_api_issued, g_s46_busy_ns, g_s46_wait_ns, g_s46_marks, g_s46_jobs, g_s46_drains[6];
@@ -2948,16 +3033,32 @@ static uint64_t queue_fence_ticket(const NVNqueue *q) {
 // DM_VK_TEX_VERSIONS=0: 0 here too, as before
 static _Atomic uint64_t g_replaying_job;   // the submit job the replay thread is running (its api number), 0 between jobs
 static int regver_on(void) {
-    static int v = -1;
-    if (v < 0) {
+    static _Atomic int v = -1;
+    int value = atomic_load_explicit(&v, memory_order_relaxed);
+    if (value < 0) {
         const char *e = getenv("DM_VK_TEX_VERSIONS");
-        v = !(e && *e == '0');
-        LOG("[nvn] regver: a replayed job sees the texture registrations made before it was queued %s (DM_VK_TEX_VERSIONS)", v ? "on" : "off: the newest, as before");
+        value = !(e && *e == '0');
+        atomic_store_explicit(&v, value, memory_order_relaxed);
+        LOG("[nvn] regver: a replayed job sees the texture registrations made before it was queued %s (DM_VK_TEX_VERSIONS)", value ? "on" : "off: the newest, as before");
     }
-    return v;
+    return value;
 }
 uint64_t nvn_jobs_queued(void) { return regver_on() ? atomic_load(&g_api_issued) : 0; }
 uint64_t nvn_replaying_job(void) { return regver_on() ? atomic_load(&g_replaying_job) : 0; }
+// A later ticket can have committed while an earlier one is waiting on
+// an event. Return an actual reader in (after, through], not just the
+// contiguous watermark. A missing slot above the watermark is pending.
+uint64_t nvn_pending_reader(uint64_t after, uint64_t through) {
+    if (through <= after || through <= atomic_load_explicit(&g_api_done, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_api_mu);
+    const uint64_t done = atomic_load_explicit(&g_api_done, memory_order_relaxed);
+    while (through > after && through > done && g_api_map[through % g_api_cap].api == through) --through;
+    pthread_mutex_unlock(&g_api_mu);
+    return through > after && through > done ? through : 0;
+}
+__attribute__((weak)) void mtl_tex_job_done(uint64_t api) { (void)api; }
+__attribute__((weak)) void mtl_tex_job_begin(uint64_t api) { (void)api; }
+
 static void api_committed(uint64_t api, uint64_t f) {
     pthread_mutex_lock(&g_api_mu);
     slog("ticket committed", NULL, (long long)api, f, 0);
@@ -2980,6 +3081,9 @@ static void api_committed(uint64_t api, uint64_t f) {
     while (done < g_api_top && g_api_map[(done + 1) % g_api_cap].api == done + 1) done++;
     atomic_store_explicit(&g_api_done, done, memory_order_release);
     pthread_cond_broadcast(&g_api_cv); pthread_mutex_unlock(&g_api_mu);
+    // The registration writer consults the ticket map under its own lock.
+    // Drop g_api_mu first. No job will resolve another ID after commit.
+    mtl_tex_job_done(api);
 }
 static int nvn_fence_wait_host(uint64_t api, uint64_t timeout_ns) {   // 1 once the ticket's commit is done on the GPU (mtl_wait's contract)
     if (!api) return 1;
@@ -3048,8 +3152,32 @@ static _Atomic uint64_t g_s46_fast, g_s46_slow, g_s46_finq; static _Atomic int g
 static uint64_t g_s46_rd[12];
 #include "nvn_event_replay.inc"
 
+static void ev_finalize_queue(uint64_t serial) {
+    const uint64_t discarded = ev_forget(serial);
+    if (discarded) {
+        // The host has stopped accepting guest calls and drained s46. These
+        // tickets never reached the compositor, so don't carry a gap to reboot.
+        pthread_mutex_lock(&g_s46_mu);
+        g_s46_ptk -= discarded;
+        g_s46_pdone = g_s46_ptk;
+        pthread_mutex_unlock(&g_s46_mu);
+    }
+}
+
+static void s46_send_present(const s46_job *j, const tex_t *t) {
+    const uint64_t n = mtl_present(t, j->period, j->has_crop ? j->crop : NULL);
+    if (n != j->ptk && g_s46_bad++ < 4) LOG("[RED] s46: present ticket %llu came back as %llu (acquire waits for the ticket)", (unsigned long long)j->ptk, (unsigned long long)n);
+}
+
 static void *s46_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "dm-nvn-replay");
+    (void)arg;
+#if defined(DM_NXN1X) && defined(_WIN32)
+    // s46_start can detach us while Winpthreads is still using its borrowed handle.
+    extern void vk_name_self(const char *);
+    vk_name_self("dm-nvn-replay");
+#else
+    pthread_setname_np(pthread_self(), "dm-nvn-replay");
+#endif
     if (nvnh_replay_thread_hook) nvnh_replay_thread_hook();
     static int rd = -1; if (rd < 0) { const char *e = getenv("DM_VK_REPLAYDIAG"); rd = e && *e == '1'; }   // replaydiag (log only): g_s46_rd parts, in s46_tick's line
     for (;;) {
@@ -3076,13 +3204,16 @@ static void *s46_main(void *arg) {
             gfx_leave();
             S46RD(7);
         } else if (j.kind == 1) {
+            const int ordered = atomic_load(&g_event_waits);
+            if (ordered) pthread_mutex_lock(&g_sub_mu);
             gfx_enter();
-            uint64_t n = mtl_present(j.t, j.period, j.has_crop ? j.crop : NULL);
+            if (ordered) ev_present(&j, j.t, s46_send_present);
+            else s46_send_present(&j, j.t);
             gfx_leave();
+            if (ordered) pthread_mutex_unlock(&g_sub_mu);
             S46RD(8);
-            if (n != j.ptk && g_s46_bad++ < 4) LOG("[RED] s46: present ticket %llu came back as %llu (acquire waits for the ticket)", (unsigned long long)j.ptk, (unsigned long long)n);
         } else if (j.kind == 2) {   // s46pc: a texture finalized while the jobs before it were queued: what nvnTextureFinalize does on the host, now that they are replayed
-            ft_del(j.fin->serial); mtl_tex_release(j.fin); free(j.fin);
+            ft_del(j.fin->serial); mtl_tex_release_after(j.fin, j.api); free(j.fin);
             S46RD(9);
         } else if (j.kind == 3) {
             if (j.wait_acq) acq_ensure_present_returned(j.wait_acq);
@@ -3126,13 +3257,41 @@ static void s46_queue_wait_acq(uint64_t id) {
     s46_drain(0);
     acq_ensure_present_returned(id);
 }
+// Insert an ordered dependency, not a host wait. Even a subsequent
+// FenceSync or Present with no intervening draw must observe this edge.
+// No extra GPU command buffer is needed. Without deferred events the
+// single host queue and its global fence already preserve this ordering.
+static void queue_wait_ticket(queue_t *q, uint64_t ticket) {
+    if (atomic_load(&q->last_submit) == ticket) return;
+    s46_job j = {.serial = q->serial, .wait_api = ticket};
+    const int async = g_s46_mode;
+    if (async) {
+        dm_host_mutex_lock(&g_s46_mu);
+    } else {
+        s46_drain(0);
+        dm_host_mutex_lock(&g_sub_mu);
+    }
+    j.api = atomic_fetch_add(&g_api_issued, 1) + 1;
+    atomic_store(&q->last_submit, j.api);
+    if (async) {
+        s46_start();
+        s46_push(&j);
+        pthread_mutex_unlock(&g_s46_mu);
+    } else {
+        dm_host_work++; mtl_prepare(); dm_host_work--;
+        gfx_enter();
+        replay_submit(j, 0, NULL);
+        pthread_mutex_unlock(&g_sub_mu);
+        gfx_leave();
+    }
+}
 // s46pc (s46_fin.h): a finalized texture's host steps queued behind the replay work instead of waiting for it. DM_VK_FIN_DEFER=0: wait as before
-static int s46_fin_queue(const void *t) {
+static int s46_fin_queue(const void *t, uint64_t through) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_FIN_DEFER"); on = !(e && *e == '0'); }
     dm_host_mutex_lock(&g_s46_mu);
     const int plan = s46_fin_plan(on, g_s46_head, g_s46_tail, g_s46_q, S46_Q, sizeof *g_s46_q, offsetof(s46_job, kind), offsetof(s46_job, t), t);
     if (plan != S46F_QUEUE) { pthread_mutex_unlock(&g_s46_mu); return 0; }
-    s46_job j = {0}; j.kind = 2;
+    s46_job j = {.kind = 2, .api = through};
     if (!(j.fin = malloc(sizeof *j.fin))) die("s46: finalize allocation failed");
     memcpy(j.fin, t, sizeof *j.fin);
     s46_push(&j); atomic_fetch_add(&g_s46_finq, 1);
@@ -3166,7 +3325,6 @@ static void s46_tick(void) {   // each present: the switch (live), and every 600
 static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *h);
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) { uint64_t t49 = s49n_begin(); s49i_nvnQueueSubmitCommands(q, n, h); s49n_end(S49N_SUBMIT, t49); }   // s49
 static void s49i_nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *h) {
-    ubosnap_take(n, h);   // ubosnap: the marked uniform buffers as they are at this submit (before the replay can see the lists)
     const uint64_t wait_acq = atomic_exchange_explicit(&((queue_t *)q)->wait_acq, 0, memory_order_acq_rel);
     if (g_s46_mode) {   // s46: queued for the replay thread, which runs the steps below in order
         uint64_t t46 = now_ns();
@@ -4353,7 +4511,7 @@ static void dkctl_log(int itv) {
 static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx);
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) { uint64_t t49 = s49n_begin(); s49i_nvnQueuePresentTexture(q, w, idx); s49n_end(S49N_PRESENT, t49); }   // s49
 static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
-    (void)q; win_t *o = (win_t *)w; o->presents++;
+    win_t *o = (win_t *)w; o->presents++;
     dm_ue_cvar_tick();
     if (fps_high()) high_cap_tick();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)dm_movie_playing(), __ATOMIC_RELAXED);   // the stubs' copy of the movie state (hle.h)
@@ -4387,44 +4545,46 @@ static void s49i_nvnQueuePresentTexture(NVNqueue *q, NVNwindow *w, int idx) {
         if (lag) usleep((useconds_t)lag * 1000);
     }
     s46_tick();
-    uint64_t t0;
-    if (g_s46_mode && idx >= 0 && idx < o->ntex && idx < 4) {   // s46: queued after this frame's submits; the game goes on once the replay is at most DM_VK_ASYNC presents behind
-        t0 = now_ns();
+    const int valid = idx >= 0 && idx < o->ntex && idx < 4;
+    const int async = g_s46_mode && valid;
+    if (!async) s46_drain(5);
+    const uint64_t t0 = now_ns();
+    if (valid) {
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
         nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
-        s46_job j = {0}; j.kind = 1; j.t = t; j.has_crop = crop != NULL; if (crop) memcpy(j.crop, crop, sizeof j.crop); j.period = present_period(o) / 1e9;
-        dm_host_mutex_lock(&g_s46_mu);
+        s46_job j = {.kind = 1, .serial = q ? ((const queue_t *)q)->serial : 0,
+                     .t = t, .has_crop = crop != NULL, .period = present_period(o) / 1e9};
+        if (crop) memcpy(j.crop, crop, sizeof j.crop);
+        const int ordered = !async && atomic_load(&g_event_waits);
+        if (async) dm_host_mutex_lock(&g_s46_mu);
+        else if (ordered) dm_host_mutex_lock(&g_sub_mu);
         j.ptk = ++g_s46_ptk;
+        if (!async) {
+            gfx_enter();
+            if (ordered) ev_present(&j, t, s46_send_present);
+            else s46_send_present(&j, t);
+            gfx_leave();
+        }
         pthread_mutex_lock(&g_acq_mu);
-        o->ticket[idx] = j.ptk; o->render_fence[idx] = 0;
+        o->ticket[idx] = j.ptk; o->render_fence[idx] = async ? 0 : nvn_fence_now();
         pthread_mutex_unlock(&g_acq_mu);
-        s46_start(); s46_push(&j);
-        uint64_t w46 = now_ns(); dm_host_work++;
-        unsigned present_lead = (unsigned)g_s46_mode;
+        if (async) {
+            s46_start(); s46_push(&j);
+            uint64_t w46 = now_ns(); dm_host_work++;
+            unsigned present_lead = (unsigned)g_s46_mode;
 #if defined(DM_NXN1X)
-        // Kokiri's scene lighting flickers when the guest starts another frame before
-        // this present has been replayed. The GPU and recording workers can still run.
-        if (present_lead == 1 && nvnh_opt(NVNH_OPT_OOT_JOIN_REPLAY_PRESENT)) present_lead = 0;
+            // Kokiri's scene lighting flickers when the guest starts another frame before
+            // replay accepts this present. An event may still need a later guest signal,
+            // so waiting for actual delivery here would block the producer.
+            if (present_lead == 1 && nvnh_opt(NVNH_OPT_OOT_JOIN_REPLAY_PRESENT)) present_lead = 0;
 #endif
-        while (g_s46_pdone + present_lead < j.ptk) pthread_cond_wait(&g_s46_cv, &g_s46_mu);
-        dm_host_work--; pthread_mutex_unlock(&g_s46_mu);
-        atomic_fetch_add(&g_s46_wait_ns, now_ns() - w46);
+            while (g_s46_pdone + present_lead < j.ptk) pthread_cond_wait(&g_s46_cv, &g_s46_mu);
+            dm_host_work--; pthread_mutex_unlock(&g_s46_mu);
+            atomic_fetch_add(&g_s46_wait_ns, now_ns() - w46);
+        } else if (ordered) {
+            pthread_mutex_unlock(&g_sub_mu);
+        }
         r130_tick(o, idx);
-    } else {
-    s46_drain(5);   // s46: back from the replay thread: its presents go first
-    gfx_enter();
-    t0 = now_ns();
-    if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
-        const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
-        nvn_cap_present(t, crop);   // DM_NVN_CAPTURE (nvn_capture.inc)
-        const uint64_t ptk = mtl_present(t, present_period(o) / 1e9, crop);
-        g_s46_ptk = ptk; r130_tick(o, idx);
-        const uint64_t rf = nvn_fence_now();
-        pthread_mutex_lock(&g_acq_mu);
-        o->ticket[idx] = ptk; o->render_fence[idx] = rf;
-        pthread_mutex_unlock(&g_acq_mu);
-    }
-    gfx_leave();
     }
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
@@ -4780,7 +4940,10 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
 enum { NVRUN = 1024, VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; int noalias; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
+// One bit per page boundary, under g_vp_mu. A set bit starts a new
+// physical run (including a hole). Leaf boundaries are always rechecked.
+typedef struct { vpte entry[VPT_LEAF]; uint64_t starts[VPT_LEAF / 64]; } vpt_leaf;
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpt_leaf **pt; struct vlog_ent *log; _Atomic uint64_t nlog; int noalias; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
@@ -4806,7 +4969,42 @@ void nxn1x_map_ev_begin(const void *a, uint64_t n); void nxn1x_map_ev_end(void);
 #define VP_EV_BEGIN(a, n) ((void)0)
 #define VP_EV_END() ((void)0)
 #endif
-static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+static _Atomic uint64_t g_vp_gen;   // bumped per mapping request or pool retirement
+// In contrast to a sparse tile's per-pool cursor, packaged images hold
+// the global page-table generation. Retain its last VLOG_N edits across
+// pools, including retirement. The writer and the snapshot use g_vp_mu.
+struct vp_edit { uintptr_t pool; uint64_t lo, hi; };
+static struct vp_edit g_vp_edits[VLOG_N];
+static uint64_t vpt_record(const struct vpool *v, uint64_t lo, uint64_t hi) {
+    const uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    if (nvnh_re_engine_replay()) g_vp_edits[gen % VLOG_N] = (struct vp_edit){(uintptr_t)v->pool, lo, hi};
+    return gen;
+}
+
+// A worker consumes immutable copies made before hand-out. The texture
+// walk's sorted scratch is single-owner, so check the edit ring directly
+// under the mapping lock. A pool retirement covers the whole address space.
+int nvn_re_inputs_unchanged(const NVNbufferRange *ranges, unsigned count,
+                            uint64_t since, uint64_t through) {
+    if (!nvnh_re_engine_replay() || !ranges || !count || !since ||
+        through <= since || through - since > VLOG_N) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int ok = atomic_load(&g_vp_gen) == through;
+    for (uint64_t i = since; ok && i < through; ++i) {
+        const struct vp_edit *edit = &g_vp_edits[(i + 1) % VLOG_N];
+        if (!edit->pool || edit->lo >= edit->hi) { ok = 0; break; }
+        for (unsigned j = 0; j < count; ++j) {
+            const uint64_t a = ranges[j].address, n = ranges[j].size;
+            if (!a || !n || n > UINT64_MAX - a || (a < edit->hi && edit->lo < a + n)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return ok;
+}
+
 static _Atomic uint64_t g_vp_min_lo = ~0ull, g_vp_max_hi = 0;   // fast lock-free bounds of reserved virtual pools
 uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail);
 #if defined(DM_NXN1X)
@@ -4852,6 +5050,8 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
 }
 static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     struct vpool *v = o->vp; if (!v) return;
+    // Retire every translation, even if the same pool address is reused.
+    if (nvnh_re_engine_replay()) vpt_record(v, 0, UINT64_MAX);
     for (int k = 0; k < v->nrun; k++) mtl_pool_del(v->base + v->run[k].lo);
     VP_EV_BEGIN(v->base, v->len); atomic_fetch_add(&g_vp_unmap_gen, 1); munmap(v->base, v->len); atomic_fetch_add(&g_vp_unmap_gen, 1); VP_EV_END();
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
@@ -4877,18 +5077,44 @@ static void vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
     v->nrun = nn; for (int k = 0; k < nn; k++) { v->run[k].lo = nl[k][0]; v->run[k].hi = nl[k][1]; }
 }
 // Page table of a sparse pool (see above). Caller holds g_vp_mu
-static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
+static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpt_leaf *l = v->pt[o >> 21]; return l ? &l->entry[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
+static void vpt_boundary(vpt_leaf *leaf, unsigned i) {
+    if (!i || i == VPT_LEAF) return;
+    const uint8_t *prev = leaf->entry[i - 1].phys, *next = leaf->entry[i].phys;
+    const uint64_t bit = 1ull << (i % 64);
+    if (prev ? (uintptr_t)next != (uintptr_t)prev + 0x1000 : next != NULL)
+        leaf->starts[i / 64] |= bit;
+    else
+        leaf->starts[i / 64] &= ~bit;
+}
+static unsigned vpt_run_end(const vpt_leaf *leaf, unsigned i) {
+    for (++i; i < VPT_LEAF; i = (i / 64 + 1) * 64) {
+        const uint64_t starts = leaf->starts[i / 64] & (~0ull << (i % 64));
+        if (starts) return i / 64 * 64 + (unsigned)__builtin_ctzll(starts);
+    }
+    return VPT_LEAF;
+}
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
 #if defined(DM_NXN1X)
     atomic_fetch_add_explicit(&g_content_sparse_busy, 1, memory_order_acq_rel);
 #endif
-    uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    const uint64_t base = (uintptr_t)v->base;
+    const uint64_t lo = base + voff;
+    const int runs = nvnh_re_engine_replay();
+    const uint64_t gen = lo < base || size > UINT64_MAX - lo ? vpt_record(v, 0, UINT64_MAX)
+                                                           : vpt_record(v, lo, lo + size);
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
     for (uint64_t o = 0; o < size; o += 0x1000) {
-        vpte **l = &v->pt[(voff + o) >> 21];
+        vpt_leaf **l = &v->pt[(voff + o) >> 21];
         if (!*l && !phys) continue;   // never mapped: stays unmapped
-        if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
-        (*l)[((voff + o) >> 12) & (VPT_LEAF - 1)] = (vpte){phys ? phys + o : NULL, gen};
+        if (!*l && !(*l = calloc(1, sizeof **l))) die("sparse pool page table allocation failed");
+        const unsigned i = ((voff + o) >> 12) & (VPT_LEAF - 1);
+        (*l)->entry[i] = (vpte){phys ? phys + o : NULL, gen};
+        if (!runs) continue;
+        vpt_boundary(*l, i);
+        // The next iteration repairs its left edge. The untouched page
+        // following the last update also needs its edge recomputed.
+        if (o + 0x1000 >= size) vpt_boundary(*l, i + 1);
     }
 #if defined(DM_NXN1X)
     atomic_fetch_sub_explicit(&g_content_sparse_busy, 1, memory_order_release);
@@ -5643,17 +5869,121 @@ uint64_t nvnh_content_sparse_address(uint64_t a, uint64_t n) {
     return result;
 }
 #endif
+struct vp_change { struct vp_edit edit; uint64_t gen, high; };
+static int vp_change_order(const void *l, const void *r) {
+    const struct vp_edit *a = &((const struct vp_change *)l)->edit;
+    const struct vp_edit *b = &((const struct vp_change *)r)->edit;
+    if (a->pool != b->pool) return a->pool < b->pool ? -1 : 1;
+    return (a->lo > b->lo) - (a->lo < b->lo);
+}
+
+// The caller holds vk_par_lock and rechecks gen before accepting a clean
+// translation. Keep a private snapshot across textures, including those
+// last used at different generations. Never retain or dereference a vpool.
+int nvn_sparse_mapping_status(const void *pool, uint64_t a, uint64_t n, uint64_t since, uint64_t gen) {
+    static struct vp_change changes[VLOG_N];
+    static uint64_t through;
+    static unsigned count;
+    if (!pool || !n || n > UINT64_MAX - a || !since || since >= gen || gen - since > VLOG_N)
+        return -1;
+    if (through != gen || gen - since > count) {
+        // Widen geometrically if progressively older textures appear.
+        unsigned want = (unsigned)(gen - since);
+        if (through == gen && want < count * 2) want = count * 2;
+        if (want > VLOG_N) want = VLOG_N;
+        if (want > gen) want = (unsigned)gen;
+        pthread_mutex_lock(&g_vp_mu);
+        if (atomic_load(&g_vp_gen) != gen) {
+            pthread_mutex_unlock(&g_vp_mu);
+            return -1;
+        }
+        for (unsigned i = 0; i < want; i++) {
+            const uint64_t k = gen - i;
+            changes[i] = (struct vp_change){g_vp_edits[k % VLOG_N], k, 0};
+        }
+        pthread_mutex_unlock(&g_vp_mu);
+        through = gen;
+        count = want;
+        if (count > 1) qsort(changes, count, sizeof *changes, vp_change_order);
+        uint64_t high = 0;
+        for (unsigned i = 0; i < count; i++) {
+            const struct vp_edit *e = &changes[i].edit;
+            if (!i || changes[i - 1].edit.pool != e->pool) high = 0;
+            if (e->hi > high) high = e->hi;
+            changes[i].high = high;
+        }
+    }
+    const uintptr_t key = (uintptr_t)pool;
+    unsigned lo = 0, hi = count;
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        const struct vp_edit *e = &changes[mid].edit;
+        if (e->pool < key || (e->pool == key && e->lo < a + n)) lo = mid + 1;
+        else hi = mid;
+    }
+    // A short later edit must not hide an earlier, enclosing one.
+    int overlap = 0;
+    while (lo) {
+        const struct vp_change *c = &changes[--lo];
+        if (c->edit.pool != key || c->high <= a) break;
+        if (c->gen <= since) continue;
+        if (!c->edit.lo && c->edit.hi == UINT64_MAX) return -1;
+        if (c->edit.hi > a && c->edit.hi > c->edit.lo) overlap = 1;
+    }
+    return overlap;
+}
+
+
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }
-uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
-    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
-    if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }
+static inline uint64_t sparse_copy_locked(const void *pool, void *dst, uint64_t a, uint64_t n) {
+    struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
+    if (!v) { memset(dst, 0, n); return n; }
     for (uint64_t p = 0, o = a - (uint64_t)(uintptr_t)v->base; p < n;) {
         uint64_t at = o + p, k = 0x1000 - (at & 0xFFF); if (k > n - p) k = n - p;
         const vpte *e = at < v->size ? vpt_get(v, at) : NULL;
         if (e && e->phys) memcpy((uint8_t *)dst + p, e->phys + (at & 0xFFF), k); else { memset((uint8_t *)dst + p, 0, k); miss += k; }
         p += k;
     }
-    pthread_mutex_unlock(&g_vp_mu); return miss;
+    return miss;
+}
+uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
+    pthread_mutex_lock(&g_vp_mu);
+    const uint64_t miss = sparse_copy_locked(pool, dst, a, n);
+    pthread_mutex_unlock(&g_vp_mu);
+    return miss;
+}
+// Use one page-table snapshot for the sampled words of a packaged image.
+// Keep the same zero fill and page-crossing rules, including the final
+// unaligned word. Never return a physical pointer to an unlocked caller.
+size_t nvn_sparse_sample_words(const void *pool, uint64_t a, size_t n, uint64_t out[512]) {
+    if (n < 8) return 0;
+    const size_t words = n / 8, step = words > 256 ? words / 256 : 1;
+    size_t count = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    // Resolve the virtual pool once. A straddling word still needs
+    // sparse_copy_locked's two-page lookup and zero filling.
+    struct vpool *v = vpool_at(pool, a);
+    if (v && n <= v->size - (a - (uintptr_t)v->base)) {
+        const uint64_t start = a - (uintptr_t)v->base;
+        for (size_t i = 0; i < words; i += step) {
+            const uint64_t offset = start + 8 * i;
+            const unsigned page_offset = offset & 4095;
+            if (page_offset > 4096 - 8) {
+                sparse_copy_locked(pool, out + count++, a + 8 * i, 8);
+                continue;
+            }
+            const vpte *e = vpt_get(v, offset);
+            uint64_t value = 0;
+            if (e && e->phys) memcpy(&value, e->phys + page_offset, sizeof value);
+            out[count++] = value;
+        }
+    } else {
+        for (size_t i = 0; i < words; i += step)
+            sparse_copy_locked(pool, out + count++, a + 8 * i, 8);
+    }
+    sparse_copy_locked(pool, out + count++, a + n - 8, 8);
+    pthread_mutex_unlock(&g_vp_mu);
+    return count;
 }
 // Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look)
 static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
@@ -5671,6 +6001,14 @@ static int vpt_walk(const void *pool, uint64_t a, uint64_t n, uint64_t gen, int 
     }
     if (!r && rs) r = fn(rs, (uint64_t)(re - rs), arg);
     pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Enumerate exactly the runs that nvn_sparse_since would check, including
+// partial end pages. The visitor retains metadata only. Pool retirement,
+// holes becoming mapped and concurrent edits invalidate the snapshot.
+int nvn_sparse_visit(const void *pool, uint64_t a, uint64_t n, uint64_t gen,
+                     int (*visit)(const uint8_t *, uint64_t, uint64_t), uint64_t context) {
+    return pool && n && n <= UINT64_MAX - a && gen && gen == atomic_load(&g_vp_gen) &&
+           !vpt_walk(pool, a, n, gen, visit, context) && gen == atomic_load(&g_vp_gen);
 }
 static _Thread_local const void *t_rw_span;   // the dirty tracker's range of the last run (nvn_dirty_since_cached)
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) {
@@ -5716,32 +6054,72 @@ static int run_protect_tile(const uint8_t *p, uint64_t n, uint64_t unused) { (vo
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }
 // Resolve a virtual pool (sparse vmode 2) address to its contiguous backing physical pool address (and mapped length).
 // Returns 0 if `a` is not in any virtual pool or its starting page is unmapped.
-uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
+// The write walker also needs the extent of a hole. A zero hole_limit
+// preserves the point lookup contract (unmapped -> zero available bytes).
+static uint64_t vpool_phys_run(uint64_t a, uint64_t *avail, uint64_t hole_limit) {
     if (avail) *avail = 0;
     if (!a) return 0;
     uint64_t min_lo = atomic_load_explicit(&g_vp_min_lo, memory_order_acquire);
     uint64_t max_hi = atomic_load_explicit(&g_vp_max_hi, memory_order_acquire);
-    if (a < min_lo || a >= max_hi) return 0;
-    uint64_t res = 0, run = 0;
+    if (!hole_limit && (a < min_lo || a >= max_hi)) return 0;
+    uint64_t res = 0, run = hole_limit;
     pthread_mutex_lock(&g_vp_mu);
     for (int k = vpool_first_locked(a); k < g_nvp; k++) {
         const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;
-        if (a < base || a - base >= v->size) continue;
+        // Outside a pool stop at the next reservation, including an
+        // earlier-priority range when a pool is only partially reserved.
+        if (a < base) {
+            if (base - a < run) run = base - a;
+            continue;
+        }
+        if (a - base >= v->size) continue;
         g_vp_hint = k;
         uint64_t off = a - base, o0 = off & ~0xFFFull;
         const vpte *e = vpt_get(v, o0);
-        if (e && e->phys) {
+        if (hole_limit && (!e || !e->phys)) {
+            // vpt_set maintains the edge from an unmapped page to a mapped
+            // one too. An absent leaf is wholly empty. Never cache a result
+            // beyond this lookup or call back into Vulkan under g_vp_mu.
+            if (run > v->size - off) run = v->size - off;
+            const uint64_t limit = off + run;
+            uint64_t at = o0;
+            while (at < limit) {
+                const vpt_leaf *leaf = v->pt[at >> 21];
+                const unsigned i = (at >> 12) & (VPT_LEAF - 1);
+                if (leaf && leaf->entry[i].phys) break;
+                const unsigned end = leaf ? vpt_run_end(leaf, i) : VPT_LEAF;
+                at += (uint64_t)(end - i) << 12;
+                if (end < VPT_LEAF) break;
+            }
+            if (at < limit) run = at - off;
+        } else if (e && e->phys) {
             const uint8_t *p0 = e->phys;
             res = (uint64_t)(uintptr_t)p0 + (off - o0);
             uint64_t mapped = 0x1000 - (off - o0);
             if (avail) {
                 uint64_t cap = 64ull << 20;
                 if (cap > v->size - off) cap = v->size - off;
-                for (uint64_t at = o0 + 0x1000; mapped < cap && at < v->size; at += 0x1000) {
-                    const vpte *f = vpt_get(v, at);
-                    if (!f || f->phys != p0 + (at - o0)) break;
-                    mapped += 0x1000;
+                if (!nvnh_re_engine_replay()) {
+                    for (uint64_t at = o0 + 0x1000; mapped < cap && at < v->size; at += 0x1000) {
+                        const vpte *f = vpt_get(v, at);
+                        if (!f || f->phys != p0 + (at - o0)) break;
+                        mapped += 0x1000;
+                    }
+                } else {
+                    // Report through the page containing the cap, as in the
+                    // page walk. An unaligned start may include a partial page.
+                    const uint64_t limit = (off + cap + 0xfff) & ~0xfffull;
+                    uint64_t at = o0;
+                    while (at < limit) {
+                        const vpt_leaf *leaf = v->pt[at >> 21];
+                        const unsigned i = (at >> 12) & (VPT_LEAF - 1);
+                        if (!leaf || (uintptr_t)leaf->entry[i].phys != (uintptr_t)p0 + (at - o0)) break;
+                        const unsigned end = vpt_run_end(leaf, i);
+                        at += (uint64_t)(end - i) << 12;
+                        if (end < VPT_LEAF) break;
+                    }
+                    mapped = (at < limit ? at : limit) - off;
                 }
                 if (mapped > v->size - off) mapped = v->size - off;
             }
@@ -5752,6 +6130,12 @@ uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
     pthread_mutex_unlock(&g_vp_mu);
     if (avail) *avail = run;
     return res;
+}
+uint64_t nvn_vpool_phys(uint64_t a, uint64_t *avail) {
+    return vpool_phys_run(a, avail, 0);
+}
+uint64_t nvn_vpool_write_run(uint64_t a, uint64_t remaining, uint64_t *span) {
+    return vpool_phys_run(a, span, remaining);
 }
 // Capture one input's page bases at a single mapping instant. Do not call
 // the Vulkan pool registry under g_vp_mu. A zero page denotes a hole, not
@@ -5826,6 +6210,7 @@ int nvn_in_vpool(uint64_t a) {
 }
 // Coalesced contiguous virtual -> physical runs across all sparse virtual pools: {v_lo, v_hi, phys_lo}.
 int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max) {
+    const int runs = nvnh_re_engine_replay();
     if (!out || max <= 0 || atomic_load_explicit(&g_vp_max_hi, memory_order_acquire) == 0) return 0;
     int n = 0;
     pthread_mutex_lock(&g_vp_mu);
@@ -5835,7 +6220,7 @@ int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max) {
         const uint64_t nleaves = (v->size + (2u << 20) - 1) >> 21;
         uint64_t cur_vlo = 0, cur_vhi = 0, cur_plo = 0;
         for (uint64_t l = 0; l < nleaves; l++) {
-            const vpte *leaf = v->pt[l];
+            const vpt_leaf *leaf = v->pt[l];
             if (!leaf) {
                 if (cur_vlo < cur_vhi) {
                     if (n < max) { out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++; }
@@ -5844,10 +6229,11 @@ int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max) {
                 continue;
             }
             const uint64_t loff = l << 21;
-            for (uint64_t p = 0; p < VPT_LEAF; p++) {
+            for (unsigned p = 0, end; p < VPT_LEAF; p = end) {
                 const uint64_t off = loff + (p << 12);
                 if (off >= v->size) break;
-                const uint8_t *ph = leaf[p].phys;
+                const uint8_t *ph = leaf->entry[p].phys;
+                end = runs ? vpt_run_end(leaf, p) : p + 1;
                 if (!ph) {
                     if (cur_vlo < cur_vhi) {
                         if (n < max) { out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++; }
@@ -5856,13 +6242,14 @@ int nvn_vpool_gmem_runs(uint64_t (*out)[3], int max) {
                     continue;
                 }
                 const uint64_t va = base + off, pa = (uint64_t)(uintptr_t)ph;
+                const uint64_t bytes = (uint64_t)(end - p) << 12;
                 if (cur_vlo < cur_vhi && va == cur_vhi && pa == cur_plo + (cur_vhi - cur_vlo)) {
-                    cur_vhi += 0x1000;
+                    cur_vhi += bytes;
                 } else {
                     if (cur_vlo < cur_vhi && n < max) {
                         out[n][0] = cur_vlo; out[n][1] = cur_vhi; out[n][2] = cur_plo; n++;
                     }
-                    cur_vlo = va; cur_vhi = va + 0x1000; cur_plo = pa;
+                    cur_vlo = va; cur_vhi = va + bytes; cur_plo = pa;
                 }
             }
         }

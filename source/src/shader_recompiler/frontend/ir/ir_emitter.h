@@ -133,6 +133,9 @@ public:
     void WriteGlobalU16(const U64& address, const U32& value);
     void WriteGlobalS16(const U64& address, const U32& value);
     void WriteGlobal32(const U64& address, const U32& value);
+    void WriteGlobal32(const U64& address, const U32& value, bool coherent) {
+        Inst(Opcode::WriteGlobal32, Flags{coherent}, address, value);
+    }
     void WriteGlobal64(const U64& address, const IR::Value& vector);
     void WriteGlobal128(const U64& address, const IR::Value& vector);
 

@@ -1403,13 +1403,42 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // A native fragment can read hundreds of material words. Keep the
     // pool-table search shared instead of specializing it at every call.
     const bool mapped_fragment = gmem && stage == Stage::Fragment;
-    const auto load_ctrl = [&]() -> spv::FunctionControlMask {
+    // The raw NVN2 lookup walks the pool table and checks storage ranges.
+    // Duplicating that search at every load dominates cold compute builds.
+    // Only share widths with multiple callers. Keep single reads inline.
+    std::array<u32, 3> load_calls{};
+    if (is_sw2 && gm_inline_cfg && gmem && stage == Stage::Compute && UseReEngineNvnPath() &&
+        !program.has_mapped_compute_range) {
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                switch (inst.GetOpcode()) {
+                case IR::Opcode::LoadGlobalU8:
+                case IR::Opcode::LoadGlobalS8:
+                case IR::Opcode::LoadGlobalU16:
+                case IR::Opcode::LoadGlobalS16:
+                case IR::Opcode::LoadGlobal32:
+                    ++load_calls[0];
+                    break;
+                case IR::Opcode::LoadGlobal64:
+                    ++load_calls[1];
+                    break;
+                case IR::Opcode::LoadGlobal128:
+                    ++load_calls[2];
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    const auto load_ctrl = [&](u32 shift) -> spv::FunctionControlMask {
         if (!is_sw2 || !gm_inline_cfg) {
             return spv::FunctionControlMask::MaskNone;
         }
         // Specializing a split NVN2 range adds a pool lookup at every access.
         // Sharing these searches avoids duplicating them in the driver's compiler.
-        if (gmem && stage == Stage::Compute && program.has_mapped_compute_range) {
+        if (gmem && stage == Stage::Compute &&
+            (program.has_mapped_compute_range || load_calls[shift - 2] > 1)) {
             return spv::FunctionControlMask::DontInline;
         }
         if (stage == Stage::Task || stage == Stage::Mesh || (gmem && stage == Stage::Compute)) {
@@ -1429,7 +1458,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             : spv::FunctionControlMask::MaskNone;
     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
         const Id function_type{TypeFunction(type, U64)};
-        const Id func_id{OpFunction(type, load_ctrl(), function_type)};
+        const Id func_id{OpFunction(type, load_ctrl(shift), function_type)};
         const Id addr{OpFunctionParameter(U64)};
         if (!profile.support_descriptor_aliasing && shift > 2) {
             AddLabel();
@@ -2203,6 +2232,11 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
 
 void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_index) {
     textures.reserve(info.texture_descriptors.size());
+    // Graphics pools are unique per sampler and dimension. The NVN
+    // bridge visits descriptors in this order. Reserve sets 1..5 for
+    // fragment shaders so vertex modules are independent of their pairing.
+    u32 next_literal_set = stage == Stage::VertexB ? 6U : 2U;
+    u32 first_compute_sampler{};
     for (const TextureDescriptor& desc : info.texture_descriptors) {
         const bool pool = desc.UsesNvn2Pool();
         const u32 count = pool ? TextureDescriptor::NVN2_POOL_SIZE : desc.count;
@@ -2212,7 +2246,23 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
         const Id desc_type{DescType(*this, sampled_type, pointer_type, count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, pool ? 0U : binding);
-        Decorate(id, spv::Decoration::DescriptorSet, pool ? (desc.cbuf_index == 0 ? 2U : 1U) : 0U);
+        u32 set{};
+        if (pool && !UseReEngineNvnPath()) {
+            set = desc.cbuf_index == 0 ? 2U : 1U;
+        } else if (pool && stage == Stage::Compute) {
+            // The NVN bridge visits these descriptors in the same order.
+            if (desc.type == TextureType::Color3D) {
+                set = 3U;
+            } else {
+                if (!first_compute_sampler) {
+                    first_compute_sampler = desc.cbuf_offset;
+                }
+                set = desc.cbuf_offset == first_compute_sampler ? 1U : 2U;
+            }
+        } else if (pool) {
+            set = desc.cbuf_index == 0 ? next_literal_set++ : 1U;
+        }
+        Decorate(id, spv::Decoration::DescriptorSet, set);
         Name(id, NameOf(stage, desc, "tex"));
         textures.push_back({
             .id = id,

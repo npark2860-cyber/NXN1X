@@ -52,6 +52,7 @@ static inline void tex_rw_wrunlock(tex_rwlock_t *l) {
 
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp);   // gwrange2
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);
+uint64_t nvn_dirty_registration(const void *span);
 const void *nvn_dirty_span(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len); void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);
 uint64_t nvn_dirty_now(void);
@@ -162,7 +163,30 @@ static nvn_hmap g_by_key = {.klen = sizeof(akey)};     // akey → vkimg_t*
 static nvn_hmap g_by_serial = {.klen = sizeof(uint64_t)};  // serial → vkimg_t* (images with no storage key: no pool memory)
 static nvnr_gate g_img_mu = NVNR_GATE_INITIALIZER;
 static uint64_t g_residency_id; // img_new is serialized by g_img_mu; never reuse after wrap
+uint64_t g_sampled_write_epoch;
+// Tag each occupied slot with its sequence. A missing, concurrent or
+// overwritten record cannot establish disjointness. ID collisions only
+// cause a walk. An overlapping image may affect a second view.
+static uint64_t sampled_writes[256];
+unsigned vk_sampled_image_bit(const vkimg_t *im) {
+    return (uint16_t)im->residency_id;
+}
+int vk_sampled_writes_clear(const uint64_t *used, uint64_t first, uint64_t last) {
+    if (last - first > 256 || last >= (UINT64_C(1) << 48)) return 0;
+    for (uint64_t k = first + 1; k <= last; ++k) {
+        const uint64_t event = __atomic_load_n(&sampled_writes[k & 255], __ATOMIC_ACQUIRE);
+        const unsigned bit = (uint16_t)event;
+        if (event >> 16 != k || bit == UINT16_MAX || (used[bit >> 6] >> (bit & 63) & 1)) return 0;
+    }
+    return last == __atomic_load_n(&g_sampled_write_epoch, __ATOMIC_ACQUIRE);
+}
 static void image_version_advance(vkimg_t *im) {
+    // A previous graphics sampler variant may predate a render or upload.
+    if (nvnh_re_engine_replay()) {
+        const uint64_t seq = __atomic_add_fetch(&g_sampled_write_epoch, 1, __ATOMIC_ACQ_REL);
+        const unsigned bit = im->novl ? UINT16_MAX : vk_sampled_image_bit(im);
+        __atomic_store_n(&sampled_writes[seq & 255], (seq << 16) | bit, __ATOMIC_RELEASE);
+    }
     uint64_t v=__atomic_load_n(&im->content_serial,__ATOMIC_RELAXED);
     while (v!=UINT64_MAX && !__atomic_compare_exchange_n(&im->content_serial,&v,v+1,1,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
 }
@@ -1540,6 +1564,15 @@ static int pkg_verify(void) {
 // Packaged data may be streamed into the same allocation without a CPU
 // dirty stamp while the image is unused. Revalidate on return before a
 // cached descriptor or image can expose the previous contents.
+_Thread_local int g_compute_table_walk;
+// A virtual remap advances the page table independently of CPU writes.
+static int pkg_mapping_pending(const vkimg_t *im) {
+    return !__atomic_load_n(&im->pkg_mem, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE) != nvn_sparse_gen();
+}
+static int pkg_sparse_changed(vkimg_t *im, uint64_t serial, const void *pool, const void *mem,
+                              uint64_t bytes, uint64_t now);
+
 static int pkg_check_due(const vkimg_t *im, uint64_t serial) {
     const int interval = pkg_verify();
     if (!interval) return 0;
@@ -1547,6 +1580,11 @@ static int pkg_check_due(const vkimg_t *im, uint64_t serial) {
     if (checked == g_tex_frame) return 0;
     if (g_tex_frame - checked >= (uint64_t)interval ||
         serial != __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED)) return 1;
+    // A bounded compute array touches thousands of images at once. Start
+    // the periodic check early on each image's own phase. Never extend
+    // the normal deadline, including after use outside a compute table.
+    if (g_compute_table_walk && g_tex_frame % (uint64_t)interval == im->residency_id % (uint64_t)interval)
+        return 1;
     const uint64_t used = __atomic_load_n(&im->pkg_used, __ATOMIC_RELAXED);
     return g_tex_frame - used > 1;
 }
@@ -1599,11 +1637,21 @@ static void s24_full_upload_log(const tex_t *t, const uint8_t *src) {
 static uint64_t g_s24_checks, g_s24_hits, g_s24_ns, g_s27_checks, g_s27_hits;   // s27: of them, at another texture object's first use
 // NVN2: s24_hash of a vmode-2 texture's storage, the same words sampled, each read through the page table
 static uint64_t s24_hash_vp(const void *pool, uint64_t a, size_t n) {
-    uint64_t h = 0x9e3779b97f4a7c15ull ^ n, v;
+    if (!nvnh_re_engine_replay()) {
+        uint64_t h = 0x9e3779b97f4a7c15ull ^ n, v;
+        if (!a || n < 8) return h;
+        size_t w = n / 8, st = w > 256 ? w / 256 : 1;
+        for (size_t i = 0; i < w; i += st) { nvn_sparse_copy(pool, &v, a + 8 * i, 8); h = (h ^ v) * 0x100000001b3ull; }
+        nvn_sparse_copy(pool, &v, a + n - 8, 8); return (h ^ v) * 0x100000001b3ull;
+    }
+    extern size_t nvn_sparse_sample_words(const void *, uint64_t, size_t, uint64_t [512]);
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
     if (!a || n < 8) return h;
-    size_t w = n / 8, st = w > 256 ? w / 256 : 1;
-    for (size_t i = 0; i < w; i += st) { nvn_sparse_copy(pool, &v, a + 8 * i, 8); h = (h ^ v) * 0x100000001b3ull; }
-    nvn_sparse_copy(pool, &v, a + n - 8, 8); return (h ^ v) * 0x100000001b3ull;
+    // The largest sample is 511 words at stride 1 plus the final word.
+    uint64_t sample[512];
+    const size_t count = nvn_sparse_sample_words(pool, a, n, sample);
+    for (size_t i = 0; i < count; ++i) h = (h ^ sample[i]) * 0x100000001b3ull;
+    return h;
 }
 static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
 uint64_t g_s24_skips, g_s24_upskips;   // NVN2: checks and uploads not made, their storage not readable (gfx_vk_core.c NVN2 host-objects line)
@@ -1808,10 +1856,10 @@ static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const ui
     __atomic_store_n(&im->pkg_seen, 0, __ATOMIC_RELEASE);   // hold off lock-free fast path until upload commands are recorded
     uint64_t q0 = now_ns(); im->pkg_stamp = nvn_dirty_now();
     if (src == t->mem) { if (pkg_protect()) nvn_dirty_protect(t->mem, t->L.size); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); }
-    else { im->pkg_span = NULL; im->pkg_sgen = nvn_sparse_gen(); }   // a vmode-2 texture: its changes are the page table's (nvn_sparse_since, vk_tex)
+    else { im->pkg_span = NULL; __atomic_store_n(&im->pkg_sgen, nvn_sparse_gen(), __ATOMIC_RELEASE); }   // a vmode-2 texture: its changes are the page table's (nvn_sparse_since, vk_tex)
     g_pkg_part[0] += now_ns() - q0;
     if (im->pkg_copied) pkg_check_copies(im, t, src);
-    im->pkg_mem = src == t->mem ? t->mem : NULL; im->pkg_len = t->L.size; __atomic_store_n(&im->pkg_released, 0, __ATOMIC_RELEASE); im->pkg_d = t->d;   // (no pages of its own to release: img_drop, vk_tex_sweep)
+    __atomic_store_n(&im->pkg_mem, src == t->mem ? t->mem : NULL, __ATOMIC_RELEASE); im->pkg_len = t->L.size; __atomic_store_n(&im->pkg_released, 0, __ATOMIC_RELEASE); im->pkg_d = t->d;   // (no pages of its own to release: img_drop, vk_tex_sweep)
     __atomic_store_n(&im->pkg_tser, t->serial, __ATOMIC_RELAXED);   // s27
     if (pkg_verify()) { im->pkg_vhash = s24_hash(src, t->L.size); __atomic_store_n(&im->pkg_vframe, g_tex_frame, __ATOMIC_RELAXED); }
     if (pkg_level_on(im, t)) pkg_level_hashes(t, im->levels, src, im->pkg_lvhash);
@@ -1826,7 +1874,16 @@ static void pkg_upload_s(vkimg_t *im, const tex_t *t, const vkfmt_t *f, const ui
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
         for (unsigned ly = 0; ly < im->layers; ly++) {
-            uint64_t q1 = now_ns(); VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch(slab, 16, &sb, &so); uint64_t q2 = now_ns(); g_pkg_part[1] += q2 - q1;
+            uint64_t q1 = now_ns(); VkBuffer sb; VkDeviceSize so;
+#if defined(DM_NXN1X)
+            // The source is consumed by this slot's upload command. No
+            // host pointer to the staging range escapes this iteration.
+            extern void *vk_scratch_pkg_upload(VkDeviceSize, VkBuffer *, VkDeviceSize *);
+            uint8_t *dst = vk_scratch_pkg_upload(slab, &sb, &so);
+#else
+            uint8_t *dst = vk_scratch(slab, 16, &sb, &so);
+#endif
+            uint64_t q2 = now_ns(); g_pkg_part[1] += q2 - q1;
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, src + (size_t)y * stride, pitch);
@@ -2597,8 +2654,10 @@ vkimg_t *vk_tex(const tex_t *t) {
     // R6/R7/R8 (parallel recording), R8: the upload / first-use tail under the outer recording lock (the image's upload state: packaged, pkg_*, lin_*, cc_ser, gpu_w;
     // its uploads take the leaf vk_up_lock inside). The g_img_mu takes below (bak86) are NVN2 only, where parallel recording is off
 #if defined(DM_NXN1X)
-    const uint64_t vseq = !im->s2t && movie_upload_on() && atomic_load_explicit(&video_active, memory_order_acquire) ? video_surface_seq(t) : 0;
-    if (g_vk_tex_wk && vseq && vseq != __atomic_load_n(&im->video_seq, __ATOMIC_ACQUIRE)) { g_vk_tex_refused = 4; return NULL; }
+    uint64_t vseq = !im->s2t && movie_upload_on() && atomic_load_explicit(&video_active, memory_order_acquire) ? video_surface_seq(t) : 0;
+    const int ordered_video = vseq && nvnh_parallel_samples();
+    if (g_vk_tex_wk && vseq && !ordered_video &&
+        vseq != __atomic_load_n(&im->video_seq, __ATOMIC_ACQUIRE)) { g_vk_tex_refused = 4; return NULL; }
 #else
     const uint64_t vseq = 0;
 #endif
@@ -2609,7 +2668,8 @@ vkimg_t *vk_tex(const tex_t *t) {
         if (t->mem && pkg && !im->unc_pool && (t->has_layout || __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED) == t->serial)) {
             const uint64_t now = nvn_dirty_now();
             const uint64_t seen = __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE);
-            if (now && now == seen && !__atomic_load_n(&im->pkg_released, __ATOMIC_ACQUIRE)) {
+            if (now && now == seen && !__atomic_load_n(&im->pkg_released, __ATOMIC_ACQUIRE) &&
+                (!nvnh_re_engine_replay() || !pkg_mapping_pending(im))) {
                 if (!pkg_check_due(im, t->serial)) {
                     __atomic_store_n(&im->pkg_used, g_tex_frame, __ATOMIC_RELAXED);
                     return im;
@@ -2623,10 +2683,41 @@ vkimg_t *vk_tex(const tex_t *t) {
     vk_par_lock();
     if (im->s2t) { uint64_t q = now_ns(); vk_up_lock(); s2tile_refresh(im, t, f); vk_up_unlock();   /* uppool: its uploads record into the upload buffer, which workers record into under this lock */ g_s2t_ns += now_ns() - q; vk_par_unlock(); return im; }   // NVN2 2D sparse tiles: bound and uploaded tile by tile from the page table
 #if defined(DM_NXN1X)
+    if (ordered_video && !g_vk_tex_wk) vseq = video_surface_seq(t);
     if (vseq) {
+        // An existing direct video image uses the same locked upload
+        // buffer as other packaged images. Reject a stale observation
+        // rather than publishing an older sequence after another worker.
+        if (ordered_video && g_vk_tex_wk && im->video_seq != vseq &&
+            (vp2_tex(t) || im->gpu_w || im->archive || im->scaled_valid || im->dtwin ||
+             im->layout != VK_IMAGE_LAYOUT_GENERAL || !t->mem || !t->L.size ||
+             video_surface_seq(t) != vseq || im->video_seq > vseq)) {
+            vk_par_unlock();
+            g_vk_tex_refused = 4;
+            return NULL;
+        }
         if (im->video_seq != vseq) {
+            // A rejected worker can already have recorded a copy. The host
+            // upload mutex orders recording, not two writes on the GPU.
+            if (ordered_video && im->layout == VK_IMAGE_LAYOUT_GENERAL) {
+                const VkImageMemoryBarrier dep = {
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                    im->img, {im->aspect, 0, im->levels, 0, im->layers}};
+                vk_up_lock();
+                vkCmdPipelineBarrier(vk_upload_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &dep);
+                vk_up_unlock();
+            }
             im->gpu_w = 0;
             pkg_upload(im, t, f);
+            if (ordered_video && g_vk_tex_wk && video_surface_seq(t) != vseq) {
+                vk_par_unlock();
+                g_vk_tex_refused = 4;
+                return NULL;
+            }
             __atomic_store_n(&im->video_seq, vseq, __ATOMIC_RELEASE);
             static uint64_t n_up; const uint64_t c = ++n_up;
             if (c <= 8 || c % 120 == 0) {
@@ -2662,8 +2753,10 @@ vkimg_t *vk_tex(const tex_t *t) {
             if (keyed && dm_sdk_ounce()) { nvnr_lock(&g_img_mu); if (!nvn_hm_get(&g_up_seen, &k)) nvn_hm_put(&g_up_seen, &k, (void *)1); nvnr_unlock(&g_img_mu); } }   // bak86: this storage held an uploaded image
         else {
             uint64_t now = nvn_dirty_now();
-            if (vp2_tex(t) ? now != im->pkg_seen && nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->pkg_sgen, im->pkg_stamp)   // NVN2: mapped or written since
-                           : now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp)) pkg_upload(im, t, f);   // pages written since the upload
+            if (vp2_tex(t) ? (nvnh_re_engine_replay()
+                                  ? pkg_sparse_changed(im, t->serial, t->pool, t->mem, t->L.size, now)
+                                  : now != im->pkg_seen && nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->pkg_sgen, im->pkg_stamp))   // NVN2: mapped or written since
+                           : now != __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE) && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp)) pkg_upload(im, t, f);   // pages written since the upload
             else if (pkg_check_due(im, t->serial))
                 s24_check(im, t, f);   // s24: a CPU write no fault saw; s27: at once when another texture object is over its storage (at most once a present)
             __atomic_store_n(&im->pkg_seen, now, __ATOMIC_RELEASE);
@@ -2686,21 +2779,410 @@ int vk_tex_is_static_pkg(const vkimg_t *im, const tex_t *t) {
     if (!__atomic_load_n(&im->packaged, __ATOMIC_ACQUIRE) || __atomic_load_n(&im->pkg_released, __ATOMIC_ACQUIRE)) return 0;
     return t->has_layout || __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED) == t->serial;
 }
-int vk_tex_static_still_ok(vkimg_t *im, uint64_t tser) {
+// nvn_dirty_each_since skips clean groups using the same page generations
+// as nvn_dirty_since_span. An untracked span is always reported as dirty.
+uint64_t nvn_dirty_each_since(const void *, const void *, size_t, uint64_t,
+                              void (*)(void *, uintptr_t, size_t), void *, uint64_t *);
+static void sampled_dirty_run(void *ctx, uintptr_t a, size_t n) {
+    (void)ctx; (void)a; (void)n;
+}
+static int sampled_written(const void *span, const void *mem, uint64_t bytes, uint64_t stamp) {
+    if (bytes <= 4096) return nvn_dirty_since_span(span, mem, bytes, stamp);
+    return nvn_dirty_each_since(span, mem, bytes, stamp, sampled_dirty_run, NULL, NULL) != 0;
+}
+
+// Both a normal lookup and a sampled array can reach pkg_sparse_changed.
+// Keep the physical proof tied to its exact registration and mapping age.
+static struct span_cache {
+    const void *pool, *mem, *phys, *span;
+    uint64_t serial, bytes, mapping, frame, stamp, registration;
+    uint64_t first_run, end_run, checked_from;
+} sampled_spans[32768];
+
+// Split sparse textures cannot use a single physical span. Cache the runs
+// from the same page-table walker under vk_par_lock. The ring holds no pool
+// references or guest data. Eviction only forces a fresh walk. Two equal
+// nonzero cursors describe a valid range of holes with no mapped pages.
+enum { SAMPLE_RUNS = 4 * (sizeof sampled_spans / sizeof sampled_spans[0]) };
+static struct sampled_run {
+    const void *addr, *span;
+    uint64_t bytes, registration;
+} sampled_runs[SAMPLE_RUNS];
+static uint64_t sampled_next_run = 1;
+int nvn_sparse_visit(const void *, uint64_t, uint64_t, uint64_t,
+                     int (*)(const uint8_t *, uint64_t, uint64_t), uint64_t);
+
+static int sampled_add_run(const uint8_t *addr, uint64_t bytes, uint64_t start) {
+    if (sampled_next_run - start >= SAMPLE_RUNS) return 1;
+    const void *span = nvn_dirty_span(addr, bytes);
+    if (!span && bytes > 4096) {
+        // vpt_walk coalesces adjacent pools. Match run_written's split.
+        const uint64_t half = (bytes / 2) & ~UINT64_C(4095);
+        return sampled_add_run(addr, half, start) ||
+               sampled_add_run(addr + half, bytes - half, start);
+    }
+    const uint64_t token = nvn_dirty_registration(span);
+    if (!token) return 1;
+    sampled_runs[sampled_next_run++ % SAMPLE_RUNS] =
+        (struct sampled_run){addr, span, bytes, token};
+    return 0;
+}
+
+static int sampled_runs_clean(const struct span_cache *c, uint64_t stamp) {
+    if (!c->first_run || sampled_next_run - c->first_run > SAMPLE_RUNS) return 0;
+    for (uint64_t i = c->first_run; i < c->end_run; ++i) {
+        const struct sampled_run *r = &sampled_runs[i % SAMPLE_RUNS];
+        if (nvn_dirty_registration(r->span) != r->registration ||
+            sampled_written(r->span, r->addr, r->bytes, stamp) ||
+            nvn_dirty_registration(r->span) != r->registration) return 0;
+    }
+    return 1;
+}
+
+int nvn_sparse_mapping_status(const void *pool, uint64_t a, uint64_t n, uint64_t since, uint64_t gen);
+
+// Immutable while a submission is being recorded. No borrowed images,
+// registry entries or guest bytes. Generation checks at consumption are
+// mandatory even after a successful host wait.
+static struct span_cache prepared_spans[32768];
+static unsigned char prepared_used[32768];
+static uint64_t prepared_frame, prepared_clock, prepared_gen;
+void vk_sampled_prepare_spans(uint64_t fence) {
+    if (!g_tex_frame || prepared_frame == g_tex_frame || fence <= vk_fence_done()) return;
+    const uint64_t gen = nvn_sparse_gen(), now = nvn_dirty_now();
+    if (!gen || !now) return;
+    prepared_frame = g_tex_frame;
+    prepared_clock = now;
+    prepared_gen = gen;
+    for (unsigned i = 0; i < 32768 && fence > vk_fence_done(); i += 64) {
+        if (nvn_sparse_gen() != gen) break;
+        const int stable = nvn_dirty_now() == now;
+        vk_par_lock();
+        for (unsigned j = i; j < i + 64; ++j) {
+            struct span_cache *c = &sampled_spans[j];
+            if (!c->stamp || (c->frame + 1 != prepared_frame &&
+                (prepared_spans[j].frame + 1 != prepared_frame || !prepared_used[j]))) continue;
+            // Completion posts may advance the dirty clock, but cannot
+            // change the history of mapping edits up to gen. Do this work
+            // while the previous host fence is pending. Never publish the
+            // image or advance its stamp here, even for a disjoint edit.
+            if (c->mapping != gen) {
+                if ((!c->registration && !c->first_run) ||
+                    nvn_sparse_mapping_status(c->pool, (uintptr_t)c->mem, c->bytes, c->mapping, gen) != 0)
+                    continue;
+                c->checked_from = c->mapping;
+                c->mapping = gen;
+            }
+            if (!stable || !c->registration ||
+                c->registration != nvn_dirty_registration(c->span) ||
+                sampled_written(c->span, c->phys, c->bytes, c->stamp)) continue;
+            prepared_spans[j] = *c;
+            prepared_spans[j].frame = prepared_frame;
+            prepared_used[j] = 0;
+        }
+        vk_par_unlock();
+    }
+}
+
+static int sampled_span_resolve(struct span_cache *c, uint64_t serial, const void *pool,
+                                const void *mem, uint64_t bytes, uint64_t gen) {
+    const uint8_t *p = nvn_sparse_range_phys(pool, (uintptr_t)mem, bytes);
+    if (nvn_sparse_gen() != gen) return 0;
+    *c = (struct span_cache){pool, mem, p, p ? nvn_dirty_span(p, bytes) : NULL, serial, bytes, gen};
+    c->registration = nvn_dirty_registration(c->span);
+    if (!c->span && dm_sdk_ounce()) {
+        const uint64_t start = sampled_next_run;
+        if (nvn_sparse_visit(pool, (uintptr_t)mem, bytes, gen, sampled_add_run, start)) {
+            c->first_run = start;
+            c->end_run = sampled_next_run;
+        }
+    }
+    return 1;
+}
+
+static int sampled_mapping_clean(vkimg_t *im, uint64_t serial, const void *pool, const void *mem,
+                                 uint64_t bytes, uint64_t now, uint64_t prev, uint64_t gen) {
+    if (!pool || !serial || !prev || im->pkg_tser != serial || im->pkg_mem || im->pkg_len != bytes ||
+        !__atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE) || im->pkg_released || im->gpu_w || im->archive) return 0;
+    struct span_cache *c = &sampled_spans[serial % 32768];
+    // checked_from only covers [c->checked_from, gen] for the exact old
+    // translation. A different start, end, serial or span needs its own
+    // proof. Physical writes and a changing generation still reject it.
+    const int prepared = c->mapping == gen && c->checked_from == prev && prev < gen &&
+                         c->serial == serial && c->pool == pool && c->mem == mem && c->bytes == bytes;
+    const int change = prepared ? 0 : nvn_sparse_mapping_status(pool, (uintptr_t)mem, bytes, prev, gen);
+    if (change != 0) return 0;
+    // A preceding upload may have seen an actual remap. The interval
+    // proof for the image does not cover an older physical translation.
+    if (c->serial != serial || (!prepared && c->mapping != prev) || c->pool != pool ||
+        c->mem != mem || c->bytes != bytes) {
+        if (!sampled_span_resolve(c, serial, pool, mem, bytes, gen)) return 0;
+    }
+    if (!c->span && sampled_runs_clean(c, im->pkg_stamp) && nvn_sparse_gen() == gen) {
+        c->mapping = gen;
+        c->frame = g_tex_frame;
+        c->stamp = im->pkg_stamp;
+        return 1;
+    }
+    if (!c->span) return 0;
+    // An unrelated remap says nothing about writes through a physical alias.
+    if (now != __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE) && sampled_written(c->span, c->phys, bytes, im->pkg_stamp)) return 0;
+    if (nvn_sparse_gen() != gen) return 0;
+    c->mapping = gen;
+    c->frame = g_tex_frame;
+    c->stamp = im->pkg_stamp;
+    return 1;
+}
+
+// Caller holds vk_par_lock. Only acknowledge the generation before the walk.
+static int pkg_sparse_changed(vkimg_t *im, uint64_t serial, const void *pool, const void *mem,
+                              uint64_t bytes, uint64_t now) {
+    const uint64_t gen = nvn_sparse_gen();
+    const uint64_t prev = __atomic_load_n(&im->pkg_sgen, __ATOMIC_RELAXED);
+    if (gen == prev && now == __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE)) return 0;
+    if (gen == prev || !sampled_mapping_clean(im, serial, pool, mem, bytes, now, prev, gen)) {
+        if (!pool || nvn_sparse_since(pool, (uint64_t)(uintptr_t)mem, bytes, prev, im->pkg_stamp)) return 1;
+    }
+    if (gen != prev) __atomic_store_n(&im->pkg_sgen, gen, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// The CPU write clock advances even for unrelated constant buffers. For a
+// stable, contiguous virtual mapping remember just the physical page range
+// needed by the dirty tracker. Never dereference a cached physical address.
+// Access under vk_par_lock, like the backing check in vk_tex_array_source_ok.
+static int sampled_sparse_written(vkimg_t *im, uint64_t serial, const void *pool,
+                                  const void *mem, uint64_t bytes, uint64_t now) {
+    const uint64_t gen = nvn_sparse_gen();
+    if (!pool || !serial || !gen || im->pkg_sgen != gen)
+        return pkg_sparse_changed(im, serial, pool, mem, bytes, now);
+    struct span_cache *c = &sampled_spans[serial % 32768];
+    if (c->serial != serial || c->mapping != gen || c->pool != pool ||
+        c->mem != mem || c->bytes != bytes) {
+        if (!sampled_span_resolve(c, serial, pool, mem, bytes, gen))
+            return pkg_sparse_changed(im, serial, pool, mem, bytes, now);
+    }
+    c->frame = g_tex_frame;
+    c->stamp = im->pkg_stamp;
+    if (!c->span && sampled_runs_clean(c, im->pkg_stamp) && nvn_sparse_gen() == gen)
+        return 0;
+    if (c->span && !sampled_written(c->span, c->phys, bytes, im->pkg_stamp) &&
+        nvn_sparse_gen() == gen) return 0;
+    return pkg_sparse_changed(im, serial, pool, mem, bytes, now);
+}
+
+// Sampled arrays keep the exact source of the validated registration.
+// A write elsewhere advances the same global clock. Only the original
+// pages (or their sparse mappings) decide whether this view is stale.
+static int sampled_current(vkimg_t *, uint64_t, uint64_t, uint64_t, int);
+int vk_tex_array_source_ok(vkimg_t *im, uint64_t serial, const void *pool,
+                           const void *mem, uint64_t bytes) {
+    if (!im || !mem || !bytes) return 0;
+    const uint64_t seen = __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE);
+    if (!seen) return 0;
+    // A periodic virtual-source sample does not require rebuilding the
+    // descriptor. First check writes and remaps exactly as for a normal
+    // array hit. Verify the original sample under the upload lock. On
+    // any mismatch leave the deadline pending for the full upload path.
+    const int due = pkg_check_due(im, serial);
+    // A graphics table can use the same exact sparse sample. Physical
+    // memory, a return after inactivity, or a pending graphics remap
+    // still requires the original registration and upload path.
+    if (due && (!pool || __atomic_load_n(&im->pkg_mem, __ATOMIC_ACQUIRE) ||
+                (!g_compute_table_walk && (pkg_mapping_pending(im) ||
+                 g_tex_frame - __atomic_load_n(&im->pkg_used, __ATOMIC_RELAXED) > 1)))) return 0;
+    // Completion notifications also advance the guest write clock.
+    // A different clock requires another check of the prepared physical
+    // range, not another lookup of its virtual mapping. Compare against
+    // the original upload, never a speculative timestamp.
+    const uint64_t consume_clock = nvn_dirty_now();
+    if (!due && prepared_frame == g_tex_frame && prepared_clock && consume_clock != seen) {
+        const struct span_cache *c = &prepared_spans[serial % 32768];
+        const uint64_t source_gen = __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE);
+        if (c->frame == prepared_frame && c->mapping == prepared_gen &&
+            c->serial == serial && c->pool == pool && c->mem == mem && c->bytes == bytes &&
+            c->stamp == __atomic_load_n(&im->pkg_stamp, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&im->pkg_mem, __ATOMIC_ACQUIRE) && !im->gpu_w &&
+            __atomic_load_n(&im->pkg_tser, __ATOMIC_RELAXED) == serial && im->pkg_len == bytes &&
+            source_gen && (source_gen == prepared_gen || source_gen == c->checked_from) &&
+            sampled_current(im, serial, seen, source_gen, 1) &&
+            c->registration && c->registration == nvn_dirty_registration(c->span) &&
+            (consume_clock == prepared_clock || !sampled_written(c->span, c->phys, bytes, c->stamp)) &&
+            prepared_gen == nvn_sparse_gen() && consume_clock == nvn_dirty_now() &&
+            c->registration == nvn_dirty_registration(c->span)) {
+            // Publish only a disjoint translation whose original image is
+            // still current. A simultaneous upload must keep its own epoch.
+            if (source_gen != prepared_gen) {
+                uint64_t expected_gen = source_gen;
+                if (!__atomic_compare_exchange_n(&im->pkg_sgen, &expected_gen, prepared_gen, 0,
+                                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED) &&
+                    expected_gen != prepared_gen) return 0;
+            }
+            // Only a fresh page check on the consumer may advance the
+            // shared clock. A pre-wait result alone cannot acknowledge
+            // later writes. Never replace a new validation or the zero
+            // that keeps readers out while an upload is pending.
+            if (consume_clock != prepared_clock) {
+                uint64_t expected = seen;
+                __atomic_compare_exchange_n(&im->pkg_seen, &expected, consume_clock, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&prepared_used[serial % 32768], 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&im->used, g_tex_frame, __ATOMIC_RELAXED);
+            __atomic_store_n(&im->pkg_used, g_tex_frame, __ATOMIC_RELAXED);
+            if (im->released_hint) im->released_hint = 0;
+            return 1;
+        }
+    }
+    if (due || seen != nvn_dirty_now() || pkg_mapping_pending(im)) {
+        vk_par_lock();
+        const uint64_t now = nvn_dirty_now();
+        int valid = now && __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE) && im->packaged && !im->pkg_released &&
+                    !im->gpu_w && !im->archive && im->pkg_tser == serial && im->pkg_len == bytes;
+        if (valid && (now != __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE) || !im->pkg_mem)) {
+            if (im->pkg_mem)
+                valid = im->pkg_mem == mem &&
+                        !sampled_written(im->pkg_span, mem, bytes, im->pkg_stamp);
+            else
+                valid = !sampled_sparse_written(im, serial, pool, mem, bytes, now);
+        }
+        if (valid && due && pkg_check_due(im, serial)) {
+            const uint64_t gen = im->pkg_sgen;
+            valid = !im->pkg_mem && gen && gen == nvn_sparse_gen() &&
+                    s24_hash_vp(pool, (uintptr_t)mem, bytes) == im->pkg_vhash &&
+                    gen == nvn_sparse_gen() && now == nvn_dirty_now();
+            if (valid) __atomic_store_n(&im->pkg_vframe, g_tex_frame, __ATOMIC_RELAXED);
+        }
+        // Never acknowledge a write racing the walk or a pending upload.
+        if (valid) __atomic_store_n(&im->pkg_seen, now, __ATOMIC_RELEASE);
+        vk_par_unlock();
+        if (!valid) return 0;
+    }
+    return vk_tex_static_still_ok(im, serial);
+}
+
+static int sampled_current(vkimg_t *im, uint64_t tser, uint64_t now, uint64_t mapping, int batch) {
     if (!im || im->s2t || im->novl || im->scaled_valid || __atomic_load_n(&im->archive, __ATOMIC_ACQUIRE)) return 0;
 #if defined(DM_NXN1X)
     if (movie_upload_on() && atomic_load_explicit(&video_active, memory_order_relaxed) &&
         (__atomic_load_n(&im->video_seq, __ATOMIC_ACQUIRE) || video_range_has(im->gaddr))) return 0;   // movie frames only
 #endif
     if (!__atomic_load_n(&im->packaged, __ATOMIC_ACQUIRE) || __atomic_load_n(&im->pkg_released, __ATOMIC_ACQUIRE)) return 0;
-    const uint64_t now = nvn_dirty_now();
+    if (!batch) now = nvn_dirty_now();
     if (!now || now != __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE)) return 0;
+    if (!__atomic_load_n(&im->pkg_mem, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE) != (batch ? mapping : nvn_sparse_gen())) return 0;
     if (pkg_check_due(im, tser)) return 0;
+    return 1;
+}
+
+int vk_tex_static_still_ok(vkimg_t *im, uint64_t tser) {
+    if (!sampled_current(im, tser, 0, 0, 0)) return 0;
     __atomic_store_n(&im->used, g_tex_frame, __ATOMIC_RELAXED);
     __atomic_store_n(&im->pkg_used, g_tex_frame, __ATOMIC_RELAXED);
     if (im->released_hint) im->released_hint = 0;
     return 1;
 }
+
+// Only the owner under vk_par_lock may use the sorted sparse edit
+// snapshot. The host fence can have completed before preparation, or
+// another map can have landed since. Extend the cached translation only
+// across a fully proved interval. Never advance the image or its stamp
+// here. The helpers still check physical writes and upload identity.
+void vk_tex_extend_sample_interval(vkimg_t *im, uint64_t serial, const void *pool,
+                                   const void *mem, uint64_t bytes, uint64_t mapping) {
+    if (!im || im->pkg_mem || !serial || !mapping) return;
+    const uint64_t source = __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE);
+    if (!source || source >= mapping) return;
+    struct span_cache *c = &sampled_spans[serial % 32768];
+    if (c->serial != serial || c->pool != pool || c->mem != mem || c->bytes != bytes ||
+        !c->stamp || c->stamp != im->pkg_stamp || (!c->registration && !c->first_run) ||
+        __atomic_load_n(&im->pkg_tser, __ATOMIC_ACQUIRE) != serial ||
+        c->mapping < source || c->mapping > mapping ||
+        (c->mapping == mapping && c->checked_from == source)) return;
+    if (nvn_sparse_mapping_status(pool, (uintptr_t)mem, bytes, source, mapping) != 0) return;
+    c->checked_from = source;
+    c->mapping = mapping;
+}
+
+// Called under the replay thread's upload lock. Never resolve a missing
+// mapping or sample guest bytes on a helper. A failed proof leaves the
+// original path responsible for the complete lookup (including deadlines).
+int vk_tex_sample_proof(vkimg_t *im, uint64_t serial, const void *pool, const void *mem,
+                        uint64_t bytes, uint64_t now, uint64_t mapping) {
+    const uint64_t seen = __atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE);
+    if (!seen || !mem || !bytes || im->pkg_len != bytes) return 0;
+    const uint64_t source = __atomic_load_n(&im->pkg_sgen, __ATOMIC_ACQUIRE);
+    const int pending = !im->pkg_mem && source != mapping;
+    if (pending) {
+        // The upload lock protects the span table throughout the helper
+        // scan. Accept only the exact disjoint interval already proved by
+        // the owner before handing off. Physical checks still follow.
+        const struct span_cache *span = &sampled_spans[serial % 32768];
+        if (!g_compute_table_walk || !nvnh_parallel_samples() || !source || source >= mapping ||
+            span->checked_from != source || span->mapping != mapping) return 0;
+    }
+    if (!sampled_current(im, serial, seen, pending ? source : mapping, 1)) return 0;
+    if (seen == now && !pending) return 1;
+    const uint64_t stamp = im->pkg_stamp;
+    if (!stamp || stamp > now || seen > now) return 0;
+    if (im->pkg_mem) {
+        const uint64_t reg = nvn_dirty_registration(im->pkg_span);
+        return reg && im->pkg_mem == mem && !sampled_written(im->pkg_span, mem, bytes, stamp) &&
+               reg == nvn_dirty_registration(im->pkg_span);
+    }
+    const struct span_cache *c = &sampled_spans[serial % 32768];
+    if (!mapping || !pool || c->mapping != mapping || c->pool != pool || c->serial != serial ||
+        c->mem != mem || c->bytes != bytes || c->stamp != stamp) return 0;
+    const int clean = !c->span ? sampled_runs_clean(c, stamp) :
+        c->registration && c->registration == nvn_dirty_registration(c->span) &&
+        !sampled_written(c->span, c->phys, bytes, stamp) &&
+        c->registration == nvn_dirty_registration(c->span);
+    if (!clean) return 0;
+    if (g_compute_table_walk && nvnh_parallel_samples()) {
+        // A successful live walk proves the original upload through the
+        // captured generations only. Do not overwrite a newer validation
+        // or an upload in progress. Aliased slots may prove the same image.
+        if (pending) {
+            uint64_t old = source;
+            if (!__atomic_compare_exchange_n(&im->pkg_sgen, &old, mapping, 0,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED) && old != mapping)
+                return 0;
+        }
+        uint64_t old = seen;
+        if (old < now)
+            __atomic_compare_exchange_n(&im->pkg_seen, &old, now, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        __atomic_store_n(&prepared_used[serial % 32768], 1, __ATOMIC_RELAXED);
+    }
+    return 1;
+}
+
+
+// Dynamic video surfaces and transitions are never covered by a static
+// same-frame proof, even if the CPU and sparse clocks have not changed.
+int vk_tex_sample_live(const vkimg_t *im) {
+    if (im->s2t || im->novl || im->scaled_valid || im->released_hint ||
+        __atomic_load_n(&im->archive, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&im->pkg_released, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&im->packaged, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&im->pkg_seen, __ATOMIC_ACQUIRE)) return 0;
+#if defined(DM_NXN1X)
+    if (movie_upload_on() && atomic_load_explicit(&video_active, memory_order_relaxed) &&
+        (__atomic_load_n(&im->video_seq, __ATOMIC_ACQUIRE) || video_range_has(im->gaddr))) return 0;
+#endif
+    return 1;
+}
+
+// A graphics batch has a common pair of generation bounds. Re-use only
+// sources already accounted for in this frame. Compute has a separate
+// verification phase and continues through vk_tex_array_source_ok.
+int vk_tex_array_repeat_ok(vkimg_t *im, uint64_t serial, uint64_t now, uint64_t mapping) {
+    return g_tex_frame && !im->released_hint &&
+           __atomic_load_n(&im->pkg_used, __ATOMIC_RELAXED) == g_tex_frame &&
+           __atomic_load_n(&im->used, __ATOMIC_RELAXED) == g_tex_frame &&
+           sampled_current(im, serial, now, mapping, 1);
+}
+
 vkimg_t *vk_tex_peek(const tex_t *t) {   // NVN2 diagnostic (gfx_vk_exec.c NDSR slot lines): the image vk_tex would find by storage key, without making, uploading or touching it
     if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || !t->pool) return NULL;
     akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
@@ -2997,10 +3479,15 @@ static int init_fill(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     return 1;
 }
 void mtl_tex_init(const tex_t *t) { (void)t; }
-static void retire_sampled_texture(uint64_t serial);
+static void retire_sampled_texture(uint64_t serial, uint64_t through);
+uint64_t nvn_jobs_queued(void);
+void mtl_tex_release_after(tex_t *t, uint64_t through);
 void mtl_tex_release(tex_t *t) {
+    mtl_tex_release_after(t, nvn_jobs_queued());
+}
+void mtl_tex_release_after(tex_t *t, uint64_t through) {
     if (!dm_sdk_ounce() || !t || !t->serial) return;
-    retire_sampled_texture(t->serial);
+    retire_sampled_texture(t->serial, through);
     akey k;memset(&k,0,sizeof k);k.pool=(uint64_t)(uintptr_t)t->pool;k.off=t->off;k.d=t->d;
     k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
     nvnr_lock(&g_img_mu);
@@ -3115,9 +3602,11 @@ int vk_drawdiff_image_view(const vkimg_t *base, VkImageView bound, vk_drawdiff_v
 }
 #endif
 extern uint64_t g_tex_gen;
+uint64_t g_sampled_view_epoch;
 static void vk_tex_view_drop(vkimg_t *im, int completed) {
     tex_rw_wrlock(&g_view_rw);
     vview *v = nvn_hm_get(&g_views, &im); __atomic_fetch_add(&g_tex_gen, 1, __ATOMIC_RELEASE);
+    if (v && nvnh_re_engine_replay()) __atomic_fetch_add(&g_sampled_view_epoch, 1, __ATOMIC_RELEASE);
     while (v) {
         vview *n = v->next;
         if (completed) { extern uint64_t g_views_freed; vkDestroyImageView(V.dev, v->v, NULL); g_views_freed++; }
@@ -3623,13 +4112,92 @@ void vk_img_private_drop(vkimg_t *im) {
 // that used it is done; with the replay on its own thread (DM_NVN_ASYNC) a submission is replayed after the game has gone on, and Xenoblade Chronicles 3
 // rewrites about 90 IDs a second with other textures: a frame replayed late drew with the next frame's textures (whole-screen garbage while the camera
 // turned). So each registration keeps the number of replay jobs queued when it was made, and a job sees the newest one made before it was queued
-// (nvn_jobs_queued / nvn_replaying_job, gfx/nvn/hle_nvn.c); without a replay thread that is always the newest. TREG_OLD older ones per ID, kept for IDs rewritten
-enum { TREG_OLD = 3 };
+// (nvn_jobs_queued / nvn_replaying_job, gfx/nvn/hle_nvn.c). Only a
+// submit still able to resolve an ID needs the old host registration.
 // An image can outlive its NVN texture and be reused by another serial.
 // Track finalization for precisely the versions still in the descriptor table.
-typedef struct { unsigned refs; int retired; } treg_life;
+typedef struct { unsigned block; uint64_t mask; } sampled_ids;
+typedef struct {
+    unsigned refs, first, end, count, capacity;
+    int retired, coarse;
+    uint64_t through;  // pre-finalize tickets may still use the copied descriptor
+    sampled_ids local, *blocks;
+} treg_life;
+// Keep a compact visibility index for the 20-bit texture IDs. All access is
+// under g_reg_rw. Updating a descriptor dirties one bit. Retirement can also
+// affect earlier jobs. Remember all IDs ever used by a live token, including
+// IDs that have since moved into registration history.
+enum { TREG_LIMIT = 1u << 20 };
+typedef struct {
+    uint64_t changed, pending, job, newest;
+    uint64_t mask[3], revision[64];
+} sampled_block;
+static sampled_block g_sampled_blocks[TREG_LIMIT / 64];
+
+static void sampled_track(treg_life *life, unsigned tid) {
+    if (!life || tid >= TREG_LIMIT) return;
+    if (!life->end || life->first > tid) life->first = tid;
+    if (life->end <= tid) life->end = tid + 1;
+    if (life->coarse || life->retired) return;
+    const unsigned block = tid >> 6;
+    const uint64_t bit = UINT64_C(1) << (tid & 63);
+    // Most textures never need a second block. Pools may span many
+    // blocks with gaps, so search a sorted array of occupied blocks.
+    if (!life->count) {
+        life->local = (sampled_ids){block, bit};
+        life->count = life->capacity = 1;
+        return;
+    }
+    sampled_ids *ids = life->blocks ? life->blocks : &life->local;
+    unsigned lo = 0, hi = life->count;
+    while (lo < hi) {
+        const unsigned mid = (lo + hi) / 2;
+        if (ids[mid].block < block) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < life->count && ids[lo].block == block) {
+        ids[lo].mask |= bit;
+        return;
+    }
+    if (life->count == life->capacity) {
+        const unsigned capacity = life->capacity * 2;
+        ids = realloc(life->blocks, capacity * sizeof *ids);
+        if (!ids) {
+            life->coarse = 1; // Retire the full interval on allocation failure.
+            return;
+        }
+        if (life->count == 1) ids[0] = life->local;
+        life->blocks = ids;
+        life->capacity = capacity;
+    }
+    memmove(ids + lo + 1, ids + lo, (life->count - lo) * sizeof *ids);
+    ids[lo] = (sampled_ids){block, bit};
+    ++life->count;
+}
+
+static void sampled_retire(treg_life *life) {
+    life->retired = 1;
+    if (!life->coarse) {
+        const sampled_ids *ids = life->blocks ? life->blocks : &life->local;
+        for (unsigned i = 0; i < life->count; ++i)
+            g_sampled_blocks[ids[i].block].changed |= ids[i].mask;
+        return;
+    }
+    for (unsigned a = life->first; a < life->end;) {
+        unsigned n = 64 - (a & 63);
+        if (n > life->end - a) n = life->end - a;
+        g_sampled_blocks[a >> 6].changed |= (UINT64_MAX >> (64 - n)) << (a & 63);
+        a += n;
+    }
+}
 typedef struct { tex_t t; view_t v; treg_life *life, *pool_life; uint8_t ok, has_v, expired; uint64_t seq; } treg_ver;
-typedef struct { treg_ver cur; treg_ver *old; } treg_t;   // old: TREG_OLD earlier versions, newest first (allocated at the first rewrite)
+typedef struct treg_history {
+    treg_ver version;
+    uint64_t through;
+    unsigned tid;
+    struct treg_history *newer, *older, *next_reader;
+} treg_history;
+typedef struct { treg_ver cur; treg_history *old; uint64_t revision; } treg_t;
 static treg_t *g_treg; static int g_ntreg;
 uint64_t g_tex_gen = 1;   // changes whenever a texture ID is registered again or views go (gfx_vk_exec.c's per-submission view cache)
 uint64_t g_samp_gen = 1;  // changes whenever a sampler ID is registered with other parameters (gfx_vk_exec.c samp_cached and the descriptor set memo)
@@ -3637,7 +4205,12 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static VkSampler *g_samp; st
 static tex_rwlock_t g_reg_rw = TEX_RW_INIT;
 __attribute__((weak)) uint64_t nvn_jobs_queued(void) { return 0; }
 __attribute__((weak)) uint64_t nvn_replaying_job(void) { return 0; }
-// Accessed only under g_reg_rw. Versions move when a slot is rewritten.
+__attribute__((weak)) uint64_t nvn_pending_reader(uint64_t after, uint64_t through) {
+    return through > after ? through : 0;
+}
+// Accessed only under g_reg_rw. A history node belongs to one pending
+// ticket in (version.seq, through]. No pointers into the growable table.
+static nvn_hmap g_treg_readers = {.klen = sizeof(uint64_t)};
 static nvn_hmap g_treg_life = {.klen = sizeof(uint64_t)};
 // Each use of a pool address gets its own lifetime. Old slots keep the
 // retired token until their history is evicted, even if the address is reused.
@@ -3667,39 +4240,96 @@ static treg_life *retain_sampled_texture(const tex_t *t) {
 static void drop_sampled_version(treg_ver *v) {
     if (v->pool_life && !--v->pool_life->refs) {
         if (!v->pool_life->retired) nvn_hm_del(&g_treg_pools, &v->t.pool);
+        free(v->pool_life->blocks);
         free(v->pool_life);
     }
     if (v->life && !--v->life->refs) {
         nvn_hm_del(&g_treg_life, &v->t.serial);
+        free(v->life->blocks);
         free(v->life);
     }
 }
-static void retire_sampled_texture(uint64_t serial) {
+static void watch_version(treg_history *v, uint64_t ticket) {
+    v->next_reader = nvn_hm_put(&g_treg_readers, &ticket, v);
+}
+
+static void preserve_registration(treg_t *slot, unsigned tid, uint64_t through) {
+    // Consecutive writes without a submit in between have no intermediate
+    // reader. This also handles replacing an explicit unregistration.
+    const uint64_t reader = slot->cur.ok && slot->cur.seq < through
+                                ? nvn_pending_reader(slot->cur.seq, through) : 0;
+    if (!reader) {
+        drop_sampled_version(&slot->cur);
+        return;
+    }
+    treg_history *v = malloc(sizeof *v);
+    if (!v) die("[vk] texture registration history");
+    *v = (treg_history){.version = slot->cur, .through = through, .tid = tid, .older = slot->old};
+    if (v->older) v->older->newer = v;
+    slot->old = v;
+    watch_version(v, reader);
+}
+
+// Called after all recording workers have joined, including on cancellation.
+// Only visit registrations owned by this ticket. An earlier ticket might
+// still be waiting on an event when a later ticket finishes first.
+void mtl_tex_job_done(uint64_t ticket) {
+    tex_rw_wrlock(&g_reg_rw);
+    treg_history *v = nvn_hm_del(&g_treg_readers, &ticket);
+    while (v) {
+        treg_history *next = v->next_reader;
+        const uint64_t reader = nvn_pending_reader(v->version.seq, ticket - 1);
+        if (reader) {
+            watch_version(v, reader);
+        } else {
+            if (v->newer) v->newer->older = v->older;
+            else g_treg[v->tid].old = v->older;
+            if (v->older) v->older->newer = v->newer;
+            drop_sampled_version(&v->version);
+            free(v);
+        }
+        v = next;
+    }
+    tex_rw_wrunlock(&g_reg_rw);
+}
+
+// A static view filled by a later queue is not a valid cache hit when
+// returning to an older submit. Replay is serialized by g_sub_mu.
+void mtl_tex_job_begin(uint64_t job) {
+    static uint64_t previous;
+    if (job < previous) __atomic_fetch_add(&g_tex_gen, 1, __ATOMIC_RELEASE);
+    previous = job;
+}
+
+static void retire_sampled_texture(uint64_t serial, uint64_t through) {
     tex_rw_wrlock(&g_reg_rw);
     treg_life *life = nvn_hm_get(&g_treg_life, &serial);
     if (life && !life->retired) {
-        life->retired = 1;
+        life->through = through;
+        sampled_retire(life);
         __atomic_fetch_add(&g_tex_gen, 1, __ATOMIC_RELEASE);
     }
     tex_rw_wrunlock(&g_reg_rw);
 }
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     if (tid < 0) return;
-    uint64_t seq = nvn_jobs_queued();
     tex_rw_wrlock(&g_reg_rw);
+    // Order registrations and their stamps together, even with concurrent writers.
+    const uint64_t seq = nvn_jobs_queued();
     if (tid >= g_ntreg) { int n = tid + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
-    __atomic_fetch_add(&g_tex_gen, 1, __ATOMIC_RELEASE); treg_t *r = &g_treg[tid];
+    treg_t *r = &g_treg[tid];
+    // A job number can cover several registrations, even for the same
+    // texture with a different view. Stamp each replacement under g_reg_rw.
+    r->revision = __atomic_add_fetch(&g_tex_gen, 1, __ATOMIC_RELEASE);
     treg_life *life = retain_sampled_texture(t), *pool_life = retain_sampled_pool(t);
-    treg_ver *discard = &r->cur;
-    if (r->cur.ok && seq) {   // keep the one replaced for the jobs queued before this registration
-        if (!r->old) r->old = calloc(TREG_OLD, sizeof *r->old);
-        if (r->old) discard = &r->old[TREG_OLD - 1];
+    if (nvnh_re_engine_replay() && (unsigned)tid < TREG_LIMIT) {
+        sampled_block *const block = &g_sampled_blocks[tid >> 6];
+        block->changed |= UINT64_C(1) << (tid & 63);
+        if (block->newest < seq) block->newest = seq;
+        sampled_track(life, tid);
+        sampled_track(pool_life, tid);
     }
-    drop_sampled_version(discard);
-    if (discard != &r->cur) {
-        memmove(r->old + 1, r->old, sizeof *r->old * (TREG_OLD - 1));
-        r->old[0] = r->cur;
-    }
+    preserve_registration(r, (unsigned)tid, seq);
     r->cur.life = life;
     r->cur.pool_life = pool_life;
     r->cur.expired = t && ((t->serial && !life) || (t->pool && !pool_life));
@@ -3709,38 +4339,205 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
 static int pool_live(const treg_ver *v) {
     return v->ok && !v->expired && (!v->pool_life || !v->pool_life->retired);
 }
-static int sampled_live(const treg_ver *v) {
-    return pool_live(v) && (!v->life || !v->life->retired);
+static int sampled_live(const treg_ver *v, uint64_t job) {
+    // The snapshot owns the descriptor, never the backing pool.
+    return pool_live(v) && (!v->life || !v->life->retired || (job && job <= v->life->through));
 }
-// The guest can generate any index inside the proven range. Never include
-// future registrations, even on a slot's first registration or history miss.
-static const treg_ver *pool_version(const treg_t *slot, uint64_t job) {
-    const treg_ver *v = &slot->cur;
-    if (!job || v->seq < job) return sampled_live(v) ? v : NULL;
-    if (!slot->old) return NULL;
-    for (int i = 0; i < TREG_OLD; ++i) {
-        v = &slot->old[i];
-        if (!v->ok) return NULL;
-        if (v->seq < job) return sampled_live(v) ? v : NULL;
+static uint64_t visibility_change(const treg_ver *v) {
+    return v->life && v->life->through > v->seq ? v->life->through : v->seq;
+}
+// Each old version covers an explicit interval. A gap means no registration
+// (first use, an unregister, or an already retired ticket), never a newer ID.
+static const treg_ver *registration_at(const treg_t *slot, uint64_t job) {
+    if (!job || slot->cur.seq < job) return &slot->cur;
+    for (const treg_history *p = slot->old; p; p = p->older) {
+        if (job > p->through) break;
+        if (p->version.seq < job) return &p->version;
     }
     return NULL;
+}
+static const treg_ver *pool_version(const treg_t *slot, uint64_t job) {
+    const treg_ver *v = registration_at(slot, job);
+    return v && sampled_live(v, job) ? v : NULL;
 }
 
 // Pool finalization drains previous jobs before dropping the backing memory.
 static void expire_pool_views(const void *pool) {
     tex_rw_wrlock(&g_reg_rw);
     treg_life *life = nvn_hm_del(&g_treg_pools, &pool);
-    if (life) life->retired = 1;
+    if (life) sampled_retire(life);
     __atomic_fetch_add(&g_tex_gen, 1, __ATOMIC_RELEASE);
     tex_rw_wrunlock(&g_reg_rw);
 }
 
-unsigned vk_sampled_slots(int base, unsigned lo, unsigned end, uint64_t job, uint16_t *ids) {
+static int sampled_target(int target) {
+    switch (target) {
+    case NVN_TEXTURE_TARGET_1D: return 0;
+    case NVN_TEXTURE_TARGET_2D: return 1;
+    case NVN_TEXTURE_TARGET_3D: return 2;
+    default: return -1;
+    }
+}
+
+// Resolve only rewritten or expired registrations and those whose newest
+// version was still in the future at the previous lookup. Resuming a
+// suspended queue can rewind the job number without changing any ID.
+static void sampled_refresh(sampled_block *b, unsigned start, uint64_t job) {
+    uint64_t todo = b->changed;
+    if (job != b->job) {
+        todo |= b->pending;
+        // Rewinding can both hide a newer registration and reveal one
+        // retired after this ticket. Refresh only affected slots.
+        if (job && (!b->job || job < b->job) && b->newest >= job) {
+            for (unsigned i = 0; i < 64 && start + i < (unsigned)g_ntreg; ++i)
+                if (visibility_change(&g_treg[start + i].cur) >= job) todo |= UINT64_C(1) << i;
+        }
+    }
+    b->job = job;
+    b->changed = 0;
+    if (!todo) return;
+    for (int i = 0; i < 3; ++i) b->mask[i] &= ~todo;
+    b->pending &= ~todo;
+    while (todo) {
+        const unsigned i = __builtin_ctzll(todo);
+        const uint64_t bit = UINT64_C(1) << i;
+        todo &= todo - 1;
+        if (start + i >= (unsigned)g_ntreg) break;
+        const treg_t *r = &g_treg[start + i];
+        const uint64_t change = visibility_change(&r->cur);
+        if (b->newest < change) b->newest = change;
+        if (job && change >= job) b->pending |= bit;
+        const treg_ver *v = pool_version(r, job);
+        if (!v || !v->t.pool) continue;
+        const int t = sampled_target(v->t.d.target);
+        if (t < 0) continue;
+        b->mask[t] |= bit;
+        b->revision[i] = v == &r->cur && !(b->pending & bit) ? r->revision : 0;
+    }
+}
+
+// The sorted registration list is independent of samplers, source bytes
+// and descriptor-set ownership. Keep one range per target. No guest
+// pointers or image handles survive in this index. Protected by g_reg_rw.
+enum { SAMPLED_IDS = 32768 };
+typedef struct {
+    uint64_t generation, job, newest, used;
+    int base;
+    unsigned first, count;
+    uint16_t ids[SAMPLED_IDS];
+    uint64_t revisions[SAMPLED_IDS];
+} sampled_list;
+static sampled_list g_sampled_list[3];
+
+static unsigned sampled_enumerate(int base, unsigned lo, unsigned end, uint64_t job,
+                                  uint16_t *ids, int t, uint64_t *revisions, uint64_t *newest) {
     unsigned n = 0;
+    uint64_t high = 0;
+    const unsigned first = base + lo;
+    unsigned limit = base + end;
+    if (limit > (unsigned)g_ntreg) limit = g_ntreg;
+    for (unsigned a = first & ~63u; a < limit; a += 64) {
+        sampled_block *b = &g_sampled_blocks[a >> 6];
+        sampled_refresh(b, a, job);
+        if (b->newest > high) high = b->newest;
+        uint64_t bits = b->mask[t];
+        if (a < first) bits &= UINT64_MAX << (first - a);
+        if (limit - a < 64) bits &= UINT64_MAX >> (64 - (limit - a));
+        while (bits) {
+            const unsigned i = __builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (revisions) revisions[n] = b->revision[i];
+            ids[n++] = (uint16_t)(a + i - base);
+        }
+    }
+    if (newest) *newest = high;
+    return n;
+}
+
+static int sampled_list_valid(const sampled_list *list, uint64_t gen, uint64_t job) {
+    // A historical selection must never be used for a different job.
+    return list->generation == gen && (job == list->job ||
+        ((!job || job > list->newest) && (!list->job || list->job > list->newest)));
+}
+
+// Two jobs can see different versions of one texture ID. A prepared
+// list proves equivalence only when both select its current registrations.
+int vk_sampled_same_jobs(int base, int target, unsigned first, uint64_t gen,
+                         uint64_t old_job, uint64_t job) {
+    const int t = sampled_target(target);
+    if (t < 0) return 0;
+    tex_rw_rdlock(&g_reg_rw);
+    const sampled_list *list = &g_sampled_list[t];
+    const int valid = list->base == base && list->first <= first && gen &&
+                      sampled_list_valid(list, gen, old_job) && sampled_list_valid(list, gen, job);
+    tex_rw_rdunlock(&g_reg_rw);
+    return valid;
+}
+
+static void sampled_list_build(sampled_list *list, int base, unsigned first, int t,
+                               uint64_t gen, uint64_t job) {
+    list->base = base;
+    list->first = first;
+    list->count = sampled_enumerate(base, first, SAMPLED_IDS, job, list->ids,
+                                    t, list->revisions, &list->newest);
+    list->job = job;
+    list->generation = gen;
+}
+
+// While host-visible writes finish, only resolve registration metadata.
+// Consumption rechecks both the generation and the job. Source memory
+// (including sparse mappings) is still validated after the host fence.
+void vk_sampled_prepare_lists(uint64_t job) {
+    if (!job) return;
+    tex_rw_wrlock(&g_reg_rw);
+    const uint64_t gen = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE);
+    for (int t = 0; t < 3; ++t) {
+        sampled_list *list = &g_sampled_list[t];
+        if (list->generation && g_tex_frame - list->used <= 1 &&
+            !sampled_list_valid(list, gen, job))
+            sampled_list_build(list, list->base, list->first, t, gen, job);
+    }
+    tex_rw_wrunlock(&g_reg_rw);
+}
+
+unsigned vk_sampled_slot_versions(int base, unsigned lo, unsigned end, uint64_t job,
+                                  uint16_t *ids, int target, uint64_t *revisions) {
+    unsigned n = 0;
+    const int t = sampled_target(target);
+    if (t >= 0 && base >= 0 && (uint64_t)base + end <= TREG_LIMIT && lo < end) {
+        tex_rw_wrlock(&g_reg_rw);
+        if (end == SAMPLED_IDS) {
+            sampled_list *list = &g_sampled_list[t];
+            const uint64_t gen = __atomic_load_n(&g_tex_gen, __ATOMIC_ACQUIRE);
+            if (!list->generation || list->base != base || list->first > lo ||
+                !sampled_list_valid(list, gen, job))
+                sampled_list_build(list, base, lo, t, gen, job);
+            list->used = g_tex_frame;
+            // Graphics may expose a narrower suffix than compute.
+            unsigned begin = 0, last = list->count;
+            while (begin < last) {
+                const unsigned mid = (begin + last) / 2;
+                if (list->ids[mid] < lo) begin = mid + 1;
+                else last = mid;
+            }
+            n = list->count - begin;
+            if (n) {
+                memcpy(ids, list->ids + begin, n * sizeof *ids);
+                if (revisions) memcpy(revisions, list->revisions + begin, n * sizeof *revisions);
+            }
+        } else {
+            n = sampled_enumerate(base, lo, end, job, ids, t, revisions, NULL);
+        }
+        tex_rw_wrunlock(&g_reg_rw);
+        return n;
+    }
     tex_rw_rdlock(&g_reg_rw);
     for (unsigned id = lo; id < end && (uint64_t)base + id < (unsigned)g_ntreg; ++id) {
         const treg_ver *v = pool_version(&g_treg[base + id], job);
-        if (!v || !v->t.pool || v->t.d.target != NVN_TEXTURE_TARGET_2D) continue;
+        if (!v || !v->t.pool || v->t.d.target != target) continue;
+        // Historical versions still take the full job-aware lookup.
+        if (revisions) revisions[n] = v == &g_treg[base + id].cur && (!job || visibility_change(v) < job)
+                                          ? g_treg[base + id].revision : 0;
         ids[n++] = (uint16_t)id;
     }
     tex_rw_rdunlock(&g_reg_rw);
@@ -3748,18 +4545,30 @@ unsigned vk_sampled_slots(int base, unsigned lo, unsigned end, uint64_t job, uin
 }
 
 
+unsigned vk_sampled_slots(int base, unsigned lo, unsigned end, uint64_t job, uint16_t *ids, int target) {
+    if (!nvnh_re_engine_replay()) {
+        unsigned n = 0;
+        tex_rw_rdlock(&g_reg_rw);
+        for (unsigned id = lo; id < end && (uint64_t)base + id < (unsigned)g_ntreg; ++id) {
+            const treg_ver *v = pool_version(&g_treg[base + id], job);
+            if (!v || !v->t.pool || v->t.d.target != NVN_TEXTURE_TARGET_2D) continue;
+            ids[n++] = (uint16_t)id;
+        }
+        tex_rw_rdunlock(&g_reg_rw);
+        return n;
+    }
+    return vk_sampled_slot_versions(base, lo, end, job, ids, target, NULL);
+}
+
 void mtl_set_tex_pool_n(int n) { (void)n; }
 static __thread treg_ver t_treg;   // the version a lookup found, copied (the table may be rewritten or grow meanwhile)
 _Thread_local int g_treg_is_cur;
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out) {
     uint64_t job = nvn_replaying_job();
     tex_rw_rdlock(&g_reg_rw);
-    const treg_ver *r = tid > 0 && tid < g_ntreg ? &g_treg[tid].cur : NULL;
-    int is_cur = r && (!job || r->seq < job);
-    if (r && job && r->seq >= job && g_treg[tid].old) {   // registered after this job was queued: the newest earlier one
-        is_cur = 0;
-        for (int k = 0; k < TREG_OLD; k++) { const treg_ver *o = &g_treg[tid].old[k]; if (!o->ok) break; r = o; if (o->seq < job) break; }
-    }
+    const treg_t *slot = tid > 0 && tid < g_ntreg ? &g_treg[tid] : NULL;
+    const treg_ver *r = slot ? registration_at(slot, job) : NULL;
+    const int is_cur = r && r == &slot->cur;
     // Pool finalization drains queued work and expires all its registrations.
     // Never resolve expired IDs against a later reuse of the same address.
     int ok = r && pool_live(r);
@@ -3770,25 +4579,22 @@ vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out) {
     if (view_out) *view_out = t_treg.has_v ? &t_treg.v : NULL; if (tex_out) *tex_out = &t_treg.t;
     return (vkimg_t *)1;   // presence only: the caller makes the view with vk_tex_view
 }
-// vsres2 (log only, gfx_vk_eden.inc vsres_diag): one texture ID's registrations, the current one and the TREG_OLD earlier ones (serial, size, target, nvn format,
-// storage, the job count when made), the replay job looking it up and which of them vk_tex_by_id hands it: does a draw get the game's current registration?
+// vsres2: report the same selection as vk_tex_by_id.
 void vk_treg_describe(int tid, char *out, size_t cap) {
     const uint64_t job = nvn_replaying_job();
     tex_rw_rdlock(&g_reg_rw);
     if (tid <= 0 || tid >= g_ntreg) { tex_rw_rdunlock(&g_reg_rw); snprintf(out, cap, "id %d: never registered", tid); return; }
     const treg_t *r = &g_treg[tid];
-    int pick = -1;   // as vk_tex_by_id: -1 the current one, k the old one at k
-    if (job && r->cur.seq >= job && r->old)
-        for (int k = 0; k < TREG_OLD; k++) { const treg_ver *o = &r->old[k]; if (!o->ok) break; pick = k; if (o->seq < job) break; }
+    const treg_ver *picked = registration_at(r, job);
     int n = snprintf(out, cap, "id %d job %llu: current %s serial %llu %ux%ux%u target %d fmt %#x mem %p seq %llu", tid, (unsigned long long)job, r->cur.ok ? "" : "(none)",
                      (unsigned long long)r->cur.t.serial, r->cur.t.d.width, r->cur.t.d.height, r->cur.t.d.depth, r->cur.t.d.target, r->cur.t.d.format, (void *)r->cur.t.mem,
                      (unsigned long long)r->cur.seq);
-    for (int k = 0; r->old && k < TREG_OLD && n > 0 && (size_t)n < cap; k++) {
-        const treg_ver *o = &r->old[k]; if (!o->ok) break;
-        n += snprintf(out + n, cap - (size_t)n, "; old%d serial %llu %ux%ux%u target %d seq %llu", k, (unsigned long long)o->t.serial, o->t.d.width, o->t.d.height, o->t.d.depth,
-                      o->t.d.target, (unsigned long long)o->seq);
+    if (n > 0 && (size_t)n < cap) {
+        if (!picked || !pool_live(picked)) snprintf(out + n, cap - (size_t)n, "; returned none");
+        else snprintf(out + n, cap - (size_t)n, "; returned %s serial %llu seq %llu",
+                      picked == &r->cur ? "current" : "history",
+                      (unsigned long long)picked->t.serial, (unsigned long long)picked->seq);
     }
-    if (n > 0 && (size_t)n < cap) snprintf(out + n, cap - (size_t)n, "; returned %s", pick < 0 ? "current" : pick == 0 ? "old0" : pick == 1 ? "old1" : "old2");
     tex_rw_rdunlock(&g_reg_rw);
 }
 static VkSamplerAddressMode wrap(int w) {

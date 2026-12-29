@@ -26,6 +26,10 @@ typedef struct {
     const char    *name;
     nvnh_channel_t channel;
     nvnh_mode_t    mode;
+    int            re_engine;
+    int            costed_dispatch;
+    int            parallel_samples;
+    int            overlap_replay;
     nvnh_opt_kv_t  overrides[17];  // terminated by {.opt = NVNH_OPT_COUNT}
 } nvnh_game_profile_t;
 
@@ -149,6 +153,32 @@ static const nvnh_game_profile_t g_game_profiles[] = {
         },
     },
     {
+        .id        = 0x0400C76024710000ull,
+        .name      = "PRAGMATA",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .re_engine = 1,
+        .costed_dispatch = 1,
+        .parallel_samples = 1,
+        .overrides = {
+            { NVNH_OPT_ASYNC_REPLAY, 1 },     // one outstanding present on the replay thread
+            { NVNH_OPT_PASS_TIMES, 30 },      // one serial measurement per 30 presents
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x04006E001823C001ull,
+        .name      = "Sonic Racing: CrossWorlds",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            // Let independent first-use draws build concurrently. Keep submission synchronous.
+            { NVNH_OPT_PARALLEL_WORKERS, 4 }, // par_start selects six on N1X
+            { NVNH_OPT_FG_CAMERA, 4 }, // translated-world camera and reversed scene depth
+            OPT_END,
+        },
+    },
+    {
         .id        = 0x0400C3F00006E000ull,
         .name      = "Mario Kart World",
         .channel   = NVNH_CH_SWITCH2,
@@ -177,9 +207,30 @@ static const nvnh_game_profile_t g_game_profiles[] = {
     {
         .id        = 0x0400569027BF4000ULL,
         .name      = "Resident Evil 4 Gold Edition (Switch 2)",
+        .overlap_replay = 1,
         .channel   = NVNH_CH_SWITCH2,
+        .re_engine = 1,
         .mode      = NVNH_MODE_SW2_STD,   // as in nxn1x_gem, where its notices, menu and movie were drawn; the default mode left the screen black
         .overrides = {
+            { NVNH_OPT_ASYNC_REPLAY, 1 },     // keep at most one queued present
+            OPT_END,
+        },
+    },
+    {
+        .id        = 0x04000470212CE000ULL,
+        .name      = "Kunitsu-Gami: Path of the Goddess",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .re_engine = 1,
+        .overrides = { OPT_END },
+    },
+    {
+        .id        = 0x04007EF00011E001ULL,
+        .name      = "Zelda: Breath of the Wild (Switch 2)",
+        .channel   = NVNH_CH_SWITCH2,
+        .mode      = NVNH_MODE_DEFAULT,
+        .overrides = {
+            { NVNH_OPT_FG_CAMERA,    5 },   // view-projection at c3 + 48, paired with the scene's D32F
             OPT_END,
         },
     },
@@ -490,6 +541,7 @@ static _Atomic int          g_pol_val[NVNH_OPT_COUNT];
 static _Atomic int          g_pol_env_set[NVNH_OPT_COUNT];
 static int                  g_pol_manual[NVNH_OPT_COUNT];
 static _Atomic(const char*) g_pol_title_name;
+static _Atomic int g_pol_re_engine, g_pol_costed_dispatch, g_pol_parallel_samples, g_pol_overlap_replay;
 static _Atomic int          g_pol_inited;
 
 static const nvnh_game_profile_t *find_profile(uint64_t id) {
@@ -525,6 +577,11 @@ static void resolve_locked(void) {
     if (parse_mode_env(getenv("NXN1X_GAME_MODE"), &env_mode)) mode = env_mode;
 
     policy_apply_mode(mode, v);
+
+    // Use the existing worker pool for verified Switch 2 RE Engine profiles.
+    // par_start selects six on N1X. Explicit overrides retain precedence.
+    const int re_engine = ch == NVNH_CH_SWITCH2 && prof && prof->re_engine;
+    if (re_engine) v[NVNH_OPT_PARALLEL_WORKERS] = 4;
 
     // Apply per-game explicit option overrides
     if (prof) {
@@ -580,6 +637,10 @@ static void resolve_locked(void) {
     atomic_store_explicit(&g_pol_channel, (int)ch, memory_order_relaxed);
     atomic_store_explicit(&g_pol_mode, (int)mode, memory_order_relaxed);
     atomic_store_explicit(&g_pol_title_name, prof ? prof->name : "generic", memory_order_relaxed);
+    atomic_store_explicit(&g_pol_re_engine, re_engine, memory_order_relaxed);
+    atomic_store_explicit(&g_pol_costed_dispatch, re_engine && prof->costed_dispatch, memory_order_relaxed);
+    atomic_store_explicit(&g_pol_parallel_samples, re_engine && prof->parallel_samples, memory_order_relaxed);
+    atomic_store_explicit(&g_pol_overlap_replay, re_engine && prof->overlap_replay, memory_order_relaxed);
     atomic_store_explicit(&g_pol_inited, 1, memory_order_release);
     atomic_fetch_add_explicit(&g_pol_gen, 1, memory_order_release);
 }
@@ -676,6 +737,10 @@ void nvnh_policy_refresh_env(void) {
 nvnh_channel_t nvnh_channel(void)    { ensure_init(); return (nvnh_channel_t)atomic_load_explicit(&g_pol_channel, memory_order_relaxed); }
 nvnh_mode_t    nvnh_mode(void)       { ensure_init(); return (nvnh_mode_t)atomic_load_explicit(&g_pol_mode, memory_order_relaxed); }
 uint64_t       nvnh_title_id(void)   { return atomic_load_explicit(&g_pol_title, memory_order_relaxed); }
+int            nvnh_costed_dispatch(void) { ensure_init(); return atomic_load_explicit(&g_pol_costed_dispatch, memory_order_relaxed); }
+int            nvnh_parallel_samples(void) { ensure_init(); return atomic_load_explicit(&g_pol_parallel_samples, memory_order_relaxed); }
+int            nvnh_overlap_replay(void) { ensure_init(); return atomic_load_explicit(&g_pol_overlap_replay, memory_order_relaxed); }
+int            nvnh_re_engine_replay(void) { ensure_init(); return atomic_load_explicit(&g_pol_re_engine, memory_order_relaxed); }
 const char    *nvnh_title_name(void) { ensure_init(); const char *n = atomic_load_explicit(&g_pol_title_name, memory_order_relaxed); return n ? n : "generic"; }
 uint64_t       nvnh_policy_gen(void) { ensure_init(); return atomic_load_explicit(&g_pol_gen, memory_order_acquire); }
 

@@ -458,8 +458,8 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
         pad_entry.npad_buttons.raw = button_state.raw & right_button_mask;
         pad_entry.r_stick = stick_state.right;
 
-        // The host mouse is this Joy-Con's mouse (Nmouse): its clicks are the Joy-Con's ZR and R.
-        if (npad_id == Core::HID::NpadIdType::Player1 && hid_core.IsNmouseInUse()) {
+        // Reading a native mouse must not also press Joy-Con buttons.
+        if (npad_id == Core::HID::NpadIdType::Player1 && hid_core.IsNmouseCaptured()) {
             const auto mouse_buttons = hid_core.GetEmulatedDevices()->GetMouseButtons();
             if (mouse_buttons.left) {
                 pad_entry.npad_buttons.raw |= btn::ZR;

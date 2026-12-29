@@ -1,0 +1,32 @@
+#version 450
+// Only the scene feeds the temporal reconstruction. Restore the game's
+// composited pixels where the subsequent UI draws changed the HDR target.
+// R11G11B10 channels are exactly representable in the RGBA16F snapshot.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1) uniform sampler2D composite;
+layout(binding = 2, rgba16f) uniform image2D result;
+layout(push_constant) uniform Extents { ivec2 src; ivec2 dst; } size;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size.dst))) return;
+    vec2 pos = (vec2(p) + 0.5) * vec2(size.src) / vec2(size.dst) - 0.5;
+    vec2 f = fract(pos);
+    vec3 overlay = vec3(0.0);
+    float coverage = 0.0;
+    for (int y = 0; y <= 1; ++y) {
+        for (int x = 0; x <= 1; ++x) {
+            ivec2 q = clamp(ivec2(floor(pos)) + ivec2(x, y), ivec2(0), size.src - 1);
+            vec3 before = texelFetch(scene, q, 0).rgb;
+            vec3 after = texelFetch(composite, q, 0).rgb;
+            if (any(notEqual(before, after))) {
+                float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+                coverage += w;
+                overlay += after * w;
+            }
+        }
+    }
+    if (coverage > 0.0)
+        imageStore(result, p, vec4(overlay + imageLoad(result, p).rgb * max(0.0, 1.0 - coverage), 1.0));
+}

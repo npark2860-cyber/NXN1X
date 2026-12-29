@@ -7,6 +7,11 @@
 #include <memory>
 #include <thread>
 
+#include <QComboBox>
+#include <QLocale>
+#include <QScrollArea>
+#include <QTabBar>
+#include "common/nxn1x_go.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
@@ -21,6 +26,7 @@
 #include "ui_configure_input_player.h"
 #include "yuzu/configuration/configure_camera.h"
 #include "yuzu/configuration/configure_debug_controller.h"
+#include "yuzu/configuration/configure_hotkeys.h"
 #include "yuzu/configuration/configure_input.h"
 #include "yuzu/configuration/configure_input_advanced.h"
 #include "yuzu/configuration/configure_input_player.h"
@@ -103,6 +109,7 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
 
     for (std::size_t i = 0; i < player_tabs.size(); ++i) {
         QHBoxLayout* tab_layout = new QHBoxLayout(player_tabs[i]);
+        tab_layout->setContentsMargins(0, 0, 0, 0);
         tab_layout->addWidget(player_controllers[i]);
         connect(player_controllers[i], &ConfigureInputPlayer::Connected, [this, i](bool checked) {
             // Ensures that connecting a controller changes the number of players
@@ -144,8 +151,39 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
 
     advanced = new ConfigureInputAdvanced(hid_core, this);
 
-    QHBoxLayout* advancedLayout = new QHBoxLayout(ui->tabAdvanced);
-    advancedLayout->addWidget(advanced);
+    // Specialty devices retain their existing editors, but their size must not dictate the
+    // minimum width of the common 1–8P mapping pages.
+    auto* scroll = new QScrollArea(ui->tabAdvanced);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(advanced);
+    auto* advanced_layout = new QVBoxLayout(ui->tabAdvanced);
+    advanced_layout->setContentsMargins(0, 0, 0, 0);
+    advanced_layout->addWidget(scroll);
+
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    auto* player = new QComboBox(this);
+    player->setObjectName(QStringLiteral("inputPlayer"));
+    player->setAccessibleName(ko ? QStringLiteral("플레이어") : tr("Player"));
+    for (int i = 0; i < ui->tabWidget->count() - 1; ++i) {
+        player->addItem((ko ? QStringLiteral("플레이어 %1") : tr("Player %1")).arg(i + 1));
+    }
+    player->addItem(ko ? QStringLiteral("특수 장치 관리") : tr("Manage special devices"));
+    ui->tabWidget->tabBar()->hide();
+    ui->tabWidget->setDocumentMode(true);
+    ui->connectedControllers->hide();
+    auto* header = new QHBoxLayout;
+    auto* help = new QLabel(ko ? QStringLiteral("키를 선택하고 새 키를 누르세요. Esc로 취소합니다.")
+                               : tr("Select a binding and press a key. Esc cancels."), this);
+    help->setWordWrap(true);
+    header->addWidget(help, 1);
+    header->addWidget(player);
+    ui->verticalLayout_5->insertLayout(0, header);
+    connect(player, qOverload<int>(&QComboBox::currentIndexChanged), ui->tabWidget,
+            &QTabWidget::setCurrentIndex);
+    connect(ui->tabWidget, &QTabWidget::currentChanged, player, &QComboBox::setCurrentIndex);
+    connect(ui->tabWidget, &QTabWidget::currentChanged, help,
+            [this, help](int) { help->setVisible(ui->tabWidget->currentWidget() != ui->tabAdvanced); });
 
     connect(advanced, &ConfigureInputAdvanced::CallDebugControllerDialog,
             [this, input_subsystem, &hid_core, is_powered_on] {
@@ -178,6 +216,35 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
 
     RetranslateUI();
     LoadConfiguration();
+}
+
+QWidget* ConfigureInput::TakeConsoleMode() {
+    ui->buttonsBottomRightHorizontalLayout->removeWidget(ui->handheldGroup);
+    return ui->handheldGroup;
+}
+
+QWidget* ConfigureInput::TakeAdvancedControls() {
+    return advanced->TakeAdvancedControls();
+}
+
+void ConfigureInput::SetHotkeys(ConfigureHotkeys* hotkeys) {
+    hotkeys->SetInput(this);
+    for (auto* controller : player_controllers) {
+        controller->SetHotkeys(hotkeys);
+    }
+}
+
+QString ConfigureInput::KeyUsage(int key) const {
+    for (std::size_t i = 0; i < player_controllers.size(); ++i) {
+        if (!connected_controller_checkboxes[i]->isChecked()) {
+            continue;
+        }
+        const auto usage = player_controllers[i]->KeyUsage(key);
+        if (!usage.isEmpty()) {
+            return QStringLiteral("%1P · %2").arg(i + 1).arg(usage);
+        }
+    }
+    return {};
 }
 
 void ConfigureInput::PropagatePlayerNumberChanged(size_t player_index, bool checked,
@@ -217,15 +284,27 @@ void ConfigureInput::ApplyConfiguration() {
 
     advanced->ApplyConfiguration();
 
-    const bool pre_docked_mode = Settings::IsDockedMode();
-    const bool docked_mode_selected = ui->radioDocked->isChecked();
-    Settings::values.use_docked_mode.SetValue(
-        docked_mode_selected ? Settings::ConsoleMode::Docked : Settings::ConsoleMode::Handheld);
-    OnDockedModeChanged(pre_docked_mode, docked_mode_selected, system);
+    if (!Nxn1xGo::UsesCompactRenderProfile() && Settings::values.use_docked_mode.UsingGlobal()) {
+        const bool pre_docked_mode = Settings::IsDockedMode();
+        const bool docked_mode_selected = ui->radioDocked->isChecked();
+        Settings::values.use_docked_mode.SetValue(
+            docked_mode_selected ? Settings::ConsoleMode::Docked : Settings::ConsoleMode::Handheld);
+        OnDockedModeChanged(pre_docked_mode, docked_mode_selected, system);
+    }
 
     Settings::values.vibration_enabled.SetValue(ui->vibrationGroup->isChecked());
     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
     Settings::values.players.SetGlobal(was_global);
+}
+
+void ConfigureInput::RestoreConfiguration() {
+    // The binding editor previews changes on the live controllers. Restore the last
+    // saved state before leaving configuration mode, including the alternate 1P device.
+    auto& hid = system.HIDCore();
+    for (std::size_t i = 0; i < player_controllers.size(); ++i) {
+        hid.GetEmulatedControllerByIndex(i)->RestoreConfig();
+    }
+    hid.GetEmulatedController(Core::HID::NpadIdType::Handheld)->RestoreConfig();
 }
 
 void ConfigureInput::changeEvent(QEvent* event) {
@@ -238,12 +317,25 @@ void ConfigureInput::changeEvent(QEvent* event) {
 
 void ConfigureInput::RetranslateUI() {
     ui->retranslateUi(this);
+    if (QLocale::system().language() == QLocale::Korean) {
+        ui->handheldGroup->setTitle(QStringLiteral("본체 모드"));
+        ui->radioDocked->setText(QStringLiteral("독 모드"));
+        ui->radioUndocked->setText(QStringLiteral("휴대 모드"));
+        ui->vibrationGroup->setTitle(QStringLiteral("진동"));
+        ui->motionGroup->setTitle(QStringLiteral("모션"));
+        ui->vibrationButton->setText(QStringLiteral("설정"));
+        ui->motionButton->setText(QStringLiteral("설정"));
+        ui->buttonRestoreDefaults->setText(QStringLiteral("기본 배치"));
+        ui->buttonClearAll->setText(QStringLiteral("배치 지우기"));
+    }
 }
 
 void ConfigureInput::LoadConfiguration() {
     const auto* handheld = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Handheld);
 
     LoadPlayerControllerIndices();
+    ui->radioDocked->setChecked(Settings::IsDockedMode());
+    ui->radioUndocked->setChecked(!Settings::IsDockedMode());
     UpdateDockedState(handheld->IsConnected());
 
     ui->vibrationGroup->setChecked(Settings::values.vibration_enabled.GetValue());
@@ -278,22 +370,15 @@ void ConfigureInput::RestoreDefaults() {
     auto* player_tab = static_cast<ConfigureInputPlayer*>(ui->consoleInputSettings->parent());
     player_tab->RestoreDefaults();
 
-    ui->radioDocked->setChecked(true);
-    ui->radioUndocked->setChecked(false);
-    ui->vibrationGroup->setChecked(true);
-    ui->motionGroup->setChecked(true);
 }
 
 void ConfigureInput::UpdateDockedState(bool is_handheld) {
-    // Disallow changing the console mode if the controller type is handheld.
-    ui->radioDocked->setEnabled(!is_handheld);
-    ui->radioUndocked->setEnabled(!is_handheld);
-
-    ui->radioDocked->setChecked(Settings::IsDockedMode());
-    ui->radioUndocked->setChecked(!Settings::IsDockedMode());
-
-    // Also force into undocked mode if the controller type is handheld.
-    if (is_handheld) {
+    // A change of controller must not revert an unsaved dock/handheld choice on the display page.
+    const bool compact = Nxn1xGo::UsesCompactRenderProfile();
+    const bool editable = !compact && Settings::values.use_docked_mode.UsingGlobal();
+    ui->radioDocked->setEnabled(editable && !is_handheld);
+    ui->radioUndocked->setEnabled(editable && !is_handheld);
+    if (editable && is_handheld) {
         ui->radioUndocked->setChecked(true);
     }
 }

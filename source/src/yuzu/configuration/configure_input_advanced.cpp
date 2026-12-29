@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QColorDialog>
+#include <QLocale>
+#include <QVBoxLayout>
 #include "common/settings.h"
 #include "core/core.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -78,8 +80,8 @@ ConfigureInputAdvanced::ConfigureInputAdvanced(Core::HID::HIDCore& hid_core_, QW
         }
     }
 
-    connect(ui->mouse_enabled, &QCheckBox::STATE_CHANGED, this,
-            &ConfigureInputAdvanced::UpdateUIEnabled);
+    // ConfigurePointer now owns the native mouse switch and the runtime pan mode.
+    ui->mouse_enabled->hide();
     connect(ui->debug_enabled, &QCheckBox::STATE_CHANGED, this,
             &ConfigureInputAdvanced::UpdateUIEnabled);
     connect(ui->touchscreen_enabled, &QCheckBox::STATE_CHANGED, this,
@@ -106,6 +108,16 @@ ConfigureInputAdvanced::ConfigureInputAdvanced(Core::HID::HIDCore& hid_core_, QW
 }
 
 ConfigureInputAdvanced::~ConfigureInputAdvanced() = default;
+
+QWidget* ConfigureInputAdvanced::TakeAdvancedControls() {
+    auto* panel = new QWidget(this);
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(ui->controller_navigation);
+    layout->addWidget(ui->keyboard_enabled);
+    RetranslateUI();
+    return panel;
+}
 
 void ConfigureInputAdvanced::OnControllerButtonClick(std::size_t player_idx,
                                                      std::size_t button_idx) {
@@ -135,7 +147,6 @@ void ConfigureInputAdvanced::ApplyConfiguration() {
     }
 
     Settings::values.debug_pad_enabled = ui->debug_enabled->isChecked();
-    Settings::values.mouse_enabled = ui->mouse_enabled->isChecked();
     Settings::values.keyboard_enabled = ui->keyboard_enabled->isChecked();
     Settings::values.emulate_analog_keyboard = ui->emulate_analog_keyboard->isChecked();
     Settings::values.touchscreen.enabled = ui->touchscreen_enabled->isChecked();
@@ -171,7 +182,6 @@ void ConfigureInputAdvanced::LoadConfiguration() {
     }
 
     ui->debug_enabled->setChecked(Settings::values.debug_pad_enabled.GetValue());
-    ui->mouse_enabled->setChecked(Settings::values.mouse_enabled.GetValue());
     ui->keyboard_enabled->setChecked(Settings::values.keyboard_enabled.GetValue());
     ui->emulate_analog_keyboard->setChecked(Settings::values.emulate_analog_keyboard.GetValue());
     ui->touchscreen_enabled->setChecked(Settings::values.touchscreen.enabled);
@@ -198,6 +208,11 @@ void ConfigureInputAdvanced::changeEvent(QEvent* event) {
 
 void ConfigureInputAdvanced::RetranslateUI() {
     ui->retranslateUi(this);
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    ui->keyboard_enabled->setText(ko ? QStringLiteral("게임에 키보드 직접 연결")
+                                     : tr("Connect keyboard directly to game"));
+    ui->controller_navigation->setText(ko ? QStringLiteral("패드로 메뉴 이동")
+                                          : tr("Navigate menus with controller"));
 }
 
 void ConfigureInputAdvanced::UpdateUIEnabled() {

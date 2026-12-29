@@ -284,8 +284,8 @@ static int input_span_copy_impl(uint64_t address, uint64_t bytes, VkBuffer *ib, 
         ok = 1;
         goto out;
     }
-    uint8_t *dst = vk_scratch(bytes, alignment < 4 ? 4 : alignment, ib, io);
     if (texel) {
+        uint8_t *dst = vk_scratch(bytes, alignment < 4 ? 4 : alignment, ib, io);
         uint64_t end = 0;
         for (size_t i = 0; i < count; ++i) {
             const VkBufferCopy *r = &pieces[i].region;
@@ -293,6 +293,15 @@ static int input_span_copy_impl(uint64_t address, uint64_t bytes, VkBuffer *ib, 
             end = r->dstOffset + r->size;
         }
         if (bytes > end) memset(dst + end, 0, bytes - end);
+    } else {
+#if defined(DM_NXN1X)
+        // Non-texel ranges have no holes and are fully written by the GPU.
+        extern void vk_scratch_span(VkDeviceSize, VkBuffer *, VkDeviceSize *);
+        if (nvnh_re_engine_replay()) vk_scratch_span(bytes, ib, io);
+        else vk_scratch(bytes, alignment < 4 ? 4 : alignment, ib, io);
+#else
+        vk_scratch(bytes, 4, ib, io);
+#endif
     }
     idx_before_copy(cb);
     for (size_t i = 0; i < count; i++) {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <QLocale>
 #include "common/settings.h"
 #include "core/core.h"
 #include "frontend_common/config.h"
@@ -15,6 +16,8 @@ ConfigureInputPerGame::ConfigureInputPerGame(Core::System& system_, QtConfig* co
     : QWidget(parent), ui(std::make_unique<Ui::ConfigureInputPerGame>()),
       profiles(std::make_unique<InputProfiles>()), system{system_}, config{config_} {
     ui->setupUi(this);
+    const bool ko = QLocale::system().language() == QLocale::Korean;
+    ui->groupBox->setTitle(ko ? QStringLiteral("게임별 입력 프로필") : tr("Game input profiles"));
     const std::array labels = {
         ui->label_player_1, ui->label_player_2, ui->label_player_3, ui->label_player_4,
         ui->label_player_5, ui->label_player_6, ui->label_player_7, ui->label_player_8,
@@ -27,12 +30,13 @@ ConfigureInputPerGame::ConfigureInputPerGame(Core::System& system_, QtConfig* co
     Settings::values.players.SetGlobal(false);
 
     const auto& profile_names = profiles->GetInputProfileNames();
-    const auto populate_profiles = [this, &profile_names](size_t player_index) {
+    const auto populate_profiles = [this, &profile_names, ko](size_t player_index) {
         const auto previous_profile =
             Settings::values.players.GetValue()[player_index].profile_name;
 
         auto* const player_combobox = profile_comboboxes[player_index];
-        player_combobox->addItem(tr("Use global input configuration"));
+        player_combobox->addItem(ko ? QStringLiteral("전체 설정 사용")
+                                    : tr("Use global input configuration"));
 
         for (size_t index = 0; index < profile_names.size(); ++index) {
             const auto& profile_name = profile_names[index];
@@ -44,7 +48,9 @@ ConfigureInputPerGame::ConfigureInputPerGame(Core::System& system_, QtConfig* co
         }
     };
     for (size_t index = 0; index < profile_comboboxes.size(); ++index) {
-        labels[index]->setText(tr("Player %1 profile").arg(index + 1));
+        labels[index]->setText((ko ? QStringLiteral("플레이어 %1") : tr("Player %1 profile"))
+                                   .arg(index + 1));
+        labels[index]->setBuddy(profile_comboboxes[index]);
         populate_profiles(index);
     }
 

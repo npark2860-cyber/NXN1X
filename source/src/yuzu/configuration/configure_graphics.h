@@ -63,6 +63,10 @@ public:
     void AddSwitch2DockedScale();
     void SetConfiguration() override;
     void BindGraphicsPath(ConfigureCpu& cpu, ConfigureGraphicsAdvanced& advanced, QWidget& extensions);
+    bool UsesNvn(const ConfigureCpu& cpu) const;
+
+signals:
+    void GraphicsPathChanged(bool nvn);
 
 private:
     void changeEvent(QEvent* event) override;

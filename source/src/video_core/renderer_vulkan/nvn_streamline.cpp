@@ -510,18 +510,34 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
     // runtime gives Quality, Balanced and Performance 1280x720 to 2560x1440 and Ultra Performance 853x480 alone, so the pick went back and forth): a mode
     // is kept while its largest render size takes the input (the feature is made for up to that size; a smaller input is DLSS's dynamic resolution),
     // and the first pick is Performance, the middle of OoT's 33 % to 75 % range, while its largest size takes the input
-    const auto fits_max = [&](int m) { return iw <= rmax[m][0] && ih <= rmax[m][1] && rmax[m][0] > 0; };
+    // Native guest SR passes the actual render grid without nvn_sr_fit resampling.
+    // Below a mode's minimum the runtime can report success with an all-zero image.
+    constexpr uint32_t guest_sr = 1u << 31; // Set only by the NVN2 guest SR caller.
+    const bool native_sr = (flags & guest_sr) && Settings::CurrentProgramIsSwitch2();
+    const auto fits = [&](int m) {
+        return rmax[m][0] > 0 && iw <= rmax[m][0] && ih <= rmax[m][1] &&
+               (!native_sr || (iw >= rmin[m][0] && ih >= rmin[m][1]));
+    };
     sl::DLSSMode pick = sl::DLSSMode::eOff;
     // Remake switches between native and sub-native inputs during cutscenes.
     // Keep one SR history only within the runtime's advertised Quality range.
     const bool remake_quality = configured_title_id.load(std::memory_order_relaxed) == 0x040093D0233B0000ULL &&
-                                have_ranges && fits_max(0) && iw >= rmin[0][0] && ih >= rmin[0][1];
+                                have_ranges && fits(0) && iw >= rmin[0][0] && ih >= rmin[0][1];
     if (remake_quality) pick = sl::DLSSMode::eMaxQuality;
     else if (iw == ow && ih == oh) pick = sl::DLSSMode::eDLAA;
     else if (have_ranges) {
-        for (int m = 0; m < 4; ++m) if (order[m] == cur_mode && fits_max(m)) pick = cur_mode;
-        if (pick == sl::DLSSMode::eOff && fits_max(2)) pick = order[2];   // Performance
-        for (int m = 0; m < 4 && pick == sl::DLSSMode::eOff; ++m) if (fits_max(m)) pick = order[m];
+        for (int m = 0; m < 4; ++m) if (order[m] == cur_mode && fits(m)) pick = cur_mode;
+        if (pick == sl::DLSSMode::eOff && fits(2)) pick = order[2];   // Performance
+        for (int m = 0; m < 4 && pick == sl::DLSSMode::eOff; ++m) if (fits(m)) pick = order[m];
+        if (native_sr && pick == sl::DLSSMode::eOff) {
+            // Let the caller use its spatial copy if no advertised range fits.
+            for (int m = 0; m < 4; ++m) {
+                if (rmax[m][0] && rmax[m][1]) {
+                    sr_history = false;
+                    return -3;
+                }
+            }
+        }
     }
     if (pick == sl::DLSSMode::eOff)   // (no range holds it, or the runtime gave none: the nearest by ratio)
         pick = iw * 5ull <= ow * 2ull ? sl::DLSSMode::eUltraPerformance : iw * 9ull <= ow * 5ull ? sl::DLSSMode::eMaxPerformance :
@@ -549,10 +565,8 @@ extern "C" int nvn_sr_evaluate(void* cmd, const nvn_fg_image images[6], uint32_t
     c.jitterOffset = {jitter[0], jitter[1]};
     // NGX MVLowRes is clear for vectors in output pixels. Keep depth on the render grid.
     const auto& motion = images[2];
-    constexpr uint32_t guest_sr = 1u << 31; // Set only by the NVN2 guest SR caller.
-    const bool output_motion = (flags & guest_sr) && !(flags & 2u) && ow && oh &&
-        uint64_t(motion.x) + ow == motion.width && uint64_t(motion.y) + oh == motion.height &&
-        Settings::CurrentProgramIsSwitch2();
+    const bool output_motion = native_sr && !(flags & 2u) && ow && oh &&
+        uint64_t(motion.x) + ow == motion.width && uint64_t(motion.y) + oh == motion.height;
     const auto mw = output_motion ? ow : iw;
     const auto mh = output_motion ? oh : ih;
     c.mvecScale = {mv[0] / mw, mv[1] / mh};

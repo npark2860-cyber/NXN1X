@@ -605,6 +605,206 @@ def find_camera(session, scene, clean):
     return out
 
 
+def _decode_clip(m, width, height):
+    """Factor a row-vector world-to-clip transform, including its subpixel shift."""
+    if not all(map(math.isfinite, m)) or min(width, height) <= 0:
+        return None
+    # W is the camera forward axis. X and Y each contain a multiple of W
+    # due to jitter. Z must be parallel to W apart from the depth translation.
+    w = m[3:12:4]
+    ww = sum(v*v for v in w)
+    if abs(ww - 1) > 32 * 2**-23:
+        return None
+    x, y, a = (sum(u*v for u, v in zip(m[j:12:4], w)) / ww for j in range(3))
+    b = m[14] - a*m[15]
+    if (abs(x)*width > 2.001 or abs(y)*height > 2.001 or a in (0, 1)
+            or min(-b/a, b/(1-a)) <= 0
+            or any(abs(u-a*v) > 32 * 2**-23 * abs(a) for u, v in zip(m[2:12:4], w))):
+        return None
+    right = [m[i] - x*m[i+3] for i in range(0, 16, 4)]
+    up = [m[i+1] - y*m[i+3] for i in range(0, 16, 4)]
+    sx, sy = math.hypot(*right[:3]), math.hypot(*up[:3])
+    if not (_scale_ok(sx) and _scale_ok(sy) and abs(sy/sx * height/width - 1) < .01):
+        return None
+    if abs(sum(u*v for u, v in zip(right[:3], up[:3]))) > 1e-4*sx*sy:
+        return None
+    r = [u/sx for u in right]
+    u = [v/sy for v in up]
+    det = sum(w[i] * (r[(i+1)%3]*u[(i+2)%3] - r[(i+2)%3]*u[(i+1)%3]) for i in range(3))
+    hand = math.copysign(1, det)
+    view = [[r[i], u[i], hand*m[4*i+3], float(i == 3)] for i in range(4)]
+    return {"view": view, "projection": {"sx": sx, "sy": sy, "a": a*hand, "b": b, "w": hand},
+            "shift": (x*width/2, -y*height/2)}
+
+
+def _halton(index, base):
+    value, weight = -.5, 1.
+    while index:
+        index, digit = divmod(index, base)
+        weight /= base
+        value += digit * weight
+    return value
+
+
+def _sample_index(x, y, tolerance):
+    for n in range(1, 257):
+        if abs(_halton(n, 2) - x) <= tolerance and abs(_halton(n, 3) - y) <= tolerance:
+            return n
+    return None
+
+
+def _clip_samples(shift, jitter, viewport, output):
+    # Native jitter is in input pixels. The second sequence uses output
+    # pixels and the opposite vertical axis. Never fit X and Y separately.
+    width, height = viewport
+    ow, oh = output
+    if min(width, height, ow, oh) <= 0 or not all(map(math.isfinite, (*viewport, *output, *jitter))):
+        return None
+    eps = 2**-22 * (width + height)
+    dx, dy = shift[0] - jitter[0], jitter[1] - shift[1]
+    first = _sample_index(*jitter, eps)
+    second = _sample_index(dx*ow/width, dy*oh/height, 2**-22 * (ow + oh))
+    if first and second:
+        return first, second
+    return None
+
+
+def _clip_frame(session, frame, call, positions):
+    depth = (call.get("depth") or {}).get("i")
+    motion = (call.get("motion") or {}).get("i")
+    if not depth or not motion or depth == motion or call.get("reset"):
+        return None
+    if any(len(call.get(key, [])) != 2 for key in ("in", "out", "jitter")) or min(call["in"]) <= 0:
+        return "invalid_request"
+    matrices = collections.defaultdict(dict)
+    paired = False
+    for p in frame["passes"]:
+        ev = p["ev"]
+        if ev["q"] >= call["q"] or not p["end"]:
+            continue
+        targets = {t["slot"]: t["i"] for t in ev["att"] if t.get("lv", 0) == t.get("ly", 0) == 0}
+        if targets.get(8) != depth or motion not in targets.values():
+            continue
+        paired = True
+        for draw in p["draws"]:
+            vp = draw.get("vp", [])
+            if not draw.get("dt") or len(vp) < 4 or vp[0] or vp[1] != max(0, -vp[3]):
+                continue
+            size = (vp[2], abs(vp[3]))
+            if any(not math.isfinite(v) or v <= 0 or int(v) != v or n not in (v, int(v) & ~1)
+                   for v, n in zip(size, call["in"])):
+                continue
+            for bind in draw["_binds"]:
+                if bind["st"] != 0 or bind.get("bn", 0) < 64 or bind.get("bo", -1) < 0:
+                    continue
+                vs, c = draw["vs"], bind["c"]
+                address = int(str(bind.get("a", 0)), 16)
+                if address <= 0:
+                    continue
+                data = session.blob(bind)
+                if not data:
+                    continue
+                for offset in positions(vs, c):
+                    if offset < 0 or offset + 64 > len(data):
+                        continue
+                    m = struct.unpack_from("<16f", data, offset)
+                    camera = _decode_clip(m, *size)
+                    if camera:
+                        matrices[m, size][address + offset] = (vs, c, offset, bind["src"], camera)
+    if not matrices:
+        return "no_transform" if paired else "no_paired_pass"
+    if len(matrices) != 1:
+        return "conflict"
+    (_, size), sources = next(iter(matrices.items()))
+    if max(sources) - min(sources) < 64:
+        return "unconfirmed"
+    vs, c, offset, _, camera = next(iter(sources.values()))
+    samples = _clip_samples(camera["shift"], call["jitter"], size, call["out"])
+    if not samples:
+        return "unmatched"
+    return dict(camera, vs=vs, cbuf=c, offset=offset, samples=samples, buffers=len(sources),
+                guest=any(row[3] == "pool" for row in sources.values()), viewport=size)
+
+
+def _halton_cycle(rows, index):
+    # Gaps between recorded segments cannot count towards two complete cycles.
+    period = max(row["samples"][index] for row in rows.values())
+    run = longest = 1
+    for f, row in rows.items():
+        if f-1 not in rows:
+            run = 1
+            continue
+        prev = rows[f-1]["samples"][index]
+        if row["samples"][index] != prev % period + 1:
+            return None
+        run += 1
+        longest = max(longest, run)
+    return period if period > 1 and longest >= 2*period else None
+
+
+def find_combined_camera(session, ir_dir, clean):
+    """Require a shared transform feeding vertex positions and two independently repeating sequences."""
+    cache = {}
+
+    def positions(vs, c):
+        if vs not in cache:
+            ir = load_ir(ir_dir, vs)
+            words = ir["position_words"] if ir else set()
+            cache[vs] = [(bank, start) for bank, start in words if start % 16 == 0 and
+                         all((bank, start+i) in words for i in range(0, 64, 4))]
+        return sorted(start for bank, start in cache[vs] if bank == c)
+
+    rows = {}
+    rejected = collections.Counter()
+    for frame in complete_frames(session):
+        calls = [line for line in frame["lines"] if line.get("op") == "dlss"]
+        if len(calls) != 1:
+            continue
+        row = _clip_frame(session, frame, calls[0], positions)
+        if isinstance(row, dict):
+            rows[frame["f"]] = row
+        else:
+            rejected[row or "no_inputs"] += 1
+    if not rows:
+        return {}
+    guest, extra = (_halton_cycle(rows, i) for i in range(2))
+    first = next(iter(rows.values()))
+    moving = any(n-1 in rows and session.phase.get(n) in (ROTATE, WALK) and
+                 any(abs(a[2]-b[2]) > 1e-3 for a, b in zip(rows[n-1]["view"][:3], row["view"][:3]))
+                 for n, row in rows.items())
+    reliable = clean and guest and extra and not (set(rejected) - {"no_paired_pass", "no_inputs"})
+    status = "validated" if reliable and moving else "candidate"
+    count = len(rows)
+    source = dict(vs=first["vs"], cbuf=first["cbuf"], offset=first["offset"], layout="row",
+                  frames=count, status=status, shader_use="reaches_position", derived_from="world_to_clip")
+    minimum = min(row["buffers"] for row in rows.values())
+    pool = sum(row["guest"] for row in rows.values())
+    evidence = [
+        f"게임 DLSS 호출 {count + sum(rejected.values())}프레임 중 {count}프레임에서 깊이·모션 대상과 결합 행렬이 일치했다.",
+        f"프레임마다 서로 다른 버퍼 최소 {minimum}개에서 동일한 행렬을 확인했고 16개 성분 모두 정점 위치 계산에 쓰였다.",
+        f"대표 표본은 {next(iter(rows))}프레임의 정점 상수 버퍼 {first['cbuf']}, 오프셋 {first['offset']}바이트다.",
+    ]
+    reasons = {"no_paired_pass": "깊이와 모션을 함께 쓰는 패스 없음", "no_inputs": "입력 누락 또는 리셋",
+               "no_transform": "정점 위치 계산에 쓰이는 결합 행렬 미확인", "conflict": "서로 다른 카메라",
+               "unconfirmed": "독립된 버퍼 부족", "unmatched": "지터 불일치", "invalid_request": "잘못된 입력 크기"}
+    for key, n in rejected.items():
+        evidence.append(f"{n}프레임을 제외했다({reasons[key]}).")
+    if pool:
+        evidence.append(f"{pool}프레임에 게스트 메모리 표본이 포함됐다. GPU 사본과의 바이트 일치는 확인하지 않았다.")
+    if not moving:
+        evidence.append("회전·이동 구간에서 시선 방향 변화를 확인하지 못했다.")
+    camera = dict(status=status, kind="combined_view_projection", evidence=evidence, rejected=dict(rejected),
+                  frame=next(iter(rows)), frames=count, min_buffers=minimum, guest_memory_frames=pool,
+                  view=dict(source, matrix=first["view"]), projection=dict(source, **first["projection"]))
+    jitter = dict(status="validated" if reliable else "candidate", kind="dual_halton", frames=count,
+                  native_period=guest, additional_period=extra, period=math.lcm(guest, extra) if guest and extra else None,
+                  evidence=[f"게임 지터 주기(프레임) {guest or '미확인'} · 추가 지터 주기(프레임) {extra or '미확인'}",
+                            "추가 Halton(2, 3) 표본은 출력 픽셀에서 뷰포트 픽셀로 환산하고 Y축 부호를 반전했다."])
+    if reliable:
+        jitter["evidence"].append("두 수열 모두 연속된 프레임에서 두 주기 이상 반복됐다.")
+    return {"camera": camera, "jitter": jitter}
+
+
 def frame_blobs(session, frame):
     """Every distinct uniform block of the frame: hash -> (bytes, (stage, cbuf))."""
     out = {}
@@ -1342,6 +1542,11 @@ def analyze(session, ir_dir=None):
     f["camera"] = rule("camera", NO_CAMERA, find_camera, session, f["scene"], clean)
     f["jitter"] = rule("jitter", {}, find_jitter, session, f["scene"], f["camera"], clean)
     f["camera"]["evidence"].extend(rule("camera_ir", {}, check_camera_with_ir, f["camera"], ir_dir or session.dir) if f["camera"]["projection"] or f["camera"]["view"] else [])
+    if (session.manifest or {}).get("module") == "sw2" and f["native_dlss"]["status"] == "observed" and f["camera"]["status"] != "validated":
+        combined = rule("combined_camera", {}, find_combined_camera, session, ir_dir or session.dir, clean)
+        if "camera" in combined:
+            combined["camera"]["blocks_by_frame"] = f["camera"]["blocks_by_frame"]
+            f.update(combined)
     f["previous"] = rule("previous", {}, find_previous, session, f["camera"], clean)
     f["depth"] = rule("depth", {}, find_depth, session, f["scene"], f["camera"], clean)
     f["temporal"] = rule("temporal", {"passes": []}, find_temporal, session, clean)

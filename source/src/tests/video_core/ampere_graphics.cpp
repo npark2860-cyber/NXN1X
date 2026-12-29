@@ -280,6 +280,51 @@ u32 WordOf(const StageOutputs::Output& output, u32 item, u32 component) {
 
 } // namespace
 
+TEST_CASE("Ampere graphics: distinguish fragment colour parameters from blit coordinates",
+          "[video_core][ampere][amp_blit_constants]") {
+    const auto source = MakeHandmadeFragment();
+    ConstantBanks banks;
+    const auto query = banks.Query();
+    VideoCommon::Nvn::NvnEnvironment env{source, &query};
+    REQUIRE(env.HasNativeInstructions());
+    StageProgram stage;
+    IR::Block block{*stage.inst_pool};
+    auto& program = stage.program;
+    program.stage = Shader::Stage::Fragment;
+    program.blocks.push_back(&block);
+    program.post_order_blocks.push_back(&block);
+    IR::IREmitter ir{block};
+    const auto word = [&](u32 offset) {
+        return ir.BitCast<IR::F32>(ir.GetCbuf(ir.Imm32(17u), ir.Imm32(offset)));
+    };
+    const auto sample = [&](IR::F32 x) {
+        IR::TextureInstInfo info{};
+        info.type.Assign(Shader::TextureType::Color2D);
+        const auto uv = ir.CompositeConstruct(x, ir.Imm32(0.5f));
+        const auto rgba = ir.ImageSampleImplicitLod(ir.Imm32(0u), uv, {}, {}, {}, info);
+        return IR::F32{ir.CompositeExtract(rgba, 0)};
+    };
+    const auto scale = word(0);
+    const auto flag = word(12);
+    bool blit{};
+    SECTION("a colour transform uses a scale and an enable flag from the same table") {
+        const auto channel = sample(ir.Imm32(0.5f));
+        const auto adjusted = ir.FPMul(channel, scale);
+        const auto enabled = ir.FPGreaterThan(flag, ir.Imm32(0.0f));
+        ir.SetFragColor(0, 0, IR::F32{ir.Select(enabled, adjusted, channel)});
+    }
+    SECTION("a blit uses the same offsets to compute a texture coordinate") {
+        blit = true;
+        ir.SetFragColor(0, 0, sample(IR::F32{ir.FPMul(scale, flag)}));
+    }
+    Shader::Optimization::BlitConstantsPass(env, program);
+    CHECK(program.info.uses_render_area == blit);
+    const auto reads = std::ranges::count_if(block.Instructions(), [](const IR::Inst& inst) {
+        return inst.GetOpcode() == IR::Opcode::GetCbufU32;
+    });
+    CHECK(reads == (blit ? 0 : 2));
+}
+
 TEST_CASE("Ampere graphics: bounded material IDs keep the shader-selected texture",
           "[video_core][ampere][amp_bounded_pool]") {
     const auto source = MakeHandmadeFragment();

@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/maxwell/decode.h"
 #include "shader_recompiler/shader_info.h"
@@ -16,6 +17,104 @@ using Shader::Ampere::LowerToMaxwell;
 using Shader::Ampere::ProgramCaptureState;
 
 constexpr Instruction EXIT{{0x0000794d, 0, 0x03800000, 0}};
+
+TEST_CASE("Ampere IMAD register subtraction excludes carry and reserved modes", "[video_core][ampere]") {
+    const auto valid = [](u32 mode, u32 multiplier = 3) {
+        const Instruction imad{{0x02037224, multiplier, mode, 0x000fca00}};
+        return static_cast<bool>(LowerToMaxwell(std::array{imad, EXIT}));
+    };
+    CHECK(valid(0x078e0a05));
+    CHECK(valid(0x078e0805));
+    CHECK(valid(0x078e0205));
+    CHECK_FALSE(valid(0x078e0e05)); // .X
+    CHECK_FALSE(valid(0x078c0a05)); // carry output
+    CHECK_FALSE(valid(0x078e1a05));
+    CHECK_FALSE(valid(0x078e0a05, 0x103));
+}
+
+TEST_CASE("Ampere uniform STG checks size, scope, and register pairs", "[video_core][ampere]") {
+    const auto valid = [](u32 mode) {
+        const Instruction store{{0x01007986, 0x00000022, mode, 0x000fe200}};
+        return static_cast<bool>(LowerToMaxwell(std::array{store, EXIT}));
+    };
+    CHECK(valid(0x0810e904)); // STRONG.GPU
+    CHECK(valid(0x0810a904)); // STRONG.SM
+    CHECK_FALSE(valid(0x0810e905)); // odd uniform base
+    CHECK_FALSE(valid(0x0c10e904)); // odd register pair
+    CHECK_FALSE(valid(0x0810c904)); // unsupported order
+    CHECK_FALSE(valid(0x0810eb04)); // unsupported width
+    CHECK_FALSE(valid(0x0810e804)); // no extended address
+}
+
+TEST_CASE("Ampere geometry exit checks operands before dropping the setup", "[video_core][ampere]") {
+    const Instruction mul{{0x05007a20, 0x00c04d00, 0x00410000, 0}};
+    std::array code{
+        Instruction{{0x734e}}, Instruction{{0x37802, 7 * 16, 0xf00}},
+        Instruction{{0x7210, 3, 0x07f1e0ff}}, Instruction{{0x01017210, 0xff, 0x007fe4ff}},
+        Instruction{{0x7357}}, mul, EXIT,
+        Instruction{{0x00ff7324, 0xff}}, Instruction{{0x7957}}, EXIT};
+    const auto lower = [&] { return LowerToMaxwell(code, {.geometry = true}); };
+    REQUIRE(static_cast<bool>(lower()));
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+    code[5].words[0] = 0x01007a20; // R1 still holds setup state.
+    CHECK_FALSE(static_cast<bool>(lower()));
+    code[5].words[0] = 0x05000a20; // P0 still belongs to setup.
+    CHECK_FALSE(static_cast<bool>(lower()));
+    code[5] = mul;
+    code[5].words[2] = 0; // Invalid FMUL scale.
+    CHECK_FALSE(static_cast<bool>(lower()));
+}
+
+TEST_CASE("Ampere geometry table branches require the exact exit trailer", "[video_core][ampere]") {
+    std::array code{
+        Instruction{{0x734e}}, Instruction{{0x37802, 11 * 16, 0xf00}},
+        Instruction{{0x7210, 3, 0x07f1e0ff}}, Instruction{{0x01017210, 0xff, 0x007fe4ff}},
+        Instruction{{0x7357}}, Instruction{{0x7802, 0, 0xf00}},
+        Instruction{{0x17802, 0, 0xf00}}, Instruction{{0x37802, 0, 0xf00}},
+        Instruction{{0x0500720c, 0xff, 0x03f03070}},
+        Instruction{{0x04007949, 0xffffff60, 0x0383ffff}}, EXIT,
+        Instruction{{0x00ff7324, 0xff}}, Instruction{{0x7957}}, EXIT,
+        Instruction{{0x7947, 0xfffffff0, 0x0383ffff}}};
+    ProgramCaptureState capture;
+    for (u32 i = 0; i < code.size(); ++i) {
+        CHECK(capture.Observe(code[i], i) == (i + 1 == code.size() ?
+            ProgramCaptureState::Result::Complete : ProgramCaptureState::Result::Continue));
+    }
+    const auto valid = [&] { return static_cast<bool>(LowerToMaxwell(code, {.geometry = true})); };
+    REQUIRE(valid());
+    for (const auto index : {1, 9, 11, 12, 13, 14}) {
+        code[index].words[1] ^= 16;
+        CHECK_FALSE(valid());
+        code[index].words[1] ^= 16;
+    }
+    code[9] = Instruction{{0x47802, 0, 0xf00}};
+    CHECK_FALSE(valid());
+
+    std::vector<u64> mapped(32);
+    const std::array<u32, 7> offsets{0, 0, 0, 0, 0, 0, 1};
+    Shader::Ampere::AppendNativeAddressMap(mapped, offsets, Shader::Ampere::GeometryExitSetupInstructions);
+    CHECK_FALSE(Shader::Ampere::NativeProgramAddress(mapped, 4 * 16));
+    CHECK(Shader::Ampere::NativeProgramAddress(mapped, 5 * 16).has_value());
+    CHECK_FALSE(Shader::Ampere::NativeProgramAddress(mapped, 5 * 16 + 1));
+    CHECK_FALSE(Shader::Ampere::NativeProgramAddress(mapped, 7 * 16));
+}
+
+TEST_CASE("Ampere per-tap gather proves offsets across independent loads", "[video_core][ampere]") {
+    std::array code{
+        Instruction{{0x00187802, 0x00ffff00, 0xf00}},
+        Instruction{{0x00237a02, 0x00c00800, 0xf00}},
+        Instruction{{0x00197802, 0x01000001, 0xf00}},
+        Instruction{{0x0e187b63, 0x30800a18, 0x041e2f1a}}, EXIT};
+    const auto good = LowerToMaxwell(code);
+    REQUIRE(static_cast<bool>(good));
+    const auto start = good.source_instruction_offsets.at(3);
+    CHECK(static_cast<u32>(good.instructions.at(start) >> 20) == 0x00ffff00);
+    CHECK(static_cast<u32>(good.instructions.at(start + 1) >> 20) == 0x01000001);
+    code[1].words[0] = 0x00187a02; // Clobbers the first packed offset.
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+    code[1] = Instruction{{0x7947, 16, 0x03800000}}; // Bypasses the second definition.
+    CHECK_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+}
 
 TEST_CASE("Ampere USGXT uses both uniform mirrors and the immediate width", "[video_core][ampere]") {
     for (const u32 width : {1U, 2U, 16U, 32U}) {

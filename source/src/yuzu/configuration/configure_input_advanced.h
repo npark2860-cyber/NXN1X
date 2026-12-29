@@ -26,6 +26,7 @@ public:
     ~ConfigureInputAdvanced() override;
 
     void ApplyConfiguration();
+    QWidget* TakeAdvancedControls();
 
 signals:
     void CallDebugControllerDialog();

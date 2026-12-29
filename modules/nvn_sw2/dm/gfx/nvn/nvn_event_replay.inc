@@ -2,13 +2,57 @@
 // Keep the submit's pinned command storage until its last piece is replayed.
 typedef struct event_job {
     s46_job j;
-    int pos;
+    int pos, cancelled;
     uint8_t *cursor;
     volatile uint32_t *word;
     uint32_t mode, target;
     struct event_job *next;
 } event_job;
 static event_job *event_jobs;
+
+// The display backend has one ticket stream. Keep its order, but never
+// block the replay thread: a later submit on another queue may signal us.
+// Only the last outstanding submit on the presenting queue is a dependency.
+// Queue order guarantees all its predecessors have committed by then.
+typedef void (*event_present_fn)(const s46_job *, const tex_t *);
+typedef struct event_present {
+    s46_job job;
+    tex_t image;
+    uint64_t after;
+    int cancelled;
+    event_present_fn send;
+    struct event_present *next;
+} event_present;
+static event_present *event_presents;
+
+static void ev_present(const s46_job *j, const tex_t *t, event_present_fn send) {
+    uint64_t after = 0;
+    for (event_job *p = event_jobs; p; p = p->next)
+        if (p->j.serial == j->serial) after = p->j.api;
+    if (!after && !event_presents) {
+        send(j, t);
+        return;
+    }
+    event_present **slot = &event_presents;
+    while (*slot) slot = &(*slot)->next;
+    event_present *p = calloc(1, sizeof *p);
+    if (!p) die("NVN event present");
+    p->job = *j;
+    p->image = *t;
+    p->after = after;
+    p->send = send;
+    *slot = p;
+}
+
+static void ev_flush_presents(void) {
+    while (event_presents && !event_presents->after) {
+        event_present *p = event_presents;
+        event_presents = p->next;
+        p->send(&p->job, p->cancelled ? NULL : &p->image);
+        free(p);
+    }
+}
+
 extern uint64_t vk_fence_next(void);
 typedef struct event_write {
     volatile uint32_t *word;
@@ -51,7 +95,9 @@ static void ev_publish(volatile uint32_t *word, uint32_t mode, uint32_t value) {
 // submission is ordered after the writes satisfying this wait. CPU visibility
 // of the event still follows completion in gfx_vk_core.c.
 static uint64_t replay_lists(const s46_job *j, uint64_t *lists, int count, int marked, uint64_t *clock) {
-    if (marked) atomic_store(&g_replaying_job, j->api);
+    // Synchronous submits can also race a registration on another thread.
+    atomic_store(&g_replaying_job, j->api);
+    mtl_tex_job_begin(j->api);
     mtl_queue_activate(j->serial);
     mtl_set_queue_origin_lower_left(j->ll);
     g_nvn_fs_ticket = j->api; g_nvn_fs_skip = marked;
@@ -68,7 +114,7 @@ static uint64_t replay_lists(const s46_job *j, uint64_t *lists, int count, int m
     if (clock) { uint64_t n = now_ns(); g_s46_rd[5] += n - *clock; *clock = n; }
     uint64_t f = mtl_sub_commit();
     g_nvn_fs_skip = 0;
-    if (marked) atomic_store(&g_replaying_job, 0);
+    atomic_store(&g_replaying_job, 0);
     return f;
 }
 // Split a host list at the unsatisfied wait. Only the host-owned OP_PIECE view changes.
@@ -121,10 +167,19 @@ static int ev_advance(event_job *p, uint64_t *clock) {
             }
         }
     }
-    uint64_t f = replay_lists(j, lists, j->n - first, 1, clock);
+    // A wait ticket is a queue position, not a GPU submission. Its
+    // predecessor and this queue's earlier commands have now committed.
+    uint64_t f = j->wait_api ? mtl_last_fence() : replay_lists(j, lists, j->n - first, 1, clock);
     if (first < j->n) *lists = original;
     api_committed(j->api, f);
-    free(j->events.items); nvn_submit_free(j->n, j->h);
+    // A prefix at an unsatisfied wait must not release the image. Hand it
+    // off here, before the next ready command list can change the image.
+    if (event_presents) {
+        for (event_present *q = event_presents; q; q = q->next)
+            if (q->after == j->api) q->after = 0;
+        ev_flush_presents();
+    }
+    free(j->events.items); if (j->h) nvn_submit_free(j->n, j->h);
     return 1;
 }
 // Only the oldest pending job on each queue may advance. Recheck earlier
@@ -135,7 +190,9 @@ static void ev_pump(uint64_t *clock) {
         while (*slot) {
             event_job *p = *slot, *prior = event_jobs;
             while (prior != p && prior->j.serial != p->j.serial) prior = prior->next;
-            if (prior == p && (!p->word || ev_predicate(ev_current(p->word), p->mode, p->target))) break;
+            const uint64_t after = p->j.wait_api;
+            if (prior == p && (!after || !nvn_pending_reader(after - 1, after)) &&
+                (!p->word || ev_predicate(ev_current(p->word), p->mode, p->target))) break;
             slot = &p->next;
         }
         if (!*slot) break;
@@ -146,8 +203,8 @@ static void ev_pump(uint64_t *clock) {
     atomic_store(&g_event_pending, event_jobs != NULL);
 }
 static void replay_submit(s46_job j, int async, uint64_t *clock) {
-    nvn_cap_submit(j.n, j.h);
-    if (!atomic_load(&g_event_waits)) {
+    if (!j.wait_api) nvn_cap_submit(j.n, j.h);
+    if (!j.wait_api && !atomic_load(&g_event_waits)) {
         uint64_t f = replay_lists(&j, j.h, j.n, async, clock);
         api_committed(j.api, f);
         free(j.events.items); nvn_submit_free(j.n, j.h);
@@ -174,20 +231,44 @@ static void ev_resume(void) {
     }
     pthread_mutex_unlock(&g_sub_mu);
 }
-static void ev_forget(uint64_t serial) {
+static uint64_t ev_forget(uint64_t serial) {
+    uint64_t discarded = 0;
     event_job **slot = &event_jobs;
     while (*slot) {
         event_job *p = *slot;
-        if (serial && p->j.serial != serial) { slot = &p->next; continue; }
+        if (serial && p->j.serial != serial && !p->cancelled) { slot = &p->next; continue; }
+        if (serial) {
+            // Never release a dependent draw or present as if a discarded
+            // producer had written its result. Leave unrelated queues live.
+            for (event_job *q = p->next; q; q = q->next)
+                if (q->j.serial == p->j.serial || q->j.wait_api == p->j.api) q->cancelled = 1;
+            for (event_present *q = event_presents; q; q = q->next) {
+                if (q->after != p->j.api) continue;
+                q->cancelled = 1;
+                q->after = 0;
+            }
+        }
         if (serial) LOG("[RED] queue finalized with an outstanding event wait (submit %llu)", (unsigned long long)p->j.api);
         *slot = p->next;
         api_committed(p->j.api, mtl_last_fence());
-        free(p->j.events.items); nvn_submit_free(p->j.n, p->j.h);
+        free(p->j.events.items); if (p->j.h) nvn_submit_free(p->j.n, p->j.h);
         free(p);
     }
     atomic_store(&g_event_pending, event_jobs != NULL);
     if (serial) {
         ev_lookup(NULL);   // retire completed writes
+        // An invalidated queue must not display an unfinished image. Keep
+        // its ticket ordered, using the backend's no-image completion.
+        for (event_present *p = event_presents; p; p = p->next) {
+            if (p->job.serial != serial) continue;
+            p->cancelled = 1;
+            p->after = 0;
+        }
+        if (event_presents && !event_presents->after) {
+            gfx_enter();
+            ev_flush_presents();
+            gfx_leave();
+        }
     } else {
         // The host's zero-serial drain is the last replay before guest RAM is unmapped.
         while (event_writes) {
@@ -195,6 +276,13 @@ static void ev_forget(uint64_t serial) {
             event_writes = w->next;
             free(w);
         }
+        while (event_presents) {
+            event_present *p = event_presents;
+            event_presents = p->next;
+            free(p);
+            discarded++;
+        }
         atomic_store(&g_event_waits, 0);
     }
+    return discarded;
 }
